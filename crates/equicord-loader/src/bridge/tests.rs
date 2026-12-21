@@ -11378,3 +11378,179 @@ fn disabling_a_plugin_clears_only_its_overlay() {
     drop(rig);
     assert!(!has_frame("TestOverlayB"));
 }
+
+const CCN_GUILD: &str = "7100";
+const CCN_CHANNEL: &str = "7101";
+const CCN_NAME: &str = "🔥│ɢᴇɴᴇʀᴀʟ-ᴄʜᴀᴛ";
+
+fn ccn_channel(id: &str, name: &str) -> Value {
+    json!({ "id": id, "guild_id": CCN_GUILD, "type": 0, "name": name, "position": 3 })
+}
+
+// The names of the channels Phoenix was told about since the last call.
+fn ccn_delivered() -> Vec<(String, String)> {
+    std::iter::from_fn(crate::api::gateway::next_local_frame)
+        .map(|frame| {
+            let frame: Value = serde_json::from_slice(&frame.bytes).unwrap();
+            assert_eq!(frame["t"], "CHANNEL_UPDATE");
+            assert_eq!(frame["d"]["position"], 3);
+            let text = |key: &str| frame["d"][key].as_str().unwrap().to_owned();
+            (text("id"), text("name"))
+        })
+        .collect()
+}
+
+fn ccn_rig(guild: Value) -> Rig {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::gateway::disable_local();
+    crate::api::gateway::enable_local();
+    settings_model::put("plugins.CleanChannelName.ignoredChannels", json!(""));
+    rig.builtin("CleanChannelName");
+    let ready =
+        json!({ "user": { "id": "848339671629299742", "username": "thororen" }, "guilds": [guild] }).to_string();
+    let ready = match rig.before("READY", &ready) {
+        Some(Verdict::Replace(cleaned)) => cleaned,
+        _ => ready,
+    };
+    crate::api::state::ingest("READY", &ready);
+    rig
+}
+
+fn ccn_open_menu(rig: &mut Rig, rows: Value) {
+    let menu = json!({
+        "navId": "channel-context", "navIds": ["channel-context"], "channelId": CCN_CHANNEL, "children": [rows],
+    });
+    let _ = rig.before("equicord:context-menu-patch", &menu.to_string());
+}
+
+fn ccn_ignore(rig: &mut Rig, ids: &str) {
+    let key = "plugins.CleanChannelName.ignoredChannels";
+    settings_model::put(key, json!(ids));
+    rig.engine.handle(Task::Setting(key.to_owned()));
+    rig.pump();
+}
+
+fn ccn_saved_name(rig: &mut Rig, body: Value) -> Value {
+    let request = json!({ "method": "PATCH", "url": format!("/channels/{CCN_CHANNEL}"), "body": body });
+    let Some(Verdict::Replace(sent)) = rig.before("equicord:rest-before", &request.to_string()) else {
+        panic!("the request was not answered");
+    };
+    serde_json::from_str::<Value>(&sent).unwrap()["body"].clone()
+}
+
+fn ccn_done() {
+    crate::api::gateway::disable_local();
+    crate::api::state::reset();
+    settings_model::put("plugins.CleanChannelName.ignoredChannels", json!(""));
+    plugins::unregister("CleanChannelName");
+}
+
+#[test]
+fn clean_channel_name_follows_its_setting_and_reverts_when_it_is_turned_off() {
+    let named = |name: &str| vec![(CCN_CHANNEL.to_owned(), name.to_owned())];
+    let mut rig = ccn_rig(json!({
+        "id": CCN_GUILD, "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME), ccn_channel("7102", "plain")],
+    }));
+    let name = || crate::api::state::query("channel", CCN_CHANNEL, "")["name"].clone();
+    assert_eq!(name(), "general-chat");
+    assert!(ccn_delivered().is_empty());
+
+    ccn_ignore(&mut rig, CCN_CHANNEL);
+    assert_eq!(ccn_delivered(), named(CCN_NAME));
+    ccn_ignore(&mut rig, &format!("{CCN_CHANNEL},7102"));
+    assert!(ccn_delivered().is_empty());
+    ccn_ignore(&mut rig, "");
+    assert_eq!(ccn_delivered(), named("general-chat"));
+
+    rig.disable("CleanChannelName");
+    assert_eq!(ccn_delivered(), named(CCN_NAME));
+    assert_eq!(name(), CCN_NAME);
+
+    let key = "plugins.CleanChannelName.enabled";
+    settings_model::set(key, true);
+    rig.engine.handle(Task::Setting(key.to_owned()));
+    rig.pump();
+    assert_eq!(ccn_delivered(), named("general-chat"));
+    ccn_done();
+}
+
+#[test]
+fn clean_channel_name_shows_the_original_while_the_channel_is_edited_and_never_saves_the_clean_one() {
+    let named = |name: &str| vec![(CCN_CHANNEL.to_owned(), name.to_owned())];
+    let mut rig = ccn_rig(json!({ "id": CCN_GUILD, "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME)] }));
+
+    assert_eq!(
+        ccn_saved_name(&mut rig, json!({ "name": "general-chat", "topic": "hi" })),
+        json!({ "name": CCN_NAME, "topic": "hi" })
+    );
+    assert_eq!(
+        ccn_saved_name(&mut rig, json!({ "topic": "hi" })),
+        json!({ "topic": "hi" })
+    );
+    assert_eq!(
+        ccn_saved_name(&mut rig, json!({ "name": "news" })),
+        json!({ "name": "news" })
+    );
+
+    ccn_open_menu(&mut rig, json!([{ "id": "mark-channel-read", "native": true }]));
+    assert!(ccn_delivered().is_empty());
+    ccn_open_menu(&mut rig, json!([{ "id": "edit-channel", "native": true }]));
+    assert_eq!(ccn_delivered(), named(CCN_NAME));
+    let update = ccn_channel(CCN_CHANNEL, "🔥│ɴᴇᴡꜱ").to_string();
+    assert!(matches!(rig.before("CHANNEL_UPDATE", &update), Some(Verdict::Pass)));
+    crate::api::state::ingest("CHANNEL_UPDATE", &update);
+    rig.after("equicord:channel-select", r#"{"channelId":"7102","guildId":"7100"}"#);
+    assert_eq!(ccn_delivered(), named("news"));
+
+    ccn_ignore(&mut rig, CCN_CHANNEL);
+    assert_eq!(
+        ccn_saved_name(&mut rig, json!({ "name": "news" })),
+        json!({ "name": "news" })
+    );
+    ccn_done();
+}
+
+#[test]
+fn clean_channel_name_handles_channels_a_partial_ready_left_out() {
+    let named = |name: &str| vec![(CCN_CHANNEL.to_owned(), name.to_owned())];
+    let partial = json!({
+        "id": CCN_GUILD, "data_mode": "partial", "partial_updates": { "channels": [ccn_channel("7103", "🎉-party")] },
+    });
+    let mut rig = ccn_rig(partial);
+    assert_eq!(crate::api::state::query("channel", "7103", "")["name"], "party");
+
+    // What the loader does when the server is opened.
+    let fetched = ccn_channel(CCN_CHANNEL, CCN_NAME).to_string();
+    crate::api::state::ingest("CHANNEL_UPDATE", &fetched);
+    rig.after("equicord:guild-channels", r#"{"guildId":"7100"}"#);
+    assert_eq!(ccn_delivered(), named("general-chat"));
+    rig.after("equicord:guild-channels", r#"{"guildId":"7100"}"#);
+    assert!(ccn_delivered().is_empty());
+
+    // The next start gets another READY without the channel. Its original name is still known.
+    rig.engine.fire_all_timers();
+    plugins::unregister("CleanChannelName");
+    rig.engine = Engine::new().unwrap();
+    crate::api::state::reset();
+    rig.builtin("CleanChannelName");
+    rig.pump();
+    assert_eq!(
+        ccn_saved_name(&mut rig, json!({ "name": "general-chat" })),
+        json!({ "name": CCN_NAME })
+    );
+    let sink = fetched.clone();
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        assert_eq!(req["path"], format!("/channels/{CCN_CHANNEL}"));
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            text: sink.clone(),
+            bytes: sink.clone().into_bytes(),
+        })
+    }));
+    ccn_ignore(&mut rig, CCN_CHANNEL);
+    assert_eq!(ccn_delivered(), named(CCN_NAME));
+    crate::api::rest::clear_test_mock();
+    ccn_done();
+}
