@@ -76,6 +76,13 @@ impl ReadStates {
         }
     }
 
+    pub(super) fn latest(&self, channel: u64) -> Option<u64> {
+        self.0
+            .get(&channel)
+            .map(|state| state.latest)
+            .filter(|&latest| latest != 0)
+    }
+
     pub(super) fn joined_thread(&mut self, value: &Value, joined: bool) {
         if let Some(channel) = id(value) {
             self.0.entry(channel).or_default().eligible = Some(joined);

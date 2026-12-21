@@ -28,6 +28,7 @@ declareMethods("settings");
 declareMethods("images", "decode canvas encodePng encodeGif");
 declareMethods("audio", "soundpacks addAudioProcessor createAudioPlayer defaultAudioNames identifyAudioType playAudio removeAudioProcessor");
 declareMethods("badges", "addProfileBadge get list removeProfileBadge");
+declareMethods("channels", "updateChannel");
 declareMethods("commands", "generateId list register sendBotMessage unregister");
 declareMethods("dataStore", "clear createStore del delMany entries get getMany keys set setMany update values");
 declareMethods("files", "pickFiles pickJson saveBytes saveJson zipSync");

@@ -89,6 +89,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Show a notification, in the app or from the operating system, with a click handler | `showNotification` from `@api/Notifications` | `plugins/betterSessions` |
 | Show toasts stacked in a screen corner, with opacity, an icon and a click handler | `showNotification` from `@api/Notifications` with `toast` | `plugins/toastNotifications` |
 | Show a notice banner at the top of the window | `showNotice` from `@api/Notices` | `plugins/customIdle` |
+| Change a channel in this client, like its name | `updateChannel` from `@api/ChannelUpdater` | `plugins/cleanChannelName` |
 | Add rows, checkboxes and submenus to right click menus | `addContextMenuItem` from `@api/ContextMenu` | `plugins/cleanChannelName` |
 | Read selected message text | `context.selectedText` in message menu patches and row renders | `plugins/replaceGoogleSearch` |
 | Read a slash command's reply target | `ctx.messageReference` in `execute(args, ctx)` | `plugins/spotifyShareCommands` keeps the target by returning content |
@@ -145,7 +146,9 @@ There are no Flux stores to read, so the loader keeps its own copy of the client
 - `PermissionStore.can` and `PermissionStore.computePermissions` apply Discord's rules from that copy: roles, the channel's overwrites (a thread uses its parent's), administrator and owner.
 - `getCachedUser` asks Phoenix's own user cache first on Windows, then this copy.
 
-`dispatchGatewayEvent(event, data)` makes Phoenix take in an event as if the gateway had sent it, only in this client, like a bot message only you see or a local edit. Phoenix takes it in on its gateway thread with the next frame or within half a second, whichever comes first. Nothing is sent to Discord for it. Plugins and the state copy see it like any other event. Only message, reaction, typing and presence events are taken.
+`dispatchGatewayEvent(event, data)` makes Phoenix take in an event as if the gateway had sent it, only in this client, like a bot message only you see or a local edit. Phoenix takes it in on its gateway thread with the next frame or within half a second, whichever comes first. Nothing is sent to Discord for it. Plugins and the state copy see it like any other event. Only message, reaction, typing, presence, `CHANNEL_UPDATE` and `THREAD_UPDATE` events are taken. A channel event replaces the whole channel, so give it one from Discord, not only the fields that changed.
+
+`updateChannel(channelId, patch)` from `@api/ChannelUpdater` changes fields of a server channel or thread in this client only, like its name. The loader puts them in its copy of the channel and hands Phoenix the whole channel the same way. Interceptors do not see it. It returns false when `ChannelStore` does not have the channel. Discord leaves servers that did not change out of `READY`, and the loader fetches their channels when you open one. The `equicord:guild-channels` event then has the `guildId`.
 
 ## Settings
 

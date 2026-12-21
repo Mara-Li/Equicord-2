@@ -348,7 +348,9 @@ declare namespace Equicord {
          * included, starts or stops speaking.
          * "equicord:draft-change" is sent with { channelId: string, draft: string } when a chat input's text changes.
          * "equicord:channel-select" is sent with { channelId: string, guildId: string | null } when Phoenix opens a channel.
-         * "equicord:messages-loaded" is sent with { channelId: string } when a page of a channel's history lands. */
+         * "equicord:messages-loaded" is sent with { channelId: string } when a page of a channel's history lands.
+         * "equicord:guild-channels" is sent with { guildId: string } when the channels of a server Discord left out of READY
+         * were fetched. ChannelStore has them with the names Discord gave them, whatever interceptors changed before. */
         gateway?: Record<string, Listener>;
         /** Runs before Discord sees the event. Keep it fast, it holds the event for at most 100 ms. */
         gatewayBefore?: Record<string, Interceptor>;
@@ -1642,7 +1644,8 @@ declare const equicord: {
         /** Queues an outgoing Discord Gateway frame `{"op": op, "d": d}` to send on the live session. */
         send(op: number, d?: any): void;
         /** Feeds an event to Phoenix as if the gateway sent it: MESSAGE_CREATE, MESSAGE_UPDATE, MESSAGE_DELETE,
-         * MESSAGE_DELETE_BULK, MESSAGE_REACTION_ADD, MESSAGE_REACTION_REMOVE, TYPING_START or PRESENCE_UPDATE. */
+         * MESSAGE_DELETE_BULK, MESSAGE_REACTION_ADD, MESSAGE_REACTION_REMOVE, TYPING_START, PRESENCE_UPDATE,
+         * CHANNEL_UPDATE or THREAD_UPDATE. A channel event needs the whole channel, not only what changed. */
         dispatch(event: string, data: Record<string, any>): void;
     };
     /** Rejects when the status is not 2xx. The error has the response fields on it. */
@@ -1688,6 +1691,11 @@ declare const equicord: {
         sendBotMessage(channelId: string, message: string | Record<string, any>): Record<string, any>;
         /** Patches a cached message in shared stores and notifies local MESSAGE_UPDATE listeners. */
         updateMessage(channelId: string, messageId: string, patch?: Record<string, any>): boolean;
+    };
+    readonly channels: {
+        /** Changes fields of a server channel or thread in this client only. Interceptors do not see it.
+         * False when ChannelStore does not have the channel, or on a build that takes no local events. */
+        updateChannel(channelId: string, patch?: Record<string, any>): boolean;
     };
     /** Users Phoenix has cached, and the signed in user. Undefined for anyone else. */
     readonly users: {
