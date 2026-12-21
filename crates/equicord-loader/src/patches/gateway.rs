@@ -39,7 +39,6 @@ type Serialize = extern "C-unwind" fn(*mut [usize; 3], *const [usize; 12]) -> *m
 type DropCommand = extern "C-unwind" fn(*mut [usize; 12]);
 
 const ARGUMENTS: usize = 6;
-const LOCAL_WAKE: u64 = 500;
 const ETF_VERSION: u8 = 0x83;
 const ETF_WINDOW: usize = 9;
 // The handler's errors are 0x8000000000000000 and up, with the kind in the low byte.
@@ -224,7 +223,7 @@ fn deadline_detour(session: *mut u8) -> Option<u64> {
     let next = original(session)?;
     match NOW.load(Ordering::Relaxed) {
         0 => Some(next),
-        now => Some(next.min(now.saturating_add(LOCAL_WAKE))),
+        now => Some(next.min(now.saturating_add(gateway::local_wake()))),
     }
 }
 

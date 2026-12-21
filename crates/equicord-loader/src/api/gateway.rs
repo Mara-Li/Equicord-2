@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, value::RawValue};
 
@@ -234,6 +235,29 @@ static CHANNELS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 static LOCAL_READY: AtomicBool = AtomicBool::new(false);
 static LOCAL_PENDING: AtomicBool = AtomicBool::new(false);
 static CHANNELS_PENDING: AtomicBool = AtomicBool::new(false);
+static EXPECTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Called for each pointer event a plugin handles, since its answer is often a local event.
+#[cfg_attr(
+    not(any(
+        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+pub fn expect_local() {
+    *EXPECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+/// The longest a local event waits for Phoenix, in milliseconds.
+pub fn local_wake() -> u64 {
+    let expected = *EXPECTED.lock().unwrap_or_else(|e| e.into_inner());
+    if expected.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+        100
+    } else {
+        500
+    }
+}
 
 pub fn enable_local() {
     LOCAL_READY.store(true, Ordering::Release);

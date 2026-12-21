@@ -587,6 +587,8 @@ declare namespace Equicord {
         readonly id: string;
         readonly surface: SurfaceId;
         readonly nativeId?: string;
+        /** The number Phoenix tells elements with the same id apart by, often a Discord id. */
+        readonly nativeKey?: string;
         contains(node: unknown): boolean;
         getBoundingClientRect(): Readonly<{
             x: number; y: number; width: number; height: number;

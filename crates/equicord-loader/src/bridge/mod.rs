@@ -285,6 +285,7 @@ pub(crate) fn surface_pointer(
     if Instant::now() >= deadline {
         return flags;
     }
+    crate::api::gateway::expect_local();
     let (reply, answer) = sync_channel(1);
     // Frames, focus notifications and pointer capture share the queue so
     // capture can use the mount that GPUI drew before dispatching this input.
