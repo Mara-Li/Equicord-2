@@ -4,8 +4,9 @@ import * as DataStore from "@api/DataStore";
 import { dispatchGatewayEvent } from "@api/Gateway";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore } from "@api/Stores";
-import { Devs } from "@utils/constants";
+import { ChannelStore, PermissionStore, UserStore } from "@api/Stores";
+import { addSurfacePropsProvider } from "@api/SurfaceClasses";
+import { Devs, PermissionsBits } from "@utils/constants";
 import { log } from "@utils/Logger";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -23,8 +24,15 @@ interface Original {
 
 const NAMES_KEY = "CleanChannelName_originals";
 const EDIT_IDS = ["edit-channel", "edit-category"];
+// Phoenix's ids for the channel list, the buttons of a hovered row and the gear among them.
+const CHANNEL_LIST = "channel-list-box";
+const ROW_BUTTONS = "ch-actions";
+const GEAR = "ch-edit";
 // Phoenix does not say when the channel settings close.
 const EDIT_MS = 60_000;
+// The settings need a moment to cover the window after a click on the gear.
+const OPENING_MS = 1000;
+const RIGHT_BUTTON = 2;
 const GROUP_DM = 3;
 const THREADS = new Set([10, 11, 12]);
 
@@ -43,6 +51,10 @@ const originals = new Map<string, Original>();
 let ignored = new Set<string>();
 let editing: string | undefined;
 let editTimer: ReturnType<typeof setTimeout> | undefined;
+let gear: "hovered" | "clicked" | undefined;
+let clickedAt = 0;
+let warned = false;
+let removePointerProvider: (() => void) | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
 function getIgnored(): Set<string> {
@@ -115,6 +127,60 @@ function startEditing(id: string) {
     editTimer = setTimeout(stopEditing, EDIT_MS);
 }
 
+function canEditThread(id: string): boolean {
+    const channel = ChannelStore.getChannel(id);
+    if (!channel || !THREADS.has(channel.type)) return false;
+    return channel.owner_id === UserStore.getCurrentUser()?.id || PermissionStore.can(PermissionsBits.MANAGE_THREADS, channel);
+}
+
+/** The channel of the row an element of the channel list is in. */
+function rowChannel(path: Equicord.SurfaceElement[]): string | undefined {
+    return path.find(({ nativeKey }) => nativeKey && ChannelStore.getChannel(nativeKey))?.nativeKey;
+}
+
+function onMouseDown(event: Equicord.SurfacePointerEvent) {
+    const path = event.composedPath();
+    if (!path.some(({ nativeId }) => nativeId === CHANNEL_LIST)) return;
+    if (event.button === RIGHT_BUTTON) {
+        const id = rowChannel(path);
+        if (id && canEditThread(id)) {
+            gear = undefined;
+            startEditing(id);
+        }
+    } else if (event.button === 0 && path.some(({ nativeId }) => nativeId === GEAR)) {
+        const id = rowChannel(path);
+        if (!id) return;
+        gear = "clicked";
+        clickedAt = Date.now();
+        startEditing(id);
+    }
+}
+
+function leaveGear() {
+    // The settings cover the window, so the pointer is back on it once they are closed.
+    if (!gear || gear === "clicked" && Date.now() - clickedAt < OPENING_MS) return;
+    gear = undefined;
+    stopEditing();
+}
+
+// Phoenix takes in a new name a moment after it was sent, so waiting for the click would be too late.
+function onMouseOver(event: Equicord.SurfacePointerEvent) {
+    const path = event.composedPath();
+    const onButtons = path.some(({ nativeId }) => nativeId === ROW_BUTTONS);
+    const onGear = path.some(({ nativeId }) => nativeId === GEAR);
+    const id = onButtons || onGear ? rowChannel(path) : undefined;
+    if (onGear && !id && !warned) {
+        warned = true;
+        log.warn("could not tell which channel a gear is for, its settings show the clean name");
+    }
+    if (!id || !onGear && !PermissionStore.can(PermissionsBits.MANAGE_CHANNELS, ChannelStore.getChannel(id))) {
+        leaveGear();
+    } else if (gear !== "clicked" || id !== editing) {
+        gear = "hovered";
+        startEditing(id);
+    }
+}
+
 /** Cleans channels that came in without passing the interceptors. */
 function cleanStored(channels: Record<string, any>[]) {
     const keep = getIgnored();
@@ -127,8 +193,7 @@ function cleanStored(channels: Record<string, any>[]) {
 
 const patchChannelContextMenu: NavContextMenuPatchCallback = (children, { channelId }) => {
     if (!channelId) return;
-    if (findGroupChildrenByChildId(EDIT_IDS, children)) startEditing(channelId);
-    else stopEditing();
+    if (findGroupChildrenByChildId(EDIT_IDS, children) || canEditThread(channelId)) startEditing(channelId);
     const list = Array.from(getIgnored());
     const isIgnored = list.includes(channelId);
     const group = findGroupChildrenByChildId("mark-channel-read", children) ?? children;
@@ -200,6 +265,12 @@ definePlugin({
 
     async start() {
         ignored = getIgnored();
+        // The whole window, to see the pointer come back once the settings are closed.
+        removePointerProvider = addSurfacePropsProvider("base", () => ({
+            onMouseDownCapture: onMouseDown,
+            onMouseOverCapture: onMouseOver,
+            onMouseLeaveCapture: () => { if (gear === "hovered") leaveGear(); },
+        }));
         const saved = await DataStore.get<Record<string, Original>>(NAMES_KEY);
         for (const [id, original] of Object.entries(saved ?? {})) {
             if (!originals.has(id)) originals.set(id, original);
@@ -208,6 +279,7 @@ definePlugin({
     },
 
     stop() {
+        removePointerProvider?.();
         for (const [id, original] of originals) {
             if (rename(id, original, original.name)) originals.delete(id);
         }
