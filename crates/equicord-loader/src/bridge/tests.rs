@@ -3789,11 +3789,12 @@ fn clean_channel_name_one_ping_per_dm_and_voice_join_messages() {
     // CleanChannelName
     settings_model::put("plugins.CleanChannelName.ignoredChannels", json!("keep-ch"));
     rig.builtin("CleanChannelName");
-    let ch = json!({ "id": "111", "name": "🔥│ɢᴇɴᴇʀᴀʟ-ᴄʜᴀᴛ", "type": 0 }).to_string();
+    let ch = json!({ "id": "111", "guild_id": "110", "name": "🔥│ɢᴇɴᴇʀᴀʟ-ᴄʜᴀᴛ", "type": 0 }).to_string();
     let Some(Verdict::Replace(out)) = rig.before("CHANNEL_CREATE", &ch) else {
         panic!("expected CleanChannelName rewrite");
     };
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["name"], "general-chat");
+    crate::api::state::ingest("CHANNEL_CREATE", &out);
     let save = json!({ "method": "PATCH", "url": "/channels/111", "body": { "name": "general-chat", "topic": "t" } });
     let Some(Verdict::Replace(out)) = rig.before("equicord:rest-before", &save.to_string()) else {
         panic!("expected the original name in the channel save");
@@ -3817,16 +3818,17 @@ fn clean_channel_name_one_ping_per_dm_and_voice_join_messages() {
         let key = "plugins.CleanChannelName.ignoredChannels";
         settings_model::put(key, json!(ids));
         rig.engine.handle(Task::Setting(key.to_owned()));
+        rig.pump();
         std::iter::from_fn(crate::api::gateway::next_local_frame)
             .map(|frame| serde_json::from_slice(&frame.bytes).unwrap())
             .collect()
     };
-    for ids in ["keep-ch,111", "keep-ch"] {
+    for (ids, name) in [("keep-ch,111", "🔥│ɢᴇɴᴇʀᴀʟ-ᴄʜᴀᴛ"), ("keep-ch", "general-chat")] {
         let frames = set_ignored(ids);
         assert_eq!(frames.len(), 1, "one live update after ignoredChannels became {ids}");
         assert_eq!(frames[0]["t"], "CHANNEL_UPDATE");
         assert_eq!(frames[0]["d"]["id"], "111");
-        assert_eq!(frames[0]["d"]["name"], "🔥│ɢᴇɴᴇʀᴀʟ-ᴄʜᴀᴛ");
+        assert_eq!(frames[0]["d"]["name"], name);
     }
     crate::api::gateway::disable_local();
     settings_model::put("plugins.CleanChannelName.ignoredChannels", json!(""));
