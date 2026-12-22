@@ -4,22 +4,22 @@ import * as DataStore from "@api/DataStore";
 import { dispatchGatewayEvent } from "@api/Gateway";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, PermissionStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { addSurfacePropsProvider } from "@api/SurfaceClasses";
-import { Devs, PermissionsBits } from "@utils/constants";
+import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import { log } from "@utils/Logger";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
-const SMALL_CAPS: Record<string, string> = {
-    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f", "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j",
-    "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ǫ": "q", "ʀ": "r", "ꜱ": "s", "ᴛ": "t",
-    "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "x": "x", "ʏ": "y", "ᴢ": "z",
-};
+import { cleanName, Config, KindRules, Rules, ServerRules, transform } from "./names";
+import { CASING_CHOICES, CLEANING_CHOICES, onPageAction, renderPages, serverMenu } from "./pages";
 
 interface Original {
     name: string;
     type: number;
+    guildId?: string;
+    /** The name Phoenix was given last. */
+    shown: string;
 }
 
 const NAMES_KEY = "CleanChannelName_originals";
@@ -32,20 +32,72 @@ const GEAR = "ch-edit";
 const EDIT_MS = 60_000;
 // The settings need a moment to cover the window after a click on the gear.
 const OPENING_MS = 1000;
+const APPLY_MS = 100;
+// Phoenix takes in 64 channels at a time, twice a second at worst. Going server by server keeps the open one first.
+const NEXT_SERVER_MS = 500;
 const RIGHT_BUTTON = 2;
 const GROUP_DM = 3;
 const THREADS = new Set([10, 11, 12]);
+const OLD_RULES: Rules = { cleaning: "simple", keptCharacters: "", spaces: false, casing: "none" };
+const WRITTEN_TYPES = new Set([0, 5, 15, 16]);
 
 const settings = definePluginSettings({
+    cleaning: {
+        type: OptionType.SELECT,
+        description: "Simple removes emoji and separators. Advanced keeps them and only turns fancy letters into plain ones, but removes other writing systems. Off leaves the characters as written.",
+        options: CLEANING_CHOICES,
+        default: "simple",
+        onChange: () => applySettings(),
+    },
+    keptCharacters: {
+        type: OptionType.STRING,
+        description: "Characters the advanced cleaning never removes, separated by commas.",
+        displayName: "Characters to Keep",
+        default: "│, ┃, ・, ︙",
+        onChange: () => applySettings(),
+    },
+    spaces: {
+        type: OptionType.BOOLEAN,
+        description: "Show spaces instead of dashes.",
+        displayName: "Dashes as Spaces",
+        default: false,
+        onChange: () => applySettings(),
+    },
+    casing: {
+        type: OptionType.SELECT,
+        description: "Title case changes the first word only, as in Hello world. Capitalize changes every word, as in Hello World.",
+        displayName: "Letter Case",
+        options: CASING_CHOICES,
+        default: "none",
+        onChange: () => applySettings(),
+    },
     ignoredChannels: {
         type: OptionType.STRING,
         description: "Comma separated list of channel IDs to leave untouched.",
         default: "",
         onChange: () => void applyIgnored(),
     },
+    kinds: {
+        type: OptionType.CUSTOM,
+        description: "What each kind of channel does instead of the settings above.",
+        default: {} as KindRules,
+        onChange: () => applySettings(),
+    },
+    servers: {
+        type: OptionType.CUSTOM,
+        description: "What each server does instead of the settings above.",
+        default: {} as Record<string, ServerRules>,
+        onChange: () => applySettings(),
+    },
+    pages: {
+        type: OptionType.COMPONENT,
+        displayName: "Kinds of Channel and Servers",
+        render: (): Equicord.UiNode => renderPages(settings.store),
+        onAction: (action, value) => onPageAction(settings.store, action, value),
+    },
 });
 
-// The names of the channels whose clean name is another one. Saved, since Phoenix keeps the clean names
+// The names of the channels shown under another one. Saved, since Phoenix keeps the clean names
 // in its cache and Discord only sends the channels that changed at the next start.
 const originals = new Map<string, Original>();
 let ignored = new Set<string>();
@@ -56,6 +108,8 @@ let clickedAt = 0;
 let warned = false;
 let removePointerProvider: (() => void) | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
+let applyTimer: ReturnType<typeof setTimeout> | undefined;
+let toApply: string[] = [];
 
 function getIgnored(): Set<string> {
     const out = new Set<string>();
@@ -64,6 +118,11 @@ function getIgnored(): Set<string> {
         if (t) out.add(t);
     }
     return out;
+}
+
+function getConfig(): Config {
+    const { cleaning, keptCharacters, spaces, casing, kinds, servers } = settings.store;
+    return { cleaning, keptCharacters, spaces, casing, kinds, servers, ignored: getIgnored() };
 }
 
 function save() {
@@ -77,21 +136,45 @@ function saveSoon() {
     saveTimer ??= setTimeout(save, 1000);
 }
 
-function shownName(id: string, { name, type }: Original, keep = getIgnored()): string {
-    return id === editing || keep.has(id) ? name : computeClean(name, type);
+/** Notes what a channel is called and shown as. */
+function note(id: string, original: Original) {
+    const old = originals.get(id);
+    if (original.shown === original.name && id !== editing) {
+        if (originals.delete(id)) saveSoon();
+    } else if (old?.name !== original.name || old.shown !== original.shown) {
+        originals.set(id, original);
+        saveSoon();
+    }
 }
 
-/** Puts a name in Phoenix's copy of the channel, and keeps what another plugin added around the old one. */
-function rename(id: string, { name, type }: Original, wanted: string): boolean {
-    const current = String(ChannelStore.getChannel(id)?.name ?? "");
-    const old = [name, computeClean(name, type)].find(known => current.includes(known));
-    return updateChannel(id, { name: old === undefined ? wanted : current.replace(old, () => wanted) });
+function isNamed(ch: any): boolean {
+    return typeof ch?.id === "string" && typeof ch.name === "string" && ch.name !== "" && ch.type !== GROUP_DM;
 }
 
-/** Shows the name a channel should have now. */
+/**
+ * Shows the name a cached channel should have now, and keeps what another plugin added around the old one.
+ * A fresh channel came from Discord as it is, so a name that is not known is its new one.
+ */
+function show(ch: any, config: Config, fresh = false): "changed" | "same" | "refused" {
+    if (!isNamed(ch)) return "same";
+    let known = originals.get(ch.id);
+    if (fresh && known && ch.name !== known.name && ch.name !== known.shown) known = undefined;
+    const { name, shown } = known ?? { name: ch.name, shown: ch.name };
+    const type = Number(ch.type) || 0;
+    const guildId = ch.guild_id ?? known?.guildId;
+    const wanted = ch.id === editing ? name : cleanName(ch.id, name, type, guildId, config);
+    const old = ch.name === shown ? shown : [name, shown].find(part => ch.name.includes(part));
+    let next = ch.name;
+    if (old !== undefined) next = next.replace(old, () => wanted);
+    else if (wanted !== shown) next = wanted;
+    if (next !== ch.name && !updateChannel(ch.id, { name: next })) return "refused";
+    note(ch.id, { name, type, guildId, shown: wanted });
+    return next === ch.name ? "same" : "changed";
+}
+
 async function refresh(id: string) {
-    const original = originals.get(id);
-    if (!original || rename(id, original, shownName(id, original))) return;
+    const channel = ChannelStore.getChannel(id);
+    if (channel ? show(channel, getConfig()) !== "refused" : !/^\d+$/.test(id)) return;
     try {
         // Not sent since the start, so ask for it. The interceptors below pick the name.
         const { body } = await RestAPI.get(`/channels/${id}`);
@@ -99,6 +182,29 @@ async function refresh(id: string) {
     } catch (error) {
         log.warn(`could not refresh channel ${id}:`, error);
     }
+}
+
+function applyNextServer() {
+    const guildId = toApply.shift();
+    if (!guildId) return;
+    const config = getConfig();
+    let changed = false;
+    for (const channel of ChannelStore.getChannels(guildId)) {
+        if (show(channel, config) === "changed") changed = true;
+    }
+    applyTimer = setTimeout(applyNextServer, changed ? NEXT_SERVER_MS : 0);
+}
+
+function applyFirst(guildId: string | undefined) {
+    if (guildId && toApply.includes(guildId)) toApply = [guildId, ...toApply.filter(id => id !== guildId)];
+}
+
+/** Shows every channel as the settings say now, the open server first. */
+function applySettings() {
+    clearTimeout(applyTimer);
+    toApply = GuildStore.getGuilds().map(({ id }) => String(id));
+    applyFirst(ChannelStore.getChannel(SelectedChannelStore.getChannelId() ?? "")?.guild_id);
+    applyTimer = setTimeout(applyNextServer, APPLY_MS);
 }
 
 async function applyIgnored() {
@@ -183,12 +289,8 @@ function onMouseOver(event: Equicord.SurfacePointerEvent) {
 
 /** Cleans channels that came in without passing the interceptors. */
 function cleanStored(channels: Record<string, any>[]) {
-    const keep = getIgnored();
-    for (const ch of channels) {
-        if (originals.get(ch.id)?.name === ch.name || !remember(ch)) continue;
-        const original = originals.get(ch.id)!;
-        rename(ch.id, original, shownName(ch.id, original, keep));
-    }
+    const config = getConfig();
+    for (const ch of channels) show(ch, config, true);
 }
 
 const patchChannelContextMenu: NavContextMenuPatchCallback = (children, { channelId }) => {
@@ -207,59 +309,49 @@ const patchChannelContextMenu: NavContextMenuPatchCallback = (children, { channe
     });
 };
 
-function computeClean(name: string, type: number): string {
-    const separator = type === 2 || type === 4 ? " " : "-";
-    const cleaned = name
-        .normalize("NFKC")
-        .replace(/[ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ]/g, m => SMALL_CAPS[m] ?? m)
-        .replace(/[^ -~]?\p{Extended_Pictographic}[^ -~]?/gu, "")
-        .replace(/-?\|-?/g, separator)
-        .replace(/-?[^\p{Letter} -~]-?/gu, separator)
-        .replace(/-+/g, "-")
-        .replace(/(^-|-$)/g, "");
-    return cleaned || name;
+/** Notes and cleans a channel Discord sent. */
+function cleanChannel(ch: any, guildId: string | undefined, config: Config): boolean {
+    if (!isNamed(ch)) return false;
+    const { id, name } = ch;
+    const type = Number(ch.type) || 0;
+    const shown = id === editing ? name : cleanName(id, name, type, guildId, config);
+    note(id, { name, type, guildId, shown });
+    if (shown === name) return false;
+    ch.name = shown;
+    return true;
 }
 
-/** Notes the original name of a channel. False when it is clean already. */
-function remember(ch: any): boolean {
-    if (typeof ch?.id !== "string" || typeof ch.name !== "string" || !ch.name || ch.type === GROUP_DM) return false;
-    const type = Number(ch.type) || 0;
-    if (computeClean(ch.name, type) === ch.name) return false;
-    if (originals.get(ch.id)?.name !== ch.name) {
-        originals.set(ch.id, { name: ch.name, type });
-        saveSoon();
+function cleanChannelList(list: any[] | undefined, guildId: string | undefined, config: Config): boolean {
+    if (!Array.isArray(list)) return false;
+    let changed = false;
+    for (const ch of list) {
+        if (cleanChannel(ch, guildId, config)) changed = true;
     }
-    return true;
+    return changed;
+}
+
+function cleanSent(ch: any) {
+    if (cleanChannel(ch, ch?.guild_id, getConfig())) return ch;
 }
 
 function forget(id: string) {
     if (originals.delete(id)) saveSoon();
 }
 
-function cleanChannel(ch: any, keep: Set<string>): boolean {
-    if (!remember(ch)) {
-        forget(ch?.id);
-        return false;
-    }
-    const name = shownName(ch.id, originals.get(ch.id)!, keep);
-    if (name === ch.name) return false;
-    ch.name = name;
-    return true;
+/** Whether a saved name is the clean one. Discord writes the names of text channels in lower case with dashes. */
+function isSavedName(saved: unknown, clean: string, type: number): boolean {
+    if (typeof saved !== "string") return false;
+    if (saved === clean) return true;
+    const written = (name: string) => name.toLowerCase().replace(/\s+/g, "-");
+    return WRITTEN_TYPES.has(type) && written(saved) === written(clean);
 }
 
-function cleanChannelList(list: any[] | undefined, keep: Set<string>): boolean {
-    if (!Array.isArray(list)) return false;
-    let changed = false;
-    for (const ch of list) {
-        if (cleanChannel(ch, keep)) changed = true;
-    }
-    return changed;
-}
+const patchServerMenu = serverMenu(() => settings.store);
 
 definePlugin({
     name: "CleanChannelName",
-    description: "Remove emoji and decoration from channel names. Reverts to the original while you're editing the channel.",
-    authors: [Devs.AutumnVN],
+    description: "Clean up channel names: emoji, separators, fancy letters, dashes and capitals. Reverts to the original while you're editing the channel.",
+    authors: [Devs.AutumnVN, EquicordDevs.MaraLi],
     tags: ["Appearance", "Customisation", "Chat", "Emotes", "Servers"],
     settings,
 
@@ -273,15 +365,20 @@ definePlugin({
         }));
         const saved = await DataStore.get<Record<string, Original>>(NAMES_KEY);
         for (const [id, original] of Object.entries(saved ?? {})) {
-            if (!originals.has(id)) originals.set(id, original);
+            // Older versions saved the name alone and only had the simple cleaning.
+            if (!originals.has(id)) originals.set(id, { ...original, shown: original.shown ?? transform(original.name, original.type, OLD_RULES) });
         }
         cleanStored(ChannelStore.getChannels());
     },
 
     stop() {
         removePointerProvider?.();
-        for (const [id, original] of originals) {
-            if (rename(id, original, original.name)) originals.delete(id);
+        editing = undefined;
+        clearTimeout(applyTimer);
+        const config: Config = { ...getConfig(), cleaning: "off", spaces: false, casing: "none", kinds: {}, servers: {} };
+        for (const id of [...originals.keys()]) {
+            const channel = ChannelStore.getChannel(id);
+            if (channel) show(channel, config);
         }
         save();
     },
@@ -289,8 +386,11 @@ definePlugin({
     onBeforeRestRequest(request) {
         const id = request.method === "PATCH" ? request.url.match(/\/channels\/(\d+)(?:\?|$)/)?.[1] : undefined;
         const original = id && originals.get(id);
-        if (!original || getIgnored().has(id) || request.body?.name !== computeClean(original.name, original.type)) return;
-        request.body.name = original.name;
+        if (!original) return;
+        const { name, type, guildId } = original;
+        const clean = cleanName(id, name, type, guildId, getConfig());
+        if (clean === name || request.body?.name === name || !isSavedName(request.body?.name, clean, type)) return;
+        request.body.name = name;
         if (id === editing) showToast?.("Kept the original channel name. Check Keep Original Name in its menu to use the clean one.", "info");
     },
 
@@ -298,10 +398,15 @@ definePlugin({
         "channel-context": patchChannelContextMenu,
         "channel-category-context": patchChannelContextMenu,
         "thread-context": patchChannelContextMenu,
+        "guild-context": patchServerMenu,
+        "guild-header-popout": patchServerMenu,
     },
 
     gateway: {
-        "equicord:channel-select": stopEditing,
+        "equicord:channel-select"({ guildId }: { guildId?: string; }) {
+            stopEditing();
+            applyFirst(guildId);
+        },
         "equicord:guild-channels"({ guildId }: { guildId: string; }) {
             cleanStored(ChannelStore.getChannels(guildId));
         },
@@ -311,37 +416,27 @@ definePlugin({
 
     gatewayBefore: {
         READY(data: any) {
-            const keep = getIgnored();
+            const config = getConfig();
             let changed = false;
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (cleanChannelList(g?.channels, keep)) changed = true;
-                    if (cleanChannelList(g?.partial_updates?.channels, keep)) changed = true;
-                    if (cleanChannelList(g?.threads, keep)) changed = true;
+            for (const { id, channels, partial_updates, threads } of Array.isArray(data?.guilds) ? data.guilds : []) {
+                for (const list of [channels, partial_updates?.channels, threads]) {
+                    if (cleanChannelList(list, id, config)) changed = true;
                 }
             }
             if (changed) return data;
         },
         GUILD_CREATE(data: any) {
-            const keep = getIgnored();
-            const chChanged = cleanChannelList(data?.channels, keep);
-            const thChanged = cleanChannelList(data?.threads, keep);
+            const config = getConfig();
+            const chChanged = cleanChannelList(data?.channels, data?.id, config);
+            const thChanged = cleanChannelList(data?.threads, data?.id, config);
             if (chChanged || thChanged) return data;
         },
-        CHANNEL_CREATE(data: any) {
-            if (cleanChannel(data, getIgnored())) return data;
-        },
-        CHANNEL_UPDATE(data: any) {
-            if (cleanChannel(data, getIgnored())) return data;
-        },
-        THREAD_CREATE(data: any) {
-            if (cleanChannel(data, getIgnored())) return data;
-        },
-        THREAD_UPDATE(data: any) {
-            if (cleanChannel(data, getIgnored())) return data;
-        },
+        CHANNEL_CREATE: cleanSent,
+        CHANNEL_UPDATE: cleanSent,
+        THREAD_CREATE: cleanSent,
+        THREAD_UPDATE: cleanSent,
         THREAD_LIST_SYNC(data: any) {
-            if (cleanChannelList(data?.threads, getIgnored())) return data;
+            if (cleanChannelList(data?.threads, data?.guild_id, getConfig())) return data;
         },
     },
 });
