@@ -11518,9 +11518,8 @@ fn clean_channel_name_shows_the_original_while_the_channel_is_edited_and_never_s
         json!({ "name": "news" })
     );
 
-    ccn_open_menu(&mut rig, json!([{ "id": "mark-channel-read", "native": true }]));
-    assert!(ccn_delivered().is_empty());
-    ccn_open_menu(&mut rig, json!([{ "id": "edit-channel", "native": true }]));
+    // The rows of the menu say nothing the plugin can rely on.
+    ccn_open_menu(&mut rig, json!([{ "id": "edit-channel-7101", "native": true }]));
     assert_eq!(ccn_delivered(), named(CCN_NAME));
     let update = ccn_channel(CCN_CHANNEL, "🔥│ɴᴇᴡꜱ").to_string();
     assert!(matches!(rig.before("CHANNEL_UPDATE", &update), Some(Verdict::Pass)));
@@ -11705,6 +11704,23 @@ fn clean_channel_name_handles_channels_a_partial_ready_left_out() {
     assert_eq!(ccn_delivered(), named(CCN_NAME));
     crate::api::rest::clear_test_mock();
     ccn_done();
+}
+
+#[test]
+fn clean_channel_name_keeps_the_clean_name_in_the_menu_of_a_channel_the_user_cannot_edit() {
+    let guild = |permissions: &str| {
+        json!({
+            "id": CCN_GUILD, "owner_id": "1", "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME)],
+            "roles": [{ "id": CCN_GUILD, "permissions": permissions }],
+            "members": [{ "user": { "id": "848339671629299742" }, "roles": [] }],
+        })
+    };
+    for (permissions, delivered) in [("1024", 0), ("1040", 1)] {
+        let mut rig = ccn_rig(guild(permissions));
+        ccn_open_menu(&mut rig, json!([{ "id": "row", "native": true }]));
+        assert_eq!(ccn_delivered().len(), delivered, "{permissions}");
+        ccn_done();
+    }
 }
 
 #[test]

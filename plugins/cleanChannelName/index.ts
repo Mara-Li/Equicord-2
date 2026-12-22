@@ -23,7 +23,6 @@ interface Original {
 }
 
 const NAMES_KEY = "CleanChannelName_originals";
-const EDIT_IDS = ["edit-channel", "edit-category"];
 // Phoenix's ids for the channel list, the buttons of a hovered row and the gear among them.
 const CHANNEL_LIST = "channel-list-box";
 const ROW_BUTTONS = "ch-actions";
@@ -239,6 +238,7 @@ function startEditing(id: string, confirm: boolean) {
     const unsure = confirm && !confirmed.has(id);
     if (!unsure && !originals.has(id)) return;
     const isNew = !editing.has(id);
+    if (isNew && confirm) log.info(`showing the original name of channel ${id} for its settings`);
     clearTimeout(editing.get(id));
     editing.set(id, setTimeout(() => stopEditing(id), EDIT_MS));
     const channel = ChannelStore.getChannel(id);
@@ -247,6 +247,15 @@ function startEditing(id: string, confirm: boolean) {
         asked.add(id);
         void fetchChannel(id);
     }
+}
+
+/** What Phoenix's menu rows are called changes, so this asks the permissions. Those not known yet count as given. */
+function canEditChannel(id: string): boolean {
+    const channel = ChannelStore.getChannel(id);
+    if (!channel) return true;
+    if (THREADS.has(channel.type)) return canEditThread(id);
+    const permissions = PermissionStore.computePermissions(channel);
+    return permissions === undefined || (permissions & PermissionsBits.MANAGE_CHANNELS) !== 0n;
 }
 
 function canEditThread(id: string): boolean {
@@ -321,7 +330,7 @@ function cleanStored(channels: Record<string, any>[]) {
 
 const patchChannelContextMenu: NavContextMenuPatchCallback = (children, { channelId }) => {
     if (!channelId) return;
-    if (findGroupChildrenByChildId(EDIT_IDS, children) || canEditThread(channelId)) {
+    if (canEditChannel(channelId)) {
         if (gear?.id === channelId) gear = undefined;
         startEditing(channelId, true);
     }
