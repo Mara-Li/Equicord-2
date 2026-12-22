@@ -143,7 +143,7 @@ advancedPermissions, altKrispSwitch, alwaysExpandProfiles, alwaysExpandRoles, an
 | noMiddleClickPaste | keeps the middle button release from Phoenix like upstream, unclear whether Phoenix pastes the primary selection on middle click at all, and if it does on press, keeping the release does not stop it; not hidden on Windows and macOS |
 | noMosaic | inlineVideo only registers web class CSS, unclear it has any effect on Phoenix, videos not played inline |
 | noPendingCount | hides the incoming friend requests themselves (dropped from READY and RELATIONSHIP_ADD) instead of only the count; message requests are turned into normal DMs instead of keeping the requests tab and hiding only the badge |
-| noReplyMention | applied at send by rewriting allowed_mentions, so the reply mention toggle does not show the default and a manual toggle is overridden; dmMentionToggle not read |
+| noReplyMention | not checked live; on a build where the reply hook cannot be installed the mention is still decided at send, over a manual toggle and without dmMentionToggle; with inverseShiftReply a reply Phoenix opens without a mention by itself counts as a shift reply |
 | noRoleHeaders | native header hook is refused on the current canary build because the row renderer signature changed, so headers likely still show there; the CSS fallback targets web classes |
 | noServerEmojis | strips all guild emojis from gateway payloads, which removes them everywhere (picker, rendering) not only autocomplete; currentServer option does nothing |
 | noSystemBadge | only the macOS Dock badge is suppressed; Windows taskbar overlay and tray icon badge and Linux badge not handled |
