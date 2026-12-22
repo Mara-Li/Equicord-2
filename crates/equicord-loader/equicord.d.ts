@@ -348,8 +348,6 @@ declare namespace Equicord {
          * included, starts or stops speaking.
          * "equicord:draft-change" is sent with { channelId: string, draft: string } when a chat input's text changes.
          * "equicord:channel-select" is sent with { channelId: string, guildId: string | null } when Phoenix opens a channel.
-         * "equicord:channel-menu" is sent with { channelId: string } when the right click menu of a server channel, category
-         * or thread opens, whatever language Phoenix is in.
          * "equicord:messages-loaded" is sent with { channelId: string } when a page of a channel's history lands.
          * "equicord:guild-channels" is sent with { guildId: string } when the channels of a server Discord left out of READY
          * were fetched. ChannelStore has them with the names Discord gave them, whatever interceptors changed before. */
@@ -861,6 +859,10 @@ declare namespace Equicord {
         setLocalActivity?(id: string, activity: Record<string, any> | null): boolean;
         /** Rounds relative times like "3 days ago" down instead of to the nearest unit. */
         setRelativeTimeFloor?(enabled: boolean): boolean;
+        /** Sets the names the settings page of these channels shows and compares with when it saves, by channel id. null
+         * goes back to the name Phoenix has. The channel list and the rest of Phoenix keep theirs. Missing when the
+         * settings page was not found. */
+        setChannelSettingsNames?(names: Record<string, string | null>): void;
         /** Your own self mute and self deafen settings, null before Phoenix has a voice client. `equicord.gateway.on`
          * gets `equicord:self-voice-state` with the same object when either changes. */
         selfVoiceState?(): { mute: boolean; deaf: boolean } | null;

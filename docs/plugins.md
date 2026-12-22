@@ -74,6 +74,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Read or watch the chat input's text by channel | `DraftStore.getDraft` and `DraftStore.getDrafts` from `@api/Stores`, the `equicord:draft-change` event | `plugins/draftNavigator` |
 | Insert text at the cursor of the chat input, or replace the whole draft | `insertTextIntoChatInputBox` from `@utils/discord`, `equicord.composer.setDraft` | `plugins/quickMention` |
 | Read, watch or set streamer mode | `StreamerModeStore.enabled`, the `equicord:streamer-mode` event, `setStreamerMode` from `@utils/native` | `plugins/streamerModeOnStream` |
+| Show another channel name in the channel settings than in the rest of Phoenix | `setChannelSettingsNames` from `@utils/native` | `plugins/cleanChannelName` |
 | Round relative times like "3 days ago" down instead of to the nearest unit | `setRelativeTimeFloor` from `@utils/native` | `plugins/dontRoundMyTimestamps` |
 | Show your own activity next to Phoenix's games, music and custom status | `setLocalActivity` from `@utils/native` | `plugins/richPresence` |
 | Get a user Phoenix has cached | `getCachedUser` from `@api/Users` | `plugins/relationshipNotifier` |
@@ -103,7 +104,6 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Add buttons to the title bar, or to the channel header's toolbar with `location: "channeltoolbar"` | `addHeaderBarButton` from `@api/HeaderBar` | `plugins/equiTweaks` |
 | Know when someone in your voice call starts or stops speaking | the `equicord:speaking` event | `plugins/orbolayBridge` |
 | Know when a channel is opened or its messages have loaded | the `equicord:channel-select` and `equicord:messages-loaded` events | `plugins/messageFetchTimer` |
-| Know when the right click menu of a channel opens, in any language | the `equicord:channel-menu` event | `plugins/cleanChannelName` |
 | Read or toggle your own self mute and self deafen | `MediaEngineStore` and `VoiceActions` from `@api/Stores`, the `equicord:self-voice-state` event | `plugins/micLoopbackTester` |
 | Add buttons to the user area at the bottom of the channel list | `addUserAreaButton` from `@api/UserArea` | `plugins/micLoopbackTester` |
 | Add items to the server list | `addServerListElement` from `@api/ServerList` | `plugins/hideServers` |

@@ -11428,13 +11428,6 @@ fn ccn_rig(guild: Value) -> Rig {
     rig
 }
 
-fn ccn_open_menu(rig: &mut Rig, rows: Value) {
-    let menu = json!({
-        "navId": "channel-context", "navIds": ["channel-context"], "channelId": CCN_CHANNEL, "children": [rows],
-    });
-    let _ = rig.before("equicord:context-menu-patch", &menu.to_string());
-}
-
 fn ccn_set(rig: &mut Rig, name: &str, value: Value) {
     let key = format!("plugins.CleanChannelName.{name}");
     settings_model::put(&key, value);
@@ -11501,169 +11494,73 @@ fn clean_channel_name_follows_its_setting_and_reverts_when_it_is_turned_off() {
 }
 
 #[test]
-fn clean_channel_name_shows_the_original_while_the_channel_is_edited_and_never_saves_the_clean_one() {
-    let named = |name: &str| vec![(CCN_CHANNEL.to_owned(), name.to_owned())];
-    let mut rig = ccn_rig(json!({ "id": CCN_GUILD, "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME)] }));
+fn clean_channel_name_gives_the_channel_settings_the_original_name_and_leaves_the_list_clean() {
+    static TOLD: Mutex<BTreeMap<String, Value>> = Mutex::new(BTreeMap::new());
+    plugins::natives::register("setChannelSettingsNames", |args| {
+        let names = args[0].as_object().ok_or("expected an object")?.clone();
+        TOLD.lock().unwrap().extend(names);
+        Ok(Value::Null)
+    });
+    let told = |id: &str| TOLD.lock().unwrap().get(id).cloned();
+    let mut rig = ccn_rig(json!({
+        "id": CCN_GUILD, "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME), ccn_channel("7102", "plain")],
+        "threads": [{ "id": "7104", "guild_id": CCN_GUILD, "type": 11, "name": "🎉-party", "position": 3 }],
+    }));
+    assert_eq!(told(CCN_CHANNEL), Some(json!(CCN_NAME)));
+    assert_eq!(told("7102"), None);
+    assert_eq!(told("7104"), Some(json!("🎉-party")));
 
+    // A right click shows nothing else in the list.
+    let menu = json!({
+        "navId": "channel-context", "navIds": ["channel-context"], "channelId": CCN_CHANNEL, "children": [[]],
+    });
+    let _ = rig.before("equicord:context-menu-patch", &menu.to_string());
+    assert!(ccn_delivered().is_empty());
+    // The settings started from the original name, so the clean one is what the user typed.
     assert_eq!(
-        ccn_saved_name(&mut rig, json!({ "name": "general-chat", "topic": "hi" })),
-        json!({ "name": CCN_NAME, "topic": "hi" })
-    );
-    assert_eq!(
-        ccn_saved_name(&mut rig, json!({ "topic": "hi" })),
-        json!({ "topic": "hi" })
-    );
-    assert_eq!(
-        ccn_saved_name(&mut rig, json!({ "name": "news" })),
-        json!({ "name": "news" })
+        ccn_saved_name(&mut rig, json!({ "name": "general-chat" })),
+        json!({ "name": "general-chat" })
     );
 
-    // The rows of the menu say nothing the plugin can rely on.
-    ccn_open_menu(&mut rig, json!([{ "id": "edit-channel-7101", "native": true }]));
-    assert_eq!(ccn_delivered(), named(CCN_NAME));
-    rig.after("equicord:channel-select", r#"{"channelId":"7102","guildId":"7100"}"#);
-    assert_eq!(ccn_delivered(), named("general-chat"));
-    // A menu whose rows Phoenix shows in another language is not patched, only announced.
-    rig.after("equicord:channel-menu", r#"{"channelId":"7101"}"#);
-    assert_eq!(ccn_delivered(), named(CCN_NAME));
     let update = ccn_channel(CCN_CHANNEL, "🔥│ɴᴇᴡꜱ").to_string();
-    assert!(matches!(rig.before("CHANNEL_UPDATE", &update), Some(Verdict::Pass)));
-    crate::api::state::ingest("CHANNEL_UPDATE", &update);
-    rig.after("equicord:channel-select", r#"{"channelId":"7102","guildId":"7100"}"#);
-    assert_eq!(ccn_delivered(), named("news"));
+    assert!(matches!(
+        rig.before("CHANNEL_UPDATE", &update),
+        Some(Verdict::Replace(_))
+    ));
+    assert_eq!(told(CCN_CHANNEL), Some(json!("🔥│ɴᴇᴡꜱ")));
+    let update = ccn_channel(CCN_CHANNEL, "news").to_string();
+    let _ = rig.before("CHANNEL_UPDATE", &update);
+    assert_eq!(told(CCN_CHANNEL), Some(Value::Null));
 
+    rig.disable("CleanChannelName");
+    assert_eq!(told("7104"), Some(Value::Null));
+    let key = "plugins.CleanChannelName.enabled";
+    settings_model::set(key, true);
+    rig.engine.handle(Task::Setting(key.to_owned()));
+    rig.pump();
+    assert_eq!(told("7104"), Some(json!("🎉-party")));
+    ccn_done();
+    plugins::natives::unregister("setChannelSettingsNames");
+}
+
+#[test]
+fn clean_channel_name_never_saves_the_clean_name_when_the_channel_settings_were_not_found() {
+    let mut rig = ccn_rig(json!({ "id": CCN_GUILD, "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME)] }));
+    for (sent, saved) in [
+        (
+            json!({ "name": "general-chat", "topic": "hi" }),
+            json!({ "name": CCN_NAME, "topic": "hi" }),
+        ),
+        (json!({ "topic": "hi" }), json!({ "topic": "hi" })),
+        (json!({ "name": "news" }), json!({ "name": "news" })),
+    ] {
+        assert_eq!(ccn_saved_name(&mut rig, sent), saved);
+    }
     ccn_ignore(&mut rig, CCN_CHANNEL);
     assert_eq!(
-        ccn_saved_name(&mut rig, json!({ "name": "news" })),
-        json!({ "name": "news" })
+        ccn_saved_name(&mut rig, json!({ "name": "general-chat" })),
+        json!({ "name": "general-chat" })
     );
-    ccn_done();
-}
-
-#[cfg(any(
-    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-fn ccn_pointer(
-    rig: &mut Rig,
-    event: crate::plugin_api::surface_classes::SurfaceEvent,
-    button: u8,
-    path: &[(&str, Option<&str>)],
-) {
-    use crate::plugin_api::surface_classes::{ElementId, MouseData, PointerTarget, PointerTargets};
-
-    let window = json!([{ "id": "1", "surface": "base", "bounds": [0, 0, 9, 9], "nativeId": "workspace" }]);
-    rig.engine.handle(Task::SurfaceFrame {
-        window: 1,
-        elements: window.to_string(),
-    });
-    let mut target: Option<PointerTarget> = None;
-    for &(name, key) in &[&[("workspace", None)], path].concat() {
-        let id = match &target {
-            None => ElementId::Surface(1),
-            Some(parent) => {
-                let element = format!("{} {name} {key:?}", parent.id);
-                ElementId::Descendant(fnv1a_64(FNV1A_64_OFFSET, element.as_bytes()))
-            }
-        };
-        target = Some(PointerTarget {
-            id,
-            native_id: name.to_owned(),
-            native_key: key.map(|key| key.parse().unwrap()),
-            suppresses_hitbox: false,
-            hover_actor: false,
-            surface: "base",
-            bounds: [0.0; 4],
-            parent: target.map(std::sync::Arc::new),
-        });
-    }
-    let (reply, answer) = sync_channel(1);
-    rig.engine.handle(Task::SurfacePointer {
-        surface: "base",
-        element: 1,
-        event,
-        input: MouseData {
-            button,
-            ..MouseData::default()
-        },
-        targets: PointerTargets { target, related: None },
-        flags: 0,
-        deadline: Instant::now() + Duration::from_secs(5),
-        reply,
-    });
-    assert_eq!(answer.try_recv(), Ok(0));
-}
-
-#[cfg(any(
-    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-#[test]
-fn clean_channel_name_shows_the_original_for_the_gear_and_for_threads() {
-    use crate::plugin_api::surface_classes::SurfaceEvent;
-
-    let named = |id: &str, name: &str| vec![(id.to_owned(), name.to_owned())];
-    let thread = |id: &str, owner: &str| {
-        json!({
-            "id": id, "guild_id": CCN_GUILD, "parent_id": CCN_CHANNEL, "type": 11, "name": CCN_NAME,
-            "position": 3, "owner_id": owner,
-        })
-    };
-    let mut rig = ccn_rig(json!({
-        "id": CCN_GUILD, "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME), ccn_channel("7102", "🎉-party")],
-        "threads": [thread("7104", "848339671629299742"), thread("7105", "7106")],
-    }));
-    let list = ("channel-list-box", None);
-    let gear = [
-        list,
-        ("ch-dnd", Some(CCN_CHANNEL)),
-        ("ch-actions", None),
-        ("ch-edit", None),
-    ];
-
-    ccn_pointer(&mut rig, SurfaceEvent::Over, 0, &gear[..2]);
-    assert!(ccn_delivered().is_empty());
-    ccn_pointer(&mut rig, SurfaceEvent::Over, 0, &gear);
-    assert_eq!(ccn_delivered(), named(CCN_CHANNEL, CCN_NAME));
-    ccn_pointer(&mut rig, SurfaceEvent::Over, 0, &gear[..2]);
-    assert_eq!(ccn_delivered(), named(CCN_CHANNEL, "general-chat"));
-
-    // A click keeps the name while the settings open, and the pointer back on the window ends it.
-    ccn_pointer(&mut rig, SurfaceEvent::Over, 0, &gear);
-    ccn_pointer(&mut rig, SurfaceEvent::Down, 0, &gear);
-    assert_eq!(ccn_delivered(), named(CCN_CHANNEL, CCN_NAME));
-    ccn_pointer(&mut rig, SurfaceEvent::Over, 0, &[list]);
-    assert!(ccn_delivered().is_empty());
-    std::thread::sleep(Duration::from_millis(1100));
-    ccn_pointer(&mut rig, SurfaceEvent::Over, 0, &[list]);
-    assert_eq!(ccn_delivered(), named(CCN_CHANNEL, "general-chat"));
-
-    // The buttons of a channel the user cannot edit, and a row without a channel.
-    ccn_pointer(&mut rig, SurfaceEvent::Over, 0, &gear[..3]);
-    ccn_pointer(
-        &mut rig,
-        SurfaceEvent::Over,
-        0,
-        &[list, ("ch-dnd", Some("3")), gear[2], gear[3]],
-    );
-    assert!(ccn_delivered().is_empty());
-
-    ccn_pointer(&mut rig, SurfaceEvent::Down, 2, &[list, ("ch-dnd", Some("7105"))]);
-    assert!(ccn_delivered().is_empty());
-    ccn_pointer(&mut rig, SurfaceEvent::Down, 2, &[list, ("ch-dnd", Some("7104"))]);
-    assert_eq!(ccn_delivered(), named("7104", CCN_NAME));
-    rig.after("equicord:channel-select", r#"{"channelId":"7102","guildId":"7100"}"#);
-    assert_eq!(ccn_delivered(), named("7104", "general-chat"));
-
-    // The menu of a thread, wherever it opens.
-    let menu = |id: &str| {
-        json!({ "navId": "channel-context", "navIds": ["channel-context", "thread-context"], "channelId": id, "children": [[]] })
-            .to_string()
-    };
-    let _ = rig.before("equicord:context-menu-patch", &menu("7105"));
-    assert!(ccn_delivered().is_empty());
-    let _ = rig.before("equicord:context-menu-patch", &menu("7104"));
-    assert_eq!(ccn_delivered(), named("7104", CCN_NAME));
     ccn_done();
 }
 
@@ -11707,69 +11604,6 @@ fn clean_channel_name_handles_channels_a_partial_ready_left_out() {
     }));
     ccn_ignore(&mut rig, CCN_CHANNEL);
     assert_eq!(ccn_delivered(), named(CCN_NAME));
-    crate::api::rest::clear_test_mock();
-    ccn_done();
-}
-
-#[test]
-fn clean_channel_name_keeps_the_clean_name_in_the_menu_of_a_channel_the_user_cannot_edit() {
-    let guild = |permissions: &str| {
-        json!({
-            "id": CCN_GUILD, "owner_id": "1", "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME)],
-            "roles": [{ "id": CCN_GUILD, "permissions": permissions }],
-            "members": [{ "user": { "id": "848339671629299742" }, "roles": [] }],
-        })
-    };
-    for (permissions, delivered) in [("1024", 0), ("1040", 1)] {
-        let mut rig = ccn_rig(guild(permissions));
-        ccn_open_menu(&mut rig, json!([{ "id": "row", "native": true }]));
-        assert_eq!(ccn_delivered().len(), delivered, "{permissions}");
-        ccn_done();
-    }
-}
-
-#[test]
-fn clean_channel_name_asks_discord_for_the_original_when_the_cache_only_has_a_clean_name() {
-    let named = |name: &str| vec![(CCN_CHANNEL.to_owned(), name.to_owned())];
-    let mut rig = ccn_rig(json!({ "id": CCN_GUILD, "channels": [] }));
-    // Phoenix's cache kept a name that was cleaned before the originals were saved.
-    let cached = ccn_channel(CCN_CHANNEL, "general-chat").to_string();
-    crate::api::state::ingest("CHANNEL_CREATE", &cached);
-    rig.after("equicord:guild-channels", r#"{"guildId":"7100"}"#);
-    let asked = Arc::new(AtomicUsize::new(0));
-    let count = asked.clone();
-    crate::api::rest::set_test_mock(Some(move |req: &Value| {
-        assert_eq!(req["path"], format!("/channels/{CCN_CHANNEL}"));
-        count.fetch_add(1, Ordering::Relaxed);
-        let text = ccn_channel(CCN_CHANNEL, CCN_NAME).to_string();
-        Ok(crate::api::rest::Response {
-            status: 200,
-            headers: std::collections::BTreeMap::new(),
-            bytes: text.clone().into_bytes(),
-            text,
-        })
-    }));
-
-    let edit = json!([{ "id": "edit-channel", "native": true }]);
-    ccn_open_menu(&mut rig, edit.clone());
-    rig.pump();
-    assert_eq!(ccn_delivered(), named(CCN_NAME));
-    // Phoenix takes the answer in like an event from Discord.
-    let answer = ccn_channel(CCN_CHANNEL, CCN_NAME).to_string();
-    assert!(matches!(rig.before("CHANNEL_UPDATE", &answer), Some(Verdict::Pass)));
-    crate::api::state::ingest("CHANNEL_UPDATE", &answer);
-    rig.after("equicord:channel-select", r#"{"channelId":"7102","guildId":"7100"}"#);
-    assert_eq!(ccn_delivered(), named("general-chat"));
-    assert_eq!(
-        ccn_saved_name(&mut rig, json!({ "name": "general-chat" })),
-        json!({ "name": CCN_NAME })
-    );
-
-    // Discord gave the name once, so it is not asked again.
-    ccn_open_menu(&mut rig, edit);
-    rig.pump();
-    assert_eq!(ccn_delivered(), named(CCN_NAME));
-    assert_eq!(asked.load(Ordering::Relaxed), 1);
     crate::api::rest::clear_test_mock();
     ccn_done();
 }
