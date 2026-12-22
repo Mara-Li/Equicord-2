@@ -106,10 +106,13 @@ const settings = definePluginSettings({
 // in its cache and Discord only sends the channels that changed at the next start.
 const originals = new Map<string, Original>();
 let ignored = new Set<string>();
-let editing: string | undefined;
-let editTimer: ReturnType<typeof setTimeout> | undefined;
-let gear: "hovered" | "clicked" | undefined;
-let clickedAt = 0;
+// The channels whose name came from Discord since the start. Phoenix's cache can hold a clean name instead.
+const confirmed = new Set<string>();
+/** The channels being edited, each with the timer that ends it. */
+const editing = new Map<string, ReturnType<typeof setTimeout>>();
+// The edited channels Discord was asked about, once per edit.
+const asked = new Set<string>();
+let gear: { id: string; clickedAt?: number; } | undefined;
 let warned = false;
 let removePointerProvider: (() => void) | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -144,7 +147,7 @@ function saveSoon() {
 /** Notes what a channel is called and shown as. */
 function note(id: string, original: Original) {
     const old = originals.get(id);
-    if (original.shown === original.name && id !== editing) {
+    if (original.shown === original.name && !editing.has(id)) {
         if (originals.delete(id)) saveSoon();
     } else if (old?.name !== original.name || old.shown !== original.shown) {
         originals.set(id, original);
@@ -163,11 +166,11 @@ function isNamed(ch: any): boolean {
 function show(ch: any, config: Config, fresh = false): "changed" | "same" | "refused" {
     if (!isNamed(ch)) return "same";
     let known = originals.get(ch.id);
-    if (fresh && known && ch.name !== known.name && ch.name !== known.shown) known = undefined;
+    if (fresh && known && !confirmed.has(ch.id) && ch.name !== known.name && ch.name !== known.shown) known = undefined;
     const { name, shown } = known ?? { name: ch.name, shown: ch.name };
     const type = Number(ch.type) || 0;
     const guildId = ch.guild_id ?? known?.guildId;
-    const wanted = ch.id === editing ? name : cleanName(ch.id, name, type, guildId, config);
+    const wanted = editing.has(ch.id) ? name : cleanName(ch.id, name, type, guildId, config);
     const old = ch.name === shown ? shown : [name, shown].find(part => ch.name.includes(part));
     let next = ch.name;
     if (old !== undefined) next = next.replace(old, () => wanted);
@@ -180,8 +183,12 @@ function show(ch: any, config: Config, fresh = false): "changed" | "same" | "ref
 async function refresh(id: string) {
     const channel = ChannelStore.getChannel(id);
     if (channel ? show(channel, getConfig()) !== "refused" : !/^\d+$/.test(id)) return;
+    await fetchChannel(id);
+}
+
+/** Asks Discord for a channel. The interceptors below pick the name it shows. */
+async function fetchChannel(id: string) {
     try {
-        // Not sent since the start, so ask for it. The interceptors below pick the name.
         const { body } = await RestAPI.get(`/channels/${id}`);
         dispatchGatewayEvent(THREADS.has(body.type) ? "THREAD_UPDATE" : "CHANNEL_UPDATE", body);
     } catch (error) {
@@ -220,22 +227,26 @@ async function applyIgnored() {
     }
 }
 
-function stopEditing() {
-    clearTimeout(editTimer);
-    const id = editing;
-    editing = undefined;
-    if (id) void refresh(id);
+function stopEditing(id: string) {
+    clearTimeout(editing.get(id));
+    asked.delete(id);
+    if (editing.delete(id)) void refresh(id);
 }
 
-function startEditing(id: string) {
-    if (id !== editing) {
-        stopEditing();
-        if (!originals.has(id) || getIgnored().has(id)) return;
-        editing = id;
-        void refresh(id);
+/** Shows the original name. `confirm` asks Discord for it, unless Discord sent it since the start. */
+function startEditing(id: string, confirm: boolean) {
+    if (getIgnored().has(id)) return;
+    const unsure = confirm && !confirmed.has(id);
+    if (!unsure && !originals.has(id)) return;
+    const isNew = !editing.has(id);
+    clearTimeout(editing.get(id));
+    editing.set(id, setTimeout(() => stopEditing(id), EDIT_MS));
+    const channel = ChannelStore.getChannel(id);
+    if (channel && isNew) show(channel, getConfig());
+    if ((unsure || !channel) && !asked.has(id)) {
+        asked.add(id);
+        void fetchChannel(id);
     }
-    clearTimeout(editTimer);
-    editTimer = setTimeout(stopEditing, EDIT_MS);
 }
 
 function canEditThread(id: string): boolean {
@@ -255,23 +266,28 @@ function onMouseDown(event: Equicord.SurfacePointerEvent) {
     if (event.button === RIGHT_BUTTON) {
         const id = rowChannel(path);
         if (id && canEditThread(id)) {
-            gear = undefined;
-            startEditing(id);
+            if (gear?.id === id) gear = undefined;
+            startEditing(id, true);
         }
     } else if (event.button === 0 && path.some(({ nativeId }) => nativeId === GEAR)) {
         const id = rowChannel(path);
         if (!id) return;
-        gear = "clicked";
-        clickedAt = Date.now();
-        startEditing(id);
+        if (gear?.id !== id) endGear();
+        gear = { id, clickedAt: Date.now() };
+        startEditing(id, true);
     }
+}
+
+function endGear() {
+    const id = gear?.id;
+    gear = undefined;
+    if (id) stopEditing(id);
 }
 
 function leaveGear() {
     // The settings cover the window, so the pointer is back on it once they are closed.
-    if (!gear || gear === "clicked" && Date.now() - clickedAt < OPENING_MS) return;
-    gear = undefined;
-    stopEditing();
+    if (gear?.clickedAt && Date.now() - gear.clickedAt < OPENING_MS) return;
+    endGear();
 }
 
 // Phoenix takes in a new name a moment after it was sent, so waiting for the click would be too late.
@@ -286,10 +302,15 @@ function onMouseOver(event: Equicord.SurfacePointerEvent) {
     }
     if (!id || !onGear && !PermissionStore.can(PermissionsBits.MANAGE_CHANNELS, ChannelStore.getChannel(id))) {
         leaveGear();
-    } else if (gear !== "clicked" || id !== editing) {
-        gear = "hovered";
-        startEditing(id);
+        return;
     }
+    if (gear?.id !== id) {
+        leaveGear();
+        // A menu can have opened this channel already, and leaving the row must not end that.
+        if (gear || editing.has(id)) return;
+        gear = { id };
+    }
+    if (!gear.clickedAt) startEditing(id, onGear);
 }
 
 /** Cleans channels that came in without passing the interceptors. */
@@ -300,7 +321,10 @@ function cleanStored(channels: Record<string, any>[]) {
 
 const patchChannelContextMenu: NavContextMenuPatchCallback = (children, { channelId }) => {
     if (!channelId) return;
-    if (findGroupChildrenByChildId(EDIT_IDS, children) || canEditThread(channelId)) startEditing(channelId);
+    if (findGroupChildrenByChildId(EDIT_IDS, children) || canEditThread(channelId)) {
+        if (gear?.id === channelId) gear = undefined;
+        startEditing(channelId, true);
+    }
     const list = Array.from(getIgnored());
     const isIgnored = list.includes(channelId);
     const group = findGroupChildrenByChildId("mark-channel-read", children) ?? children;
@@ -318,8 +342,9 @@ const patchChannelContextMenu: NavContextMenuPatchCallback = (children, { channe
 function cleanChannel(ch: any, guildId: string | undefined, config: Config): boolean {
     if (!isNamed(ch)) return false;
     const { id, name } = ch;
+    confirmed.add(id);
     const type = Number(ch.type) || 0;
-    const shown = id === editing ? name : cleanName(id, name, type, guildId, config);
+    const shown = editing.has(id) ? name : cleanName(id, name, type, guildId, config);
     note(id, { name, type, guildId, shown });
     if (shown === name) return false;
     ch.name = shown;
@@ -366,7 +391,7 @@ definePlugin({
         removePointerProvider = addSurfacePropsProvider("base", () => ({
             onMouseDownCapture: onMouseDown,
             onMouseOverCapture: onMouseOver,
-            onMouseLeaveCapture: () => { if (gear === "hovered") leaveGear(); },
+            onMouseLeaveCapture: () => { if (!gear?.clickedAt) endGear(); },
         }));
         const saved = await DataStore.get<Record<string, Original>>(NAMES_KEY);
         for (const [id, original] of Object.entries(saved ?? {})) {
@@ -378,7 +403,11 @@ definePlugin({
 
     stop() {
         removePointerProvider?.();
-        editing = undefined;
+        gear = undefined;
+        for (const timer of editing.values()) clearTimeout(timer);
+        editing.clear();
+        asked.clear();
+        confirmed.clear();
         clearTimeout(applyTimer);
         const config: Config = { ...getConfig(), cleaning: "off", spaces: false, casing: "none", kinds: {}, servers: {} };
         for (const id of [...originals.keys()]) {
@@ -396,7 +425,7 @@ definePlugin({
         const clean = cleanName(id, name, type, guildId, getConfig());
         if (clean === name || request.body?.name === name || !isSavedName(request.body?.name, clean, type)) return;
         request.body.name = name;
-        if (id === editing) showToast?.("Kept the original channel name. Check Keep Original Name in its menu to use the clean one.", "info");
+        if (editing.has(id)) showToast?.("Kept the original channel name. Check Keep Original Name in its menu to use the clean one.", "info");
     },
 
     contextMenus: {
@@ -409,7 +438,8 @@ definePlugin({
 
     gateway: {
         "equicord:channel-select"({ guildId }: { guildId?: string; }) {
-            stopEditing();
+            gear = undefined;
+            for (const id of [...editing.keys()]) stopEditing(id);
             applyFirst(guildId);
         },
         "equicord:guild-channels"({ guildId }: { guildId: string; }) {

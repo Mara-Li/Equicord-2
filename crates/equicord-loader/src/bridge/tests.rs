@@ -11707,6 +11707,52 @@ fn clean_channel_name_handles_channels_a_partial_ready_left_out() {
     ccn_done();
 }
 
+#[test]
+fn clean_channel_name_asks_discord_for_the_original_when_the_cache_only_has_a_clean_name() {
+    let named = |name: &str| vec![(CCN_CHANNEL.to_owned(), name.to_owned())];
+    let mut rig = ccn_rig(json!({ "id": CCN_GUILD, "channels": [] }));
+    // Phoenix's cache kept a name that was cleaned before the originals were saved.
+    let cached = ccn_channel(CCN_CHANNEL, "general-chat").to_string();
+    crate::api::state::ingest("CHANNEL_CREATE", &cached);
+    rig.after("equicord:guild-channels", r#"{"guildId":"7100"}"#);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        assert_eq!(req["path"], format!("/channels/{CCN_CHANNEL}"));
+        count.fetch_add(1, Ordering::Relaxed);
+        let text = ccn_channel(CCN_CHANNEL, CCN_NAME).to_string();
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            bytes: text.clone().into_bytes(),
+            text,
+        })
+    }));
+
+    let edit = json!([{ "id": "edit-channel", "native": true }]);
+    ccn_open_menu(&mut rig, edit.clone());
+    rig.pump();
+    assert_eq!(ccn_delivered(), named(CCN_NAME));
+    // Phoenix takes the answer in like an event from Discord.
+    let answer = ccn_channel(CCN_CHANNEL, CCN_NAME).to_string();
+    assert!(matches!(rig.before("CHANNEL_UPDATE", &answer), Some(Verdict::Pass)));
+    crate::api::state::ingest("CHANNEL_UPDATE", &answer);
+    rig.after("equicord:channel-select", r#"{"channelId":"7102","guildId":"7100"}"#);
+    assert_eq!(ccn_delivered(), named("general-chat"));
+    assert_eq!(
+        ccn_saved_name(&mut rig, json!({ "name": "general-chat" })),
+        json!({ "name": CCN_NAME })
+    );
+
+    // Discord gave the name once, so it is not asked again.
+    ccn_open_menu(&mut rig, edit);
+    rig.pump();
+    assert_eq!(ccn_delivered(), named(CCN_NAME));
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+    crate::api::rest::clear_test_mock();
+    ccn_done();
+}
+
 fn ccn_names(names: &[(&str, &str)]) -> Vec<(String, String)> {
     names
         .iter()
