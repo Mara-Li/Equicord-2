@@ -1,4 +1,5 @@
 export const setSilentTyping = equicord.native.setSilentTyping?.bind(equicord.native);
+export const askBeforeReply = equicord.native.askBeforeReply?.bind(equicord.native);
 export const openChannel = equicord.native.openChannel?.bind(equicord.native);
 export const anonymisedUploads = equicord.native.anonymisedUploads?.bind(equicord.native);
 export const selfVideo = equicord.native.selfVideo?.bind(equicord.native);

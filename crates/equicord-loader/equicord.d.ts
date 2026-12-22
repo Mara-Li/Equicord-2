@@ -795,9 +795,23 @@ declare namespace Equicord {
         detail: number;
     }
 
+    /** A reply that is about to open in the chat input. */
+    interface PendingReply {
+        channel_id: string;
+        message_id: string;
+        author_id: string;
+        /** Whether the reply opens with the mention on. Phoenix turns it off for shift and for your own messages. */
+        mention: boolean;
+        /** Whether the reply bar has the mention toggle. */
+        show_toggle: boolean;
+    }
+
     /** Rust functions registered with plugins::natives. Missing when the patch behind one failed. */
     interface Natives {
         setSilentTyping?(enabled: boolean, checkChannel?: boolean): void;
+        /** Runs the "equicord:reply-before" before handlers when a reply opens. They get a PendingReply and can answer with
+         * another mention and show_toggle. */
+        askBeforeReply?(enabled: boolean): void;
         /** Opens a channel in Phoenix's window, at a message when one is given. Leave guildId out for DMs. */
         openChannel?(channelId: string, guildId?: string | null, messageId?: string | null): boolean;
         /** Whether the anonymise button is on for each upload the composer shows, in the order the message sends them. */

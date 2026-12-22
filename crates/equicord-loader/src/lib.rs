@@ -296,6 +296,7 @@ fn on_attach() {
         status.push(patches::message_alerts::install(host));
         status.push(patches::open_channel::install(host));
         status.push(patches::channel_settings::install(host));
+        status.push(patches::reply_mention::install(host));
         status.push(crate::plugin_api::streamer_mode::install(host));
         status.push(crate::plugin_api::relative_time::install(host));
         status.push(crate::plugin_api::composer::install(host));

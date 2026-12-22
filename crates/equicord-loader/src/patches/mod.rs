@@ -51,6 +51,7 @@ pub mod plain_folder_icon;
 pub mod push_access;
 pub mod relaunch;
 pub mod repatch;
+pub mod reply_mention;
 pub mod streaming_codec_disabler;
 #[cfg(windows)]
 pub mod text_gamma;
