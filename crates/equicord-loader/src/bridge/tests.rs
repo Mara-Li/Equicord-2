@@ -11521,6 +11521,11 @@ fn clean_channel_name_shows_the_original_while_the_channel_is_edited_and_never_s
     // The rows of the menu say nothing the plugin can rely on.
     ccn_open_menu(&mut rig, json!([{ "id": "edit-channel-7101", "native": true }]));
     assert_eq!(ccn_delivered(), named(CCN_NAME));
+    rig.after("equicord:channel-select", r#"{"channelId":"7102","guildId":"7100"}"#);
+    assert_eq!(ccn_delivered(), named("general-chat"));
+    // A menu whose rows Phoenix shows in another language is not patched, only announced.
+    rig.after("equicord:channel-menu", r#"{"channelId":"7101"}"#);
+    assert_eq!(ccn_delivered(), named(CCN_NAME));
     let update = ccn_channel(CCN_CHANNEL, "🔥│ɴᴇᴡꜱ").to_string();
     assert!(matches!(rig.before("CHANNEL_UPDATE", &update), Some(Verdict::Pass)));
     crate::api::state::ingest("CHANNEL_UPDATE", &update);

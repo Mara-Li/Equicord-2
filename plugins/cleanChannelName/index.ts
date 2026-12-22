@@ -328,12 +328,15 @@ function cleanStored(channels: Record<string, any>[]) {
     for (const ch of channels) show(ch, config, true);
 }
 
+function onChannelMenu(id: string) {
+    if (!canEditChannel(id)) return;
+    if (gear?.id === id) gear = undefined;
+    startEditing(id, true);
+}
+
 const patchChannelContextMenu: NavContextMenuPatchCallback = (children, { channelId }) => {
     if (!channelId) return;
-    if (canEditChannel(channelId)) {
-        if (gear?.id === channelId) gear = undefined;
-        startEditing(channelId, true);
-    }
+    onChannelMenu(channelId);
     const list = Array.from(getIgnored());
     const isIgnored = list.includes(channelId);
     const group = findGroupChildrenByChildId("mark-channel-read", children) ?? children;
@@ -451,6 +454,7 @@ definePlugin({
             for (const id of [...editing.keys()]) stopEditing(id);
             applyFirst(guildId);
         },
+        "equicord:channel-menu": ({ channelId }: { channelId: string; }) => onChannelMenu(channelId),
         "equicord:guild-channels"({ guildId }: { guildId: string; }) {
             cleanStored(ChannelStore.getChannels(guildId));
         },
