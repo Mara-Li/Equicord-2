@@ -13,9 +13,9 @@ export const CLEANING_CHOICES = [
     { label: "Off", value: "off" },
 ] as const;
 export const CASING_CHOICES = [
-    { label: "Unchanged", value: "none" },
     { label: "Title Case", value: "title" },
     { label: "Capitalize Each Word", value: "capitalize" },
+    { label: "Unchanged", value: "none" },
 ] as const;
 const SPACES_CHOICES = [
     { label: "Dashes", value: "false" },
@@ -79,11 +79,24 @@ function ruleSelect(title: string, key: keyof Rules, choices: readonly Choice[],
     ];
 }
 
+function pageHeader(title: string): Equicord.UiNode {
+    return {
+        type: "row",
+        gap: 8,
+        align: "center",
+        justify: "between",
+        children: [
+            { type: "text", text: title, size: 16, weight: 500, flexGrow: 1 },
+            { type: "button", id: "back", label: "Back", variant: "secondary", size: "small", action: "back" },
+        ],
+    };
+}
+
 function renderKind(store: Store, kind: Kind, guildId?: string): Equicord.UiNode[] {
     const own = (guildId ? store.servers[guildId]?.kinds : store.kinds)?.[kind];
     const above = guildId ? rulesFor(store, kind) : rulesFor(store);
     return [
-        { type: "heading", title: guildId ? `${serverName(guildId)}, ${KINDS[kind].label}` : KINDS[kind].label },
+        pageHeader(guildId ? `${serverName(guildId)}, ${KINDS[kind].label}` : KINDS[kind].label),
         ...ruleSelect("Cleaning", "cleaning", CLEANING_CHOICES, own, above),
         ...ruleSelect("Dashes", "spaces", SPACES_CHOICES, own, above),
         ...ruleSelect("Letter Case", "casing", CASING_CHOICES, own, above),
@@ -103,7 +116,7 @@ function renderKind(store: Store, kind: Kind, guildId?: string): Equicord.UiNode
 function renderServer(store: Store, guildId: string): Equicord.UiNode[] {
     const server = store.servers[guildId];
     return [
-        { type: "heading", title: serverName(guildId) },
+        pageHeader(serverName(guildId)),
         { type: "switch", id: "server-enabled", label: "Clean Channel Names", description: "Turn off to show the original names of this server.", value: !server?.disabled, action: "server-enabled" },
         ...server?.disabled ? [] : kindRows(server?.kinds),
         { type: "button", id: "server-reset", label: "Use Global Settings", variant: "danger_secondary", size: "small", disabled: !server, action: "server-reset" },
@@ -129,11 +142,15 @@ function renderHome(store: Store): Equicord.UiNode[] {
     ];
 }
 
+/** Whether a kind or a server is open, which hides the global settings. */
+export function isPageOpen(): boolean {
+    return Boolean(shownKind || shownServer);
+}
+
 export function renderPages(store: Store): Equicord.UiNode {
-    const back: Equicord.UiNode = { type: "row", children: [{ type: "button", id: "back", label: "Back", variant: "secondary", size: "small", action: "back" }] };
     let children: Equicord.UiNode[];
-    if (shownKind) children = [back, ...renderKind(store, shownKind, shownServer)];
-    else if (shownServer) children = [back, ...renderServer(store, shownServer)];
+    if (shownKind) children = renderKind(store, shownKind, shownServer);
+    else if (shownServer) children = renderServer(store, shownServer);
     else children = renderHome(store);
     return { type: "stack", gap: 8, children };
 }

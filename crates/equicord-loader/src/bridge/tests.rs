@@ -11796,9 +11796,23 @@ fn clean_channel_name_kinds_and_servers_have_their_own_settings() {
         }
         ccn_applied(rig)
     };
+    // An open page takes the place of the global settings.
+    let globals_hidden = |rig: &mut Rig| {
+        let (reply, answer) = sync_channel(1);
+        rig.engine.handle(Task::CheckSettings {
+            plugin: PLUGIN.to_owned(),
+            check: None,
+            deadline: Instant::now() + BEFORE_LIMIT,
+            reply,
+        });
+        let states: Value = serde_json::from_str(&answer.recv().unwrap().unwrap()).unwrap();
+        ["cleaning", "keptCharacters", "spaces", "casing", "ignoredChannels"].map(|name| states[name]["hidden"] == true)
+    };
     let mut rig = ccn_kinds_rig();
 
+    assert_eq!(globals_hidden(&mut rig), [false; 5]);
     rig.ui_action(PLUGIN, "pages", "kind:voice", None);
+    assert_eq!(globals_hidden(&mut rig), [true; 5]);
     let page = rig.render_ui(PLUGIN, "pages").unwrap().to_string();
     assert!(page.contains("Default (Simple)") && !page.contains("Servers"), "{page}");
     rig.ui_action(PLUGIN, "pages", "rule:casing", Some("capitalize"));
@@ -11806,6 +11820,7 @@ fn clean_channel_name_kinds_and_servers_have_their_own_settings() {
     assert_eq!(applied(&mut rig), ccn_names(&[("7102", "Game-Room")]));
 
     rig.ui_action(PLUGIN, "pages", "back", None);
+    assert_eq!(globals_hidden(&mut rig), [false; 5]);
     rig.ui_action(PLUGIN, "pages", "server-search", Some("test"));
     let page = rig.render_ui(PLUGIN, "pages").unwrap().to_string();
     assert!(page.contains("server:7100"), "{page}");

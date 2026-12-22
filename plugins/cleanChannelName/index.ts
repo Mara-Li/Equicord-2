@@ -12,7 +12,7 @@ import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 import { cleanName, Config, KindRules, Rules, ServerRules, transform } from "./names";
-import { CASING_CHOICES, CLEANING_CHOICES, onPageAction, renderPages, serverMenu } from "./pages";
+import { CASING_CHOICES, CLEANING_CHOICES, isPageOpen, onPageAction, renderPages, serverMenu } from "./pages";
 
 interface Original {
     name: string;
@@ -47,6 +47,7 @@ const settings = definePluginSettings({
         description: "Simple removes emoji and separators. Advanced keeps them and only turns fancy letters into plain ones, but removes other writing systems. Off leaves the characters as written.",
         options: CLEANING_CHOICES,
         default: "simple",
+        hidden: isPageOpen,
         onChange: () => applySettings(),
     },
     keptCharacters: {
@@ -54,6 +55,7 @@ const settings = definePluginSettings({
         description: "Characters the advanced cleaning never removes, separated by commas.",
         displayName: "Characters to Keep",
         default: "│, ┃, ・, ︙",
+        hidden: isPageOpen,
         onChange: () => applySettings(),
     },
     spaces: {
@@ -61,6 +63,7 @@ const settings = definePluginSettings({
         description: "Show spaces instead of dashes.",
         displayName: "Dashes as Spaces",
         default: false,
+        hidden: isPageOpen,
         onChange: () => applySettings(),
     },
     casing: {
@@ -69,12 +72,14 @@ const settings = definePluginSettings({
         displayName: "Letter Case",
         options: CASING_CHOICES,
         default: "none",
+        hidden: isPageOpen,
         onChange: () => applySettings(),
     },
     ignoredChannels: {
         type: OptionType.STRING,
         description: "Comma separated list of channel IDs to leave untouched.",
         default: "",
+        hidden: isPageOpen,
         onChange: () => void applyIgnored(),
     },
     kinds: {
