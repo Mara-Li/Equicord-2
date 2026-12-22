@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use serde_json::Value as Json;
@@ -11,7 +11,7 @@ use crate::plugins::natives;
 use crate::utils::arguments::{self, Abi};
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::replace_direct_call;
-use crate::utils::image::{Callees, Image, Survivors, choose};
+use crate::utils::image::{Image, Survivors, choose};
 use crate::utils::ops::{Op, Operand, Target};
 
 const FILE: &[u8] = b"discord-desktop-guild-settings/src/nav/settings/channel.rs";
@@ -21,6 +21,7 @@ const NO_CHANNEL: u64 = 2;
 static READ_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 static NAME: AtomicUsize = AtomicUsize::new(0);
 static NAMES: RwLock<Option<HashMap<u64, Box<str>>>> = RwLock::new(None);
+static LAST_LOGGED: AtomicU64 = AtomicU64::new(0);
 static NO_MEMORY: AtomicBool = AtomicBool::new(false);
 
 /// Phoenix's channel, which its lookup returns by value.
@@ -105,6 +106,22 @@ fn channel_read_by(image: &Image, abi: Abi, (start, end): (usize, usize)) -> Res
     .ok_or_else(|| "does not copy a channel it looked up".to_owned())
 }
 
+/// The settings also watch the channel, and start over from it whenever it differs from their copy, the first time
+/// right after they open. That lookup is outside their file and puts the channel in an `Arc`.
+fn allocates_shared_channel(image: &Image, (start, end): (usize, usize)) -> bool {
+    let size = (size_of::<[usize; 2]>() + size_of::<Channel>()) as u64;
+    flow::walk(image, start, end, |insn, state| match insn.op {
+        Op::Call(_)
+            if state.argument(0) == Value::Constant(size)
+                && state.argument(1) == Value::Constant(align_of::<Channel>() as u64) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_some()
+}
+
 fn locate(image: &Image) -> Result<Found, String> {
     let abi = arguments::abi(image).map_err(|refusal| refusal.describe("image"))?;
     let functions = image.functions_in_file(FILE);
@@ -112,12 +129,21 @@ fn locate(image: &Image) -> Result<Found, String> {
         channel_read_by(image, abi, bounds)
     })
     .named("channel lookup")?;
-    let sites: Vec<usize> = functions
-        .iter()
-        .flat_map(|&(start, end)| image.branches(start, end, Callees::CALLS))
-        .filter(|&(_, target)| target == layout.read_channel)
-        .map(|(site, _)| site)
-        .collect();
+    let lookups = image.callers(layout.read_channel).into_iter().filter_map(|site| {
+        let bounds = image.function_bounds(site)?;
+        Some((site, bounds))
+    });
+    let (mut sites, others): (Vec<_>, Vec<_>) = lookups.partition(|(_, bounds)| functions.contains(bounds));
+    let watched = choose(others, Survivors::One, |(site, bounds)| {
+        if allocates_shared_channel(image, bounds) {
+            Ok((site, bounds))
+        } else {
+            Err("does not share the channel".to_owned())
+        }
+    })
+    .named("watched channel")?;
+    sites.push(watched);
+    let sites = sites.into_iter().map(|(site, _)| site).collect();
     Ok(Found { layout, sites })
 }
 
@@ -127,8 +153,17 @@ extern "C-unwind" fn read_channel(store: *const c_void, id: u64) -> Channel {
     let mut channel = original(store, id);
     if channel.0[0] as u32 != NO_CHANNEL as u32 {
         let names = NAMES.read().unwrap_or_else(PoisonError::into_inner);
-        if let Some(name) = names.as_ref().and_then(|names| names.get(&id)) {
+        let name = names.as_ref().and_then(|names| names.get(&id));
+        if let Some(name) = name {
             rename(&mut channel, name);
+        }
+        if LAST_LOGGED.swap(id, Ordering::Relaxed) != id {
+            let shown = if name.is_some() {
+                "the name a plugin set"
+            } else {
+                "its own name"
+            };
+            crate::log(&format!("channel_settings: channel {id} is shown with {shown}"));
         }
     }
     channel
