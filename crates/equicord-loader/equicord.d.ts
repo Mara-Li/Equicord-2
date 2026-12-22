@@ -348,6 +348,8 @@ declare namespace Equicord {
          * included, starts or stops speaking.
          * "equicord:draft-change" is sent with { channelId: string, draft: string } when a chat input's text changes.
          * "equicord:channel-select" is sent with { channelId: string, guildId: string | null } when Phoenix opens a channel.
+         * "equicord:channel-menu" is sent with { channelId: string } when the right click menu of a server channel, category
+         * or thread opens, whatever language Phoenix is in.
          * "equicord:messages-loaded" is sent with { channelId: string } when a page of a channel's history lands.
          * "equicord:guild-channels" is sent with { guildId: string } when the channels of a server Discord left out of READY
          * were fetched. ChannelStore has them with the names Discord gave them, whatever interceptors changed before. */

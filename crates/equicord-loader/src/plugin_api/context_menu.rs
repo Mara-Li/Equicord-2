@@ -8,9 +8,7 @@ use std::ffi::c_void;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-#[cfg(target_arch = "x86_64")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKind, Register};
@@ -42,6 +40,7 @@ const MAX_SUBMENU_DEPTH: u8 = 4;
 const MOST_LABELS_PER_ROW: usize = 8;
 pub const OPEN_EVENT: &str = "equicord:context-menu-open";
 pub const PATCH_EVENT: &str = "equicord:context-menu-patch";
+pub const CHANNEL_EVENT: &str = "equicord:channel-menu";
 // Menus are rebuilt on every frame they are open, so a new opening is a new context or a pause in the builds.
 const OPENING_GAP: Duration = Duration::from_millis(500);
 
@@ -123,6 +122,11 @@ static HARVESTED_CLOCK_ICON: AtomicU16 = AtomicU16::new(0xffff);
 static HARVESTED_DANGER_BYTE: AtomicUsize = AtomicUsize::new(0);
 static GUILD_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static CHANNEL_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+static TEXT_CHANNEL_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static CHANNEL_MENU: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+static CHANNEL_MENU_BUILT: AtomicBool = AtomicBool::new(false);
+static UNKNOWN_CHANNEL_MENU: AtomicBool = AtomicBool::new(false);
 static GDM_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static USER_MENU_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static LAST_MENU_CONTEXT: Mutex<Option<(extensions::LiveUiContext, MenuDetails)>> = Mutex::new(None);
@@ -1698,7 +1702,16 @@ fn transform_menu_slice(entries_ptr: *const u8, entries_len: usize) -> Option<(&
         }
         // SAFETY: `(entries_ptr, entries_len)` is Phoenix's live `&[MenuEntry]`.
         let labels = unsafe { read_slice_labels(entries_ptr, entries_len) };
-        let mut target = classify_menu(&labels)?;
+        let built = CHANNEL_MENU_BUILT.swap(false, Ordering::AcqRel);
+        let Some(mut target) = classify_menu(&labels) else {
+            if built && !UNKNOWN_CHANNEL_MENU.swap(true, Ordering::Relaxed) {
+                crate::log(&format!(
+                    "context_menu: a channel menu has no known label, plugins cannot add rows to it (first rows: {})",
+                    labels.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            return None;
+        };
         let mut ctx = extensions::live_context();
         if target == "message"
             && ctx.message_id != 0
@@ -2578,6 +2591,31 @@ fn locate_builders(image: &Image) -> [(&'static str, Result<usize, String>); 5] 
     ]
 }
 
+// Text channels, forums and categories mostly skip the "channel" builder, which is for voice channels and hands
+// everything else on to this one.
+#[cfg(target_arch = "x86_64")]
+fn locate_text_channel_builder(image: &Image) -> Result<usize, String> {
+    let found: HashSet<usize> = image
+        .find(b"EDIT_CATEGORY")
+        .into_iter()
+        .flat_map(|label| image.lea_refs(label))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    let voice = at_column(image, b"discord-desktop-channel-list/src/channel_menu.rs", 84)?;
+    let handed_on: Vec<usize> = image
+        .branches_of(voice, OUTSIDE_CODE_CALLS)
+        .into_iter()
+        .map(|(_, callee)| callee)
+        .filter(|callee| found.contains(callee))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    match handed_on[..] {
+        [builder] => Ok(builder),
+        _ => Err(format!("text channel menu not unique ({} matches)", handed_on.len())),
+    }
+}
+
 // A Vec push, inlined or not, calls grow_one with the element size and then indexes by it.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn grow_one_x86(image: &Image, calls: impl Iterator<Item = (usize, usize)>) -> Option<(usize, usize)> {
@@ -3268,6 +3306,21 @@ extern "C" fn record_guild_menu_id(guild_id: u64) {
 extern "C" fn record_channel_menu_id(channel_id: u64) {
     LAST_GDM_CHANNEL_ID.store(0, Ordering::Release);
     extensions::record_active_channel(channel_id);
+    if !extensions::is_snowflake(channel_id) {
+        return;
+    }
+    CHANNEL_MENU_BUILT.store(true, Ordering::Release);
+    if channel_menu_opened(channel_id, Instant::now()) {
+        crate::bridge::dispatch_event(CHANNEL_EVENT, json!({ "channelId": channel_id.to_string() }));
+    }
+}
+
+fn channel_menu_opened(channel_id: u64, now: Instant) -> bool {
+    let last = CHANNEL_MENU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace((channel_id, now));
+    last.is_none_or(|(id, seen)| id != channel_id || now.duration_since(seen) >= OPENING_GAP)
 }
 
 extern "C" fn record_gdm_menu_id(channel_id: u64) {
@@ -3552,7 +3605,7 @@ extern "C" fn record_menu_ids_x86(tramp: *const AtomicUsize, a1: usize, a2: usiz
         record_chat_message_menu_ids(a1 as *const u8);
     } else if std::ptr::eq(tramp, &USER_MENU_TRAMP) {
         record_user_menu_ids(a1 as u64, a2, a3, a4 as *const u64);
-    } else if std::ptr::eq(tramp, &CHANNEL_MENU_TRAMP) {
+    } else if std::ptr::eq(tramp, &CHANNEL_MENU_TRAMP) || std::ptr::eq(tramp, &TEXT_CHANNEL_MENU_TRAMP) {
         record_channel_menu_id(a1 as u64);
     } else if std::ptr::eq(tramp, &GDM_MENU_TRAMP) {
         record_gdm_menu_id(a1 as u64);
@@ -3566,6 +3619,7 @@ unsafe extern "C" {
     fn eq_message_menu_capture();
     fn eq_user_menu_capture();
     fn eq_channel_menu_capture();
+    fn eq_text_channel_menu_capture();
     fn eq_gdm_menu_capture();
     fn eq_guild_menu_capture();
 }
@@ -3587,6 +3641,11 @@ core::arch::global_asm!(
     ".p2align 4",
     "eq_channel_menu_capture:",
     "    lea r11, [rip + {channel}]",
+    "    jmp eq_menu_capture_entry",
+    ".globl eq_text_channel_menu_capture",
+    ".p2align 4",
+    "eq_text_channel_menu_capture:",
+    "    lea r11, [rip + {text_channel}]",
     "    jmp eq_menu_capture_entry",
     ".globl eq_gdm_menu_capture",
     ".p2align 4",
@@ -3628,6 +3687,7 @@ core::arch::global_asm!(
     message = sym CHAT_MSG_MENU_TRAMP,
     user = sym USER_MENU_TRAMP,
     channel = sym CHANNEL_MENU_TRAMP,
+    text_channel = sym TEXT_CHANNEL_MENU_TRAMP,
     gdm = sym GDM_MENU_TRAMP,
     guild = sym GUILD_MENU_TRAMP,
     record = sym record_menu_ids_x86,
@@ -3648,6 +3708,11 @@ core::arch::global_asm!(
     ".p2align 4",
     "eq_channel_menu_capture:",
     "    lea r11, [rip + {channel}]",
+    "    jmp eq_menu_capture_entry",
+    ".globl eq_text_channel_menu_capture",
+    ".p2align 4",
+    "eq_text_channel_menu_capture:",
+    "    lea r11, [rip + {text_channel}]",
     "    jmp eq_menu_capture_entry",
     ".globl eq_gdm_menu_capture",
     ".p2align 4",
@@ -3699,6 +3764,7 @@ core::arch::global_asm!(
     message = sym CHAT_MSG_MENU_TRAMP,
     user = sym USER_MENU_TRAMP,
     channel = sym CHANNEL_MENU_TRAMP,
+    text_channel = sym TEXT_CHANNEL_MENU_TRAMP,
     gdm = sym GDM_MENU_TRAMP,
     guild = sym GUILD_MENU_TRAMP,
     record = sym record_menu_ids_x86,
@@ -4258,6 +4324,11 @@ pub fn install(image: &Image) -> String {
             capture(channel, eq_channel_menu_capture),
             &CHANNEL_MENU_TRAMP,
         ),
+        (
+            "text_channel",
+            capture(locate_text_channel_builder(image), eq_text_channel_menu_capture),
+            &TEXT_CHANNEL_MENU_TRAMP,
+        ),
         ("gdm", capture(gdm, eq_gdm_menu_capture), &GDM_MENU_TRAMP),
         ("guild", guild, &GUILD_MENU_TRAMP),
     ] {
@@ -4730,6 +4801,17 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_menu_opens_once_until_it_closes_or_another_channel_has_it() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        assert!(channel_menu_opened(848339671629299742, at(0)));
+        assert!(!channel_menu_opened(848339671629299742, at(400)));
+        assert!(!channel_menu_opened(848339671629299742, at(800)));
+        assert!(channel_menu_opened(848339671629299743, at(900)));
+        assert!(channel_menu_opened(848339671629299743, at(1500)));
+    }
+
+    #[test]
     fn locates_the_x86_menu_builders() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
             let Some((_memory, image)) = load(variable) else {
@@ -4741,6 +4823,13 @@ mod tests {
                 let target = found.clone().unwrap_or_else(|err| panic!("{variable} {label}: {err}"));
                 pins.address(&format!("builders.{label}"), target);
             }
+            let text_channel =
+                locate_text_channel_builder(&image).unwrap_or_else(|err| panic!("{variable} text channel: {err}"));
+            assert!(
+                builders
+                    .iter()
+                    .all(|(_, found)| found.as_ref().ok() != Some(&text_channel))
+            );
             let message = builders[0].1.clone().unwrap();
             pins.pin("selection_offset", Offset(locate_selection(&image, message).unwrap()));
             let (grow_one, menu_item_new, entry_size) =

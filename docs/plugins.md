@@ -103,6 +103,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Add buttons to the title bar, or to the channel header's toolbar with `location: "channeltoolbar"` | `addHeaderBarButton` from `@api/HeaderBar` | `plugins/equiTweaks` |
 | Know when someone in your voice call starts or stops speaking | the `equicord:speaking` event | `plugins/orbolayBridge` |
 | Know when a channel is opened or its messages have loaded | the `equicord:channel-select` and `equicord:messages-loaded` events | `plugins/messageFetchTimer` |
+| Know when the right click menu of a channel opens, in any language | the `equicord:channel-menu` event | `plugins/cleanChannelName` |
 | Read or toggle your own self mute and self deafen | `MediaEngineStore` and `VoiceActions` from `@api/Stores`, the `equicord:self-voice-state` event | `plugins/micLoopbackTester` |
 | Add buttons to the user area at the bottom of the channel list | `addUserAreaButton` from `@api/UserArea` | `plugins/micLoopbackTester` |
 | Add items to the server list | `addServerListElement` from `@api/ServerList` | `plugins/hideServers` |
