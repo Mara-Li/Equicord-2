@@ -250,6 +250,7 @@ fn surface_target_json(target: crate::plugin_api::surface_classes::PointerTarget
             "surface": target.surface,
             "bounds": target.bounds,
             "nativeId": target.native_id,
+            "nativeKey": target.native_key.map(|key| key.to_string()),
         })
     };
     let mut snapshot = element(&target);
@@ -994,6 +995,12 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 super::update_message(&channel_id, &message_id, patch)
             },
         )?,
+    )?;
+    host.set(
+        "updateChannel",
+        Function::new(ctx.clone(), |channel_id: String, patch: String| {
+            serde_json::from_str(&patch).is_ok_and(|patch| crate::api::state::patch_channel(&channel_id, &patch))
+        })?,
     )?;
     let owner = name.to_owned();
     host.set(

@@ -1367,6 +1367,10 @@ export const EquicordDevs = Object.freeze({
         name: "greyxp1",
         id: "1233920168196046892",
     },
+    MaraLi: {
+        name: "Mara-Li",
+        id: "189390243676422144",
+    },
 } satisfies Record<string, Dev>);
 
 export const PermissionsBits = Object.freeze({
@@ -1392,6 +1396,7 @@ export const PermissionsBits = Object.freeze({
     USE_VAD: 1n << 25n,
     MANAGE_ROLES: 1n << 28n,
     MANAGE_GUILD_EXPRESSIONS: 1n << 30n,
+    MANAGE_THREADS: 1n << 34n,
     USE_EXTERNAL_STICKERS: 1n << 37n,
     MODERATE_MEMBERS: 1n << 40n,
     CREATE_GUILD_EXPRESSIONS: 1n << 43n,

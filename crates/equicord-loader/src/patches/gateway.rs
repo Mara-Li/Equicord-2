@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::locate::{FEW_CALLERS_SITES_MAX, OUTSIDE_DIRECT_AND_SLOT_CALLS, functions_referencing};
-use crate::api::gateway::{self, GatewayOp, OutboundVerdict};
+use crate::api::gateway::{self, GatewayOp, LocalSource, OutboundVerdict};
 use crate::log;
 use crate::utils::arguments::{self, Abi};
 #[cfg(target_arch = "aarch64")]
@@ -39,7 +39,6 @@ type Serialize = extern "C-unwind" fn(*mut [usize; 3], *const [usize; 12]) -> *m
 type DropCommand = extern "C-unwind" fn(*mut [usize; 12]);
 
 const ARGUMENTS: usize = 6;
-const LOCAL_WAKE: u64 = 500;
 const ETF_VERSION: u8 = 0x83;
 const ETF_WINDOW: usize = 9;
 // The handler's errors are 0x8000000000000000 and up, with the kind in the low byte.
@@ -145,9 +144,7 @@ fn local(session: *mut u8, now: u64, events: *mut u8) {
         return;
     }
     for _ in 0..gateway::LOCAL_QUEUE {
-        let Some(gateway::LocalFrame { bytes, updated_message }) =
-            catch_unwind(gateway::next_local_frame).ok().flatten()
-        else {
+        let Some(gateway::LocalFrame { bytes, source }) = catch_unwind(gateway::next_local_frame).ok().flatten() else {
             break;
         };
         let mut scratch = [0u64; 4];
@@ -155,20 +152,20 @@ fn local(session: *mut u8, now: u64, events: *mut u8) {
         // The wire size and flag the slice wrappers pass for a frame read off the socket.
         let wire = [0, 0, 0, bytes.len(), 1];
         let out = scratch.as_mut_ptr().cast();
-        if updated_message.is_some() {
+        if matches!(source, LocalSource::Event) {
+            handle(out, session, &frame, &bytes, wire.as_ptr(), now, events);
+        } else {
             // The updater already changed the plugin cache. Deliver only to Phoenix.
             // SAFETY: the trampoline was set before the frame and session tick detours were installed.
             let original: Handle = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
             original(out, session, &frame, wire.as_ptr(), now, events);
-        } else {
-            handle(out, session, &frame, &bytes, wire.as_ptr(), now, events);
         }
         if scratch[0] & !0xff == ERROR {
             log(&format!(
                 "gateway: Phoenix refused a local event (status {:#x})",
                 scratch[0]
             ));
-        } else if let Some(update) = updated_message
+        } else if let LocalSource::Message(update) = source
             && update.refresh_accessories
             && crate::plugin_api::message_accessories::invalidate(&update.channel_id, &update.message_id)
         {
@@ -226,7 +223,7 @@ fn deadline_detour(session: *mut u8) -> Option<u64> {
     let next = original(session)?;
     match NOW.load(Ordering::Relaxed) {
         0 => Some(next),
-        now => Some(next.min(now.saturating_add(LOCAL_WAKE))),
+        now => Some(next.min(now.saturating_add(gateway::local_wake()))),
     }
 }
 

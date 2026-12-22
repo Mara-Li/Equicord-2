@@ -74,6 +74,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Read or watch the chat input's text by channel | `DraftStore.getDraft` and `DraftStore.getDrafts` from `@api/Stores`, the `equicord:draft-change` event | `plugins/draftNavigator` |
 | Insert text at the cursor of the chat input, or replace the whole draft | `insertTextIntoChatInputBox` from `@utils/discord`, `equicord.composer.setDraft` | `plugins/quickMention` |
 | Read, watch or set streamer mode | `StreamerModeStore.enabled`, the `equicord:streamer-mode` event, `setStreamerMode` from `@utils/native` | `plugins/streamerModeOnStream` |
+| Show another channel name in the channel settings than in the rest of Phoenix | `setChannelSettingsNames` from `@utils/native` | `plugins/cleanChannelName` |
 | Round relative times like "3 days ago" down instead of to the nearest unit | `setRelativeTimeFloor` from `@utils/native` | `plugins/dontRoundMyTimestamps` |
 | Show your own activity next to Phoenix's games, music and custom status | `setLocalActivity` from `@utils/native` | `plugins/richPresence` |
 | Get a user Phoenix has cached | `getCachedUser` from `@api/Users` | `plugins/relationshipNotifier` |
@@ -89,6 +90,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Show a notification, in the app or from the operating system, with a click handler | `showNotification` from `@api/Notifications` | `plugins/betterSessions` |
 | Show toasts stacked in a screen corner, with opacity, an icon and a click handler | `showNotification` from `@api/Notifications` with `toast` | `plugins/toastNotifications` |
 | Show a notice banner at the top of the window | `showNotice` from `@api/Notices` | `plugins/customIdle` |
+| Change a channel in this client, like its name | `updateChannel` from `@api/ChannelUpdater` | `plugins/cleanChannelName` |
 | Add rows, checkboxes and submenus to right click menus | `addContextMenuItem` from `@api/ContextMenu` | `plugins/cleanChannelName` |
 | Read selected message text | `context.selectedText` in message menu patches and row renders | `plugins/replaceGoogleSearch` |
 | Read a slash command's reply target | `ctx.messageReference` in `execute(args, ctx)` | `plugins/spotifyShareCommands` keeps the target by returning content |
@@ -145,7 +147,9 @@ There are no Flux stores to read, so the loader keeps its own copy of the client
 - `PermissionStore.can` and `PermissionStore.computePermissions` apply Discord's rules from that copy: roles, the channel's overwrites (a thread uses its parent's), administrator and owner.
 - `getCachedUser` asks Phoenix's own user cache first on Windows, then this copy.
 
-`dispatchGatewayEvent(event, data)` makes Phoenix take in an event as if the gateway had sent it, only in this client, like a bot message only you see or a local edit. Phoenix takes it in on its gateway thread with the next frame or within half a second, whichever comes first. Nothing is sent to Discord for it. Plugins and the state copy see it like any other event. Only message, reaction, typing, presence, channel update and thread update events are taken. A channel or thread update replaces what Phoenix has, so pass the whole payload the gateway sent.
+`dispatchGatewayEvent(event, data)` makes Phoenix take in an event as if the gateway had sent it, only in this client, like a bot message only you see or a local edit. Phoenix takes it in on its gateway thread with the next frame or within half a second, whichever comes first. Nothing is sent to Discord for it. Plugins and the state copy see it like any other event. Only message, reaction, typing, presence, `CHANNEL_UPDATE` and `THREAD_UPDATE` events are taken. A channel event replaces the whole channel, so give it one from Discord, not only the fields that changed.
+
+`updateChannel(channelId, patch)` from `@api/ChannelUpdater` changes fields of a server channel or thread in this client only, like its name. The loader puts them in its copy of the channel and hands Phoenix the whole channel the same way. Interceptors do not see it. It returns false when `ChannelStore` does not have the channel. Discord leaves servers that did not change out of `READY`, and the loader fetches their channels when you open one. The `equicord:guild-channels` event then has the `guildId`.
 
 ## Settings
 

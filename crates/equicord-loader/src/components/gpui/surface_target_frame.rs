@@ -60,6 +60,7 @@ impl Frame {
                 id,
                 surface,
                 native_id: native_id.into(),
+                native_key: key,
                 bounds,
                 parent,
             }),
@@ -220,6 +221,7 @@ fn surface_targets_follow_native_hit_order_and_keep_identity_across_redraws() {
     assert_eq!(second.choose([61, 62].into_iter(), 20).0.unwrap().id, target.id);
     assert_ne!(second.choose([60, 62].into_iter(), 20).0.unwrap().id, target.id);
     assert!(!second.choose([61].into_iter(), 30).1);
+    assert_eq!((target.native_id.as_str(), target.native_key), ("child", Some(2)));
     let root = ElementId::Surface(20);
     assert!(second.hit_contains([999, 61].into_iter(), root));
     assert!(second.hit_contains([61].into_iter(), target.id));

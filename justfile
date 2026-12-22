@@ -27,6 +27,10 @@ build: bundle
 build-dev: bundle
     cargo build
 
+# Same as build, but rebuilds much faster and is a bit less optimized (output in target/fast)
+fast: bundle
+    cargo build --profile fast
+
 # Start Discord Phoenix once with the loader from the last release build (Linux: pass the Discord binary. macOS: pass nothing, or the .app)
 [unix]
 [positional-arguments]
@@ -69,6 +73,11 @@ inject *args:
 [windows]
 build-inject *args: build
     target\release\equicord-inject.exe --install {{ args }}
+
+# Same as build-inject, with a fast build (Windows)
+[windows]
+fast-inject: fast
+    target\fast\equicord-inject.exe --install
 
 # Remove the installed loader (Windows)
 [windows]

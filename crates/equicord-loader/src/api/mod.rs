@@ -34,6 +34,21 @@ const TEXT_PTR: usize = core::mem::offset_of!(SharedString, ptr);
 const TEXT_LEN: usize = core::mem::offset_of!(SharedString, len);
 const ARC_DATA: usize = 0x10;
 
+/// A new `Arc<str>` with one owner, in memory Phoenix can free. `None` when its allocator gives none.
+#[must_use]
+pub fn arc_str(text: &str) -> Option<*mut u8> {
+    let arc = crate::components::gpui::allocate(8, (ARC_DATA + text.len()).next_multiple_of(8));
+    if arc.is_null() {
+        return None;
+    }
+    // SAFETY: the allocation holds the strong and weak counts and then the text.
+    unsafe {
+        arc.cast::<[usize; 2]>().write([1, 1]);
+        arc.add(ARC_DATA).copy_from_nonoverlapping(text.as_ptr(), text.len());
+    }
+    Some(arc)
+}
+
 impl SharedString {
     pub fn new(text: &'static str) -> SharedString {
         SharedString {
@@ -63,12 +78,7 @@ impl SharedString {
                 at.add(INLINE_TEXT).copy_from_nonoverlapping(text.as_ptr(), text.len());
                 return Some(string);
             }
-            let arc = crate::components::gpui::allocate(8, (ARC_DATA + text.len()).next_multiple_of(8));
-            if arc.is_null() {
-                return None;
-            }
-            arc.cast::<[usize; 2]>().write([1, 1]);
-            arc.add(ARC_DATA).copy_from_nonoverlapping(text.as_ptr(), text.len());
+            let arc = arc_str(text)?;
             at.write(ARC_TAG);
             at.add(TEXT_PTR).cast::<*const u8>().write(arc);
             at.add(TEXT_LEN).cast::<usize>().write(text.len());

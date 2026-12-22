@@ -1440,10 +1440,10 @@
         "onMouseEnterCapture", "onMouseLeaveCapture",
     ];
 
-    const surfaceElement = (id, surface, bounds, nativeId, ancestors) => {
+    const surfaceElement = ({ id, surface, bounds, nativeId, nativeKey }, ancestors) => {
         const instance = { bounds, ancestors, value: null };
         instance.value = Object.freeze({
-            id, surface, nativeId,
+            id, surface, nativeId, nativeKey: nativeKey ?? undefined,
             contains(node) {
                 return node === instance.value || surfaceRecords.get(node)?.ancestors.includes(id) === true;
             },
@@ -1456,7 +1456,8 @@
         return instance;
     };
 
-    const eventSurfaceElement = ({ id, surface, bounds, nativeId }, ancestors) => {
+    const eventSurfaceElement = (snapshot, ancestors) => {
+        const { id, bounds } = snapshot;
         const mounted = surfaceElements.get(id);
         if (mounted) return mounted.value;
         const existing = surfaceTargets.get(id)?.deref();
@@ -1465,7 +1466,7 @@
             existing.ancestors = ancestors;
             return existing.value;
         }
-        const instance = surfaceElement(id, surface, bounds, nativeId, ancestors);
+        const instance = surfaceElement(snapshot, ancestors);
         surfaceTargets.set(id, new WeakRef(instance));
         releaseSurfaceTarget.register(instance, id);
         return instance.value;
@@ -1760,6 +1761,11 @@
             sendBotMessage,
             updateMessage(channelId, messageId, patch = {}) {
                 return Boolean(host.updateMessage(String(channelId), String(messageId), JSON.stringify(patch ?? {})));
+            },
+        }),
+        channels: Object.freeze({
+            updateChannel(channelId, patch = {}) {
+                return host.updateChannel(String(channelId), JSON.stringify(patch ?? {}));
             },
         }),
         users: Object.freeze({
@@ -3391,7 +3397,8 @@
         refreshSurface,
         surfaceFrame(window, elements) {
             const next = new Set();
-            for (const { id, surface, bounds, nativeId, ancestors = [] } of JSON.parse(elements)) {
+            for (const snapshot of JSON.parse(elements)) {
+                const { id, bounds, ancestors = [] } = snapshot;
                 next.add(id);
                 const existing = surfaceElements.get(id);
                 if (existing) {
@@ -3399,7 +3406,7 @@
                     existing.ancestors = ancestors;
                     continue;
                 }
-                surfaceElements.set(id, surfaceElement(id, surface, bounds, nativeId, ancestors));
+                surfaceElements.set(id, surfaceElement(snapshot, ancestors));
             }
             for (const id of surfaceFrames.get(window) ?? []) {
                 if (!next.has(id)) surfaceElements.delete(id);
