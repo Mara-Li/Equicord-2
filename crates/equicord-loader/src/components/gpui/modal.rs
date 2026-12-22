@@ -2254,7 +2254,7 @@ fn text_input_size(image: &Image, input_child: usize) -> Result<usize, String> {
 // The sticker upload form builds its description TextArea right before it names it.
 fn prepare_text_area(image: &Image, inputs: &Inputs) -> Result<[usize; 2], String> {
     let site = anchor(image, b"sticker-description")?;
-    let (start, end) = image.function_bounds(site).ok_or("sticker form outside a function")?;
+    let start = image.function_start(site).ok_or("sticker form outside a function")?;
     let area_new = *direct_calls(image, start, site - start, false)?
         .last()
         .ok_or("TextArea::new missing")?;
@@ -2266,13 +2266,22 @@ fn prepare_text_area(image: &Image, inputs: &Inputs) -> Result<[usize; 2], Strin
         .flat_map(|name| image.lea_refs(name))
         .filter_map(|site| image.function_start(site))
         .collect();
-    let area_child = direct_calls(image, site, end - site, false)?
-        .into_iter()
-        .find(|&call| {
-            direct_calls(image, call, 0x40, true)
-                .is_ok_and(|calls| calls.first().is_some_and(|first| into_any.contains(first)))
+    // The sticker form adds its TextArea to a form field, which keeps its children elsewhere than a Div. The Div child
+    // is the one that pushes with the same function as TextInput's.
+    let [_, div_push, ..] = direct_calls(image, inputs.input_child, 0x60, false)?[..] else {
+        return Err("TextInput Div child changed".to_owned());
+    };
+    let area_child = into_any
+        .iter()
+        .flat_map(|&into_any| callers(image, into_any))
+        .filter_map(|at| image.function_bounds(at))
+        .find(|&(start, end)| {
+            end - start < 0x100
+                && direct_calls(image, start, end - start, false)
+                    .is_ok_and(|calls| calls.len() >= 2 && into_any.contains(&calls[0]) && calls[1] == div_push)
         })
-        .ok_or("TextArea Div child missing")?;
+        .ok_or("TextArea Div child missing")?
+        .0;
     if text_input_size(image, area_child)? > size_of::<InputBuffer>() {
         return Err("TextArea layout changed".to_owned());
     }
@@ -5092,6 +5101,8 @@ mod tests {
             pins.address("new", area_new);
             pins.address("child", area_child);
             pins.pin("size", Size(text_input_size(&image, area_child).unwrap()));
+            let pushes = |child| direct_calls(&image, child, 0x60, false).unwrap()[1];
+            assert_eq!(pushes(area_child), pushes(inputs.input_child), "{variable}");
         }
     }
 
