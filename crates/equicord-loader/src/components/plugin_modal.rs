@@ -6,8 +6,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -117,6 +117,7 @@ enum ModalMode {
     Custom { id: u64, owner: String },
     ScrollableAlert,
     ScrollableConfirm { id: u64, owner: String },
+    NativeConfirm(Arc<dyn Fn() + Send + Sync>),
 }
 
 #[derive(Clone)]
@@ -240,6 +241,14 @@ fn dispatch_modal_action(action: &str, value: Option<&str>) {
         }
         ModalMode::ScrollableAlert => {
             if action == CLOSE_ACTION {
+                let _ = close_view_modal();
+            }
+        }
+        ModalMode::NativeConfirm(confirm) => {
+            if action == CONFIRM_ACTION {
+                let _ = close_view_modal();
+                confirm();
+            } else if action == CLOSE_ACTION {
                 let _ = close_view_modal();
             }
         }
@@ -588,6 +597,26 @@ pub fn open_scrollable_alert(title: String, message: String) -> bool {
 }
 
 pub fn open_scrollable_confirm(id: u64, owner: String, title: String, message: String, confirm_text: String) -> bool {
+    open_confirm(ModalMode::ScrollableConfirm { id, owner }, title, message, confirm_text)
+}
+
+pub fn open_native_confirm(
+    title: String,
+    message: String,
+    confirm_text: String,
+    confirm: impl FnOnce() + Send + 'static,
+) -> bool {
+    let pending = Mutex::new(Some(confirm));
+    let mode = ModalMode::NativeConfirm(Arc::new(move || {
+        let action = pending.lock().unwrap_or_else(|err| err.into_inner()).take();
+        if let Some(action) = action {
+            action();
+        }
+    }));
+    open_confirm(mode, title, message, confirm_text)
+}
+
+fn open_confirm(mode: ModalMode, title: String, message: String, confirm_text: String) -> bool {
     let lines: Vec<Value> = message
         .split('\n')
         .map(|line| {
@@ -626,7 +655,7 @@ pub fn open_scrollable_confirm(id: u64, owner: String, title: String, message: S
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .replace(ActivePluginModal {
-            mode: ModalMode::ScrollableConfirm { id, owner },
+            mode,
             title,
             size: MODAL_SIZE_LG,
             body,
@@ -867,7 +896,11 @@ fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             for child in node["children"].as_array().into_iter().flatten() {
                 inner = g.child(inner, render_node(g, child, depth + 1));
             }
-            let height = node["height"].as_f64().map(|v| v as f32);
+            let mut height = node["height"].as_f64().map(|v| v as f32);
+            if let Some(reserved) = node["reservedHeight"].as_f64().filter(|&v| v > 0.0) {
+                let available = Gpui::render_viewport().map_or(340.0, |[_, h]| (h - reserved as f32).max(80.0));
+                height = Some(height.map_or(available, |h| h.min(available)));
+            }
             let max_height = node["maxHeight"].as_f64().map(|v| v as f32);
             let width = node["width"].as_f64().map(|v| v as f32);
             let grow = node["flexGrow"].as_f64().is_some_and(|v| v > 0.0);
@@ -1049,6 +1082,15 @@ fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let uid: u64 = node["userId"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let name = node["name"].as_str().unwrap_or("?");
             let px = node["size"].as_f64().unwrap_or(36.0) as f32;
+            if let Some((asset, _)) = node["src"]
+                .as_str()
+                .filter(|url| url.starts_with("https://"))
+                .and_then(crate::plugin_api::notifications::loaded_image)
+            {
+                return g.style(g.rounded_image_with_radius(asset, px, px * 0.5), |style| {
+                    style.flex_shrink(0.0)
+                });
+            }
             let mana_size: u8 = if px <= 18.0 {
                 0
             } else if px <= 22.0 {
@@ -1307,8 +1349,9 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
         .as_f64()
         .filter(|&width| width.is_finite() && width > 0.0)
     {
+        let width = Gpui::render_viewport().map_or(width as f32, |[w, _]| (width as f32).min((w - 96.0).max(100.0)));
         root = g.style(root, |style| {
-            style.px::<1>(style.layout.size, width as f32);
+            style.px::<1>(style.layout.size, width);
             style.px::<1>(style.layout.min_size, 0.0);
         });
     } else if let Some(mw) = min_width {

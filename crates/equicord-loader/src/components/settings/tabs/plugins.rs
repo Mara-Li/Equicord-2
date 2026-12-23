@@ -1374,16 +1374,21 @@ fn render_extension_node_at(
                 return g.div();
             };
             let label = node["label"].as_str().unwrap_or_default();
+            let light = node["light"] == true;
+            let [background, hover] = crate::plugin_api::profile_sections::COLLECTION_COLORS.get();
             let mut collection = g.style(row(g, 4.0, SPACE_BETWEEN), |style| {
                 style.width(1.0);
                 style.px::<4>(style.layout.padding, 8.0);
                 style.px::<4>(style.layout.corner_radii, 8.0);
-                style.background([0.0, 0.0, 1.0, 0.14]);
+                if let Some(color) = background.or_else(|| g.theme_color("user-profile-overlay-background")) {
+                    style.background(color);
+                }
             });
-            collection = g.hover_background(collection, [0.0, 0.0, 1.0, 0.22]);
-            let title = g.style(g.text(label, 12.0, 500.0, TEXT), |style| {
-                style.put(style.layout.text_color, 0u32)
-            });
+            if let Some(color) = hover.or_else(|| g.theme_color("user-profile-overlay-background-hover")) {
+                collection = g.hover_background(collection, color);
+            }
+            let foreground = if light { [0.0, 0.0, 0.05, 1.0] } else { TEXT };
+            let title = g.text(label, 12.0, 500.0, foreground);
             collection = g.child(collection, title);
             let mut tiles = g.style(row(g, 4.0, FLEX_END), |style| {
                 style.flex_shrink(0.0);
