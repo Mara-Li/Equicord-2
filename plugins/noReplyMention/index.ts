@@ -1,6 +1,7 @@
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, MessageStore } from "@api/Stores";
+import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { askBeforeReply } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -91,6 +92,10 @@ function shouldMention(authorId: string, guildId?: string): boolean {
     return settings.store.shouldPingListed ? isListed : !isListed;
 }
 
+function applyShift(isExempt: boolean, isHoldingShift: boolean): boolean {
+    return settings.store.inverseShiftReply ? isHoldingShift !== isExempt : !isHoldingShift && isExempt;
+}
+
 definePlugin({
     name: "NoReplyMention",
     description: "Disables reply pings by default",
@@ -103,11 +108,26 @@ definePlugin({
         for (const g of GuildStore.getGuilds()) {
             recordGuildMembers(g?.id, g?.members);
         }
+        askBeforeReply?.(true);
     },
 
     stop() {
+        askBeforeReply?.(false);
         msgAuthors.clear();
         memberRoles.clear();
+    },
+
+    gatewayBefore: {
+        "equicord:reply-before"(reply: Equicord.PendingReply) {
+            if (reply.author_id === UserStore.getCurrentUser()?.id) return;
+            const channel = ChannelStore.getChannel(reply.channel_id);
+            const guildId = typeof channel?.guild_id === "string" ? channel.guild_id : undefined;
+            return {
+                ...reply,
+                mention: applyShift(shouldMention(reply.author_id, guildId), !reply.mention),
+                show_toggle: reply.show_toggle || Boolean(channel && !guildId && settings.store.dmMentionToggle),
+            };
+        },
     },
 
     gateway: {
@@ -171,6 +191,8 @@ definePlugin({
     },
 
     onBeforeRestRequest(req) {
+        // The reply already carries what the toggle showed.
+        if (askBeforeReply) return;
         if (req.method !== "POST" || !req.body || typeof req.body !== "object") return;
         const urlMatch = /^\/channels\/(\d+)\/messages(?:\?|$)/.exec(req.url);
         if (!urlMatch) return;
@@ -205,7 +227,7 @@ definePlugin({
 
         const isExempt = target ? shouldMention(target.authorId, target.guildId) : !settings.store.shouldPingListed;
         const wasSuppressed = req.body.allowed_mentions?.replied_user === false;
-        const ping = settings.store.inverseShiftReply ? wasSuppressed !== isExempt : !wasSuppressed && isExempt;
+        const ping = applyShift(isExempt, wasSuppressed);
 
         if (!req.body.allowed_mentions || typeof req.body.allowed_mentions !== "object") {
             req.body.allowed_mentions = { parse: ["users", "roles", "everyone"] };
