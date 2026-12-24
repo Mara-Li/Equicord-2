@@ -18,6 +18,7 @@ pub mod better_upload_button;
 pub mod block_krisp;
 pub mod blur_nsfw;
 pub mod bypass_pin_prompt;
+pub mod channel_settings;
 pub mod cleaner_channel_groups;
 pub mod clickable_roles;
 pub mod color_sighted;

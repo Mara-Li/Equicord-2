@@ -867,6 +867,10 @@ declare namespace Equicord {
         setLocalActivity?(id: string, activity: Record<string, any> | null): boolean;
         /** Rounds relative times like "3 days ago" down instead of to the nearest unit. */
         setRelativeTimeFloor?(enabled: boolean): boolean;
+        /** Sets the names the settings page of these channels shows and compares with when it saves, by channel id. null
+         * goes back to the name Phoenix has. The channel list and the rest of Phoenix keep theirs. Missing when the
+         * settings page was not found. */
+        setChannelSettingsNames?(names: Record<string, string | null>): void;
         /** Your own self mute and self deafen settings, null before Phoenix has a voice client. `equicord.gateway.on`
          * gets `equicord:self-voice-state` with the same object when either changes. */
         selfVoiceState?(): { mute: boolean; deaf: boolean } | null;
