@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::locate::{FEW_CALLERS_SITES_MAX, OUTSIDE_DIRECT_AND_SLOT_CALLS, functions_referencing};
-use crate::api::gateway::{self, GatewayOp, OutboundVerdict};
+use crate::api::gateway::{self, GatewayOp, LocalSource, OutboundVerdict};
 use crate::log;
 use crate::utils::arguments::{self, Abi};
 #[cfg(target_arch = "aarch64")]
@@ -145,9 +145,7 @@ fn local(session: *mut u8, now: u64, events: *mut u8) {
         return;
     }
     for _ in 0..gateway::LOCAL_QUEUE {
-        let Some(gateway::LocalFrame { bytes, updated_message }) =
-            catch_unwind(gateway::next_local_frame).ok().flatten()
-        else {
+        let Some(gateway::LocalFrame { bytes, source }) = catch_unwind(gateway::next_local_frame).ok().flatten() else {
             break;
         };
         let mut scratch = [0u64; 4];
@@ -155,20 +153,20 @@ fn local(session: *mut u8, now: u64, events: *mut u8) {
         // The wire size and flag the slice wrappers pass for a frame read off the socket.
         let wire = [0, 0, 0, bytes.len(), 1];
         let out = scratch.as_mut_ptr().cast();
-        if updated_message.is_some() {
+        if matches!(source, LocalSource::Event) {
+            handle(out, session, &frame, &bytes, wire.as_ptr(), now, events);
+        } else {
             // The updater already changed the plugin cache. Deliver only to Phoenix.
             // SAFETY: the trampoline was set before the frame and session tick detours were installed.
             let original: Handle = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
             original(out, session, &frame, wire.as_ptr(), now, events);
-        } else {
-            handle(out, session, &frame, &bytes, wire.as_ptr(), now, events);
         }
         if scratch[0] & !0xff == ERROR {
             log(&format!(
                 "gateway: Phoenix refused a local event (status {:#x})",
                 scratch[0]
             ));
-        } else if let Some(update) = updated_message
+        } else if let LocalSource::Message(update) = source
             && update.refresh_accessories
             && crate::plugin_api::message_accessories::invalidate(&update.channel_id, &update.message_id)
         {

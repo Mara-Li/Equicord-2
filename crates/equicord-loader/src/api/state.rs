@@ -401,18 +401,27 @@ fn record_channel(state: &mut ClientState, ch: &Value, guild_id: Option<&str>) {
     };
     let resolved_guild = guild_id.or_else(|| ch.get("guild_id").and_then(Value::as_str));
     state.read_states.channel(ch, resolved_guild);
-    let mut entry = json!({
-        "id": id,
-        "type": ch.get("type").and_then(Value::as_u64).unwrap_or(0),
-        "name": ch.get("name").and_then(Value::as_str).unwrap_or(""),
-        "topic": ch.get("topic").and_then(Value::as_str).unwrap_or(""),
-        "rate_limit_per_user": ch.get("rate_limit_per_user").and_then(Value::as_u64).unwrap_or(0),
-        "last_message_id": ch.get("last_message_id").cloned().unwrap_or(Value::Null),
-        "parent_id": ch.get("parent_id").cloned().unwrap_or(Value::Null),
-        "user_limit": ch.get("user_limit").and_then(Value::as_u64).unwrap_or(0),
-        "nsfw": ch.get("nsfw").and_then(Value::as_bool).unwrap_or(false),
-        "permission_overwrites": ch.get("permission_overwrites").cloned().unwrap_or_else(|| json!([])),
-    });
+    let mut entry = ch.clone();
+    if let Some(fields) = entry.as_object_mut() {
+        // Only sent with a new or synced thread.
+        fields.remove("newly_created");
+        fields.remove("member");
+        for (key, default) in [
+            ("type", json!(0)),
+            ("name", json!("")),
+            ("topic", json!("")),
+            ("rate_limit_per_user", json!(0)),
+            ("last_message_id", Value::Null),
+            ("parent_id", Value::Null),
+            ("user_limit", json!(0)),
+            ("nsfw", json!(false)),
+            ("permission_overwrites", json!([])),
+        ] {
+            if fields.get(key).is_none_or(Value::is_null) {
+                fields.insert(key.to_owned(), default);
+            }
+        }
+    }
     if let Some(gid) = resolved_guild {
         entry["guild_id"] = Value::String(gid.to_owned());
     }
@@ -1013,7 +1022,7 @@ pub fn ingest(event: &str, data_json: &str) {
         "THREAD_LIST_SYNC" => {
             let guild = data["guild_id"].as_str();
             for thread in data["threads"].as_array().into_iter().flatten() {
-                state.read_states.channel(thread, guild);
+                record_channel(state, thread, guild);
             }
             for member in data["members"].as_array().into_iter().flatten() {
                 state.read_states.joined_thread(&member["id"], true);
@@ -1507,6 +1516,7 @@ pub fn hydrate_guild_async(guild_id: u64) {
                         s.guilds.insert(gid_str2.clone(), compact(&shell));
                     }
                 });
+                crate::bridge::dispatch_event("equicord:guild-channels", json!({ "guildId": gid_str2 }));
             }
         });
     }
@@ -1956,6 +1966,52 @@ fn parse_edit_lines(val: &Value) -> Vec<EditHistoryLine> {
     lines
 }
 
+/// Changes fields of a cached server channel in this client and has Phoenix take the result in.
+/// False when the channel is not cached, or on a build that takes no local events.
+pub fn patch_channel(channel_id: &str, patch: &Map<String, Value>) -> bool {
+    let Ok(channel) = channel_id.parse::<u64>() else {
+        return false;
+    };
+    let mut queued = false;
+    with_state_mut(|state| {
+        let Some((Some(_), raw)) = state.channels.get_mut(channel_id) else {
+            return;
+        };
+        let Ok(Value::Object(mut fields)) = serde_json::from_str(raw) else {
+            return;
+        };
+        queued = crate::api::gateway::queue_channel(channel);
+        if queued {
+            fields.extend(
+                patch
+                    .iter()
+                    .filter(|(key, _)| !matches!(key.as_str(), "id" | "guild_id" | "type"))
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+            *raw = compact(&Value::Object(fields));
+        }
+    });
+    queued
+}
+
+/// The event that hands Phoenix the cached copy of a server channel.
+pub(crate) fn channel_update(channel: u64) -> Option<(&'static str, String)> {
+    with_state(|state| {
+        let (guild, raw) = state.channels.get(&channel.to_string())?;
+        guild.as_ref()?;
+        let mut data: Value = serde_json::from_str(raw).ok()?;
+        if let Some(latest) = state.read_states.latest(channel) {
+            data["last_message_id"] = json!(latest.to_string());
+        }
+        let thread = matches!(data["type"].as_u64(), Some(10..=12));
+        Some((
+            if thread { "THREAD_UPDATE" } else { "CHANNEL_UPDATE" },
+            data.to_string(),
+        ))
+    })
+    .flatten()
+}
+
 /// Applies a partial JSON patch onto a cached message in-place (for `@api/MessageUpdater` parity)
 /// AND records a live `MessageRowOverride` so `MessageRow::render` immediately reflects hidden
 /// messages, hidden media, edited text, deleted styling, colored edit diffs, or injected embeds
@@ -2384,7 +2440,9 @@ mod tests {
         assert_eq!(cached["content"], "**local**");
         assert_eq!(cached["pinned"], true);
         assert_eq!(frames.len(), 1);
-        let update = frames[0].updated_message.as_ref().expect("local message patch");
+        let gateway::LocalSource::Message(update) = &frames[0].source else {
+            panic!("expected a local message patch");
+        };
         assert_eq!(
             (update.channel_id.as_str(), update.message_id.as_str()),
             (channel, message)
@@ -2402,6 +2460,77 @@ mod tests {
                     "embeds": [{"title": "local embed"}], "attachments": []
                 }
             })
+        );
+    }
+
+    #[test]
+    fn a_patched_channel_reaches_phoenix_whole_and_with_what_came_after_the_patch() {
+        use crate::api::gateway;
+
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let (guild, channel, thread, dm) = ("1000", "2000", "3000", "4000");
+        reset();
+        ingest(
+            "READY",
+            &json!({
+                "user": { "id": "848339671629299742", "username": "thororen" },
+                "private_channels": [{ "id": dm, "type": 1, "recipient_ids": ["1"] }],
+                "guilds": [{
+                    "id": guild,
+                    "channels": [{
+                        "id": channel, "type": 2, "name": "lounge", "topic": null, "position": 4, "bitrate": 64000,
+                        "last_message_id": "5000"
+                    }],
+                    "threads": [{ "id": thread, "type": 11, "name": "plans", "member": { "flags": 1 } }]
+                }]
+            })
+            .to_string(),
+        );
+        let name = |name: &str| Map::from_iter([("name".to_owned(), json!(name)), ("id".to_owned(), json!("1"))]);
+        gateway::disable_local();
+        let refused = patch_channel(channel, &name("early"));
+        let untouched = query("channel", channel, "")["name"].clone();
+        gateway::enable_local();
+        let patched = [channel, thread, dm, "6000"].map(|id| patch_channel(id, &name("local")));
+        ingest(
+            "CHANNEL_UPDATE",
+            &json!({
+                "id": channel, "guild_id": guild, "type": 2, "name": "renamed", "position": 5, "last_message_id": "4999"
+            })
+            .to_string(),
+        );
+        let frames: Vec<_> = std::iter::from_fn(gateway::next_local_frame).collect();
+        let waiting = gateway::has_local_frames();
+        gateway::disable_local();
+        reset();
+
+        assert!(!refused);
+        assert_eq!(untouched, "lounge");
+        assert_eq!(patched, [true, true, false, false]);
+        assert!(!waiting);
+        assert!(
+            frames
+                .iter()
+                .all(|frame| matches!(frame.source, gateway::LocalSource::Channel))
+        );
+        let frames: Vec<Value> = frames
+            .iter()
+            .map(|frame| serde_json::from_slice(&frame.bytes).unwrap())
+            .collect();
+        assert_eq!(
+            frames,
+            [
+                json!({ "op": 0, "s": null, "t": "CHANNEL_UPDATE", "d": {
+                    "id": channel, "guild_id": guild, "type": 2, "name": "renamed", "topic": "", "position": 5,
+                    "last_message_id": "5000", "parent_id": null, "user_limit": 0, "rate_limit_per_user": 0,
+                    "nsfw": false, "permission_overwrites": []
+                } }),
+                json!({ "op": 0, "s": null, "t": "THREAD_UPDATE", "d": {
+                    "id": thread, "guild_id": guild, "type": 11, "name": "local", "topic": "",
+                    "last_message_id": null, "parent_id": null, "user_limit": 0, "rate_limit_per_user": 0,
+                    "nsfw": false, "permission_overwrites": []
+                } }),
+            ]
         );
     }
 

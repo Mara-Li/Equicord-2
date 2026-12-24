@@ -995,6 +995,12 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             },
         )?,
     )?;
+    host.set(
+        "updateChannel",
+        Function::new(ctx.clone(), |channel_id: String, patch: String| {
+            serde_json::from_str(&patch).is_ok_and(|patch| crate::api::state::patch_channel(&channel_id, &patch))
+        })?,
+    )?;
     let owner = name.to_owned();
     host.set(
         "overlay",

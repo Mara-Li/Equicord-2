@@ -1762,6 +1762,11 @@
                 return Boolean(host.updateMessage(String(channelId), String(messageId), JSON.stringify(patch ?? {})));
             },
         }),
+        channels: Object.freeze({
+            updateChannel(channelId, patch = {}) {
+                return host.updateChannel(String(channelId), JSON.stringify(patch ?? {}));
+            },
+        }),
         users: Object.freeze({
             get(id) {
                 const user = host.getUser(String(id));

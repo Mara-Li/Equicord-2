@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -211,7 +211,15 @@ enum LocalEvent {
 
 pub(crate) struct LocalFrame {
     pub(crate) bytes: Vec<u8>,
-    pub(crate) updated_message: Option<LocalMessageUpdate>,
+    pub(crate) source: LocalSource,
+}
+
+// Where a local frame comes from. The state copy already holds what `Message` and `Channel` change,
+// so those two go to Phoenix alone.
+pub(crate) enum LocalSource {
+    Event,
+    Message(LocalMessageUpdate),
+    Channel,
 }
 
 pub(crate) struct LocalMessageUpdate {
@@ -221,8 +229,11 @@ pub(crate) struct LocalMessageUpdate {
 }
 
 static LOCAL: Mutex<VecDeque<LocalEvent>> = Mutex::new(VecDeque::new());
+// Channels whose cached copy Phoenix still has to take in. The copy is read on delivery, so it is never stale.
+static CHANNELS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 static LOCAL_READY: AtomicBool = AtomicBool::new(false);
 static LOCAL_PENDING: AtomicBool = AtomicBool::new(false);
+static CHANNELS_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn enable_local() {
     LOCAL_READY.store(true, Ordering::Release);
@@ -234,10 +245,43 @@ pub fn disable_local() {
         queue.clear();
         LOCAL_PENDING.store(false, Ordering::Release);
     }
+    CHANNELS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CHANNELS_PENDING.store(false, Ordering::Release);
 }
 
 pub fn has_local_frames() -> bool {
-    LOCAL_PENDING.load(Ordering::Acquire)
+    LOCAL_PENDING.load(Ordering::Acquire) || CHANNELS_PENDING.load(Ordering::Acquire)
+}
+
+pub fn queue_channel(channel: u64) -> bool {
+    let mut channels = CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+    if !LOCAL_READY.load(Ordering::Acquire) {
+        return false;
+    }
+    channels.insert(channel);
+    CHANNELS_PENDING.store(true, Ordering::Release);
+    true
+}
+
+fn next_channel_frame() -> Option<LocalFrame> {
+    loop {
+        let channel = {
+            let mut channels = CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+            let channel = channels.pop_first();
+            CHANNELS_PENDING.store(!channels.is_empty(), Ordering::Release);
+            channel?
+        };
+        if let Some((event, data)) = crate::api::state::channel_update(channel) {
+            return Some(LocalFrame {
+                bytes: local_frame(event, &data),
+                source: LocalSource::Channel,
+            });
+        }
+    }
+}
+
+fn local_frame(event: &str, data: &str) -> Vec<u8> {
+    format!(r#"{{"op":0,"s":null,"t":"{event}","d":{data}}}"#).into_bytes()
 }
 
 pub fn dispatch_local(event: &str, data: &str) -> Result<(), String> {
@@ -329,10 +373,13 @@ pub(crate) fn next_local_frame() -> Option<LocalFrame> {
         let mut local = LOCAL.lock().ok()?;
         let event = local.pop_front();
         LOCAL_PENDING.store(!local.is_empty(), Ordering::Release);
-        event?
+        event
     };
-    let (event, data, updated_message) = match event {
-        LocalEvent::Gateway(event, data) => (event, data, None),
+    let Some(event) = event else {
+        return next_channel_frame();
+    };
+    let (event, data, source) = match event {
+        LocalEvent::Gateway(event, data) => (event, data, LocalSource::Event),
         LocalEvent::MessagePatch {
             channel_id,
             message_id,
@@ -348,7 +395,7 @@ pub(crate) fn next_local_frame() -> Option<LocalFrame> {
             (
                 "MESSAGE_UPDATE",
                 Value::Object(fields).to_string(),
-                Some(LocalMessageUpdate {
+                LocalSource::Message(LocalMessageUpdate {
                     channel_id,
                     message_id,
                     refresh_accessories,
@@ -357,8 +404,8 @@ pub(crate) fn next_local_frame() -> Option<LocalFrame> {
         }
     };
     Some(LocalFrame {
-        bytes: format!(r#"{{"op":0,"s":null,"t":"{event}","d":{data}}}"#).into_bytes(),
-        updated_message,
+        bytes: local_frame(event, &data),
+        source,
     })
 }
 
