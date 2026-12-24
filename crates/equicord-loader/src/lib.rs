@@ -124,6 +124,8 @@ fn on_attach() {
     let mut status = vec![
         host.as_ref()
             .map_or_else(|| "gate: host image not found".to_owned(), patches::gate::open),
+        host.as_ref()
+            .map_or_else(|| "app access: host image not found".to_owned(), patches::app_access::open),
     ];
     status.extend(answers.iter().map(|answers| match answers {
         Ok((_, restored)) => restored.clone(),
@@ -261,6 +263,7 @@ fn on_attach() {
         status.push(patches::plain_folder_icon::install(host));
         status.push(patches::color_sighted::install(host));
         status.push(patches::better_activities::install(host));
+        status.push(patches::banners_everywhere::install(host));
         status.push(patches::no_role_headers::install(host));
         status.push(patches::force_owner_crown::install(host));
         status.push(patches::clickable_roles::install(host));
@@ -270,6 +273,7 @@ fn on_attach() {
         status.push(patches::always_expand_profiles::install(host));
         status.push(patches::always_expand_roles::install(host));
         status.extend(patches::always_trust::install(host));
+        status.extend(patches::at_someone::install(host));
         status.push(patches::mic_loopback_tester::install(host));
         status.push(crate::plugin_api::self_voice::install(host));
         status.push(crate::plugin_api::speaking::install(host));
@@ -280,12 +284,16 @@ fn on_attach() {
         status.push(patches::open_channel::install(host));
         status.push(patches::channel_settings::install(host));
         status.push(patches::reply_mention::install(host));
+        status.push(patches::authorize_page::install(host));
+        status.push(patches::account_panel_server_profile::install(host));
         status.push(crate::plugin_api::streamer_mode::install(host));
         status.push(crate::plugin_api::relative_time::install(host));
         status.push(crate::plugin_api::composer::install(host));
         status.push(crate::plugin_api::self_video::install(host));
         status.push(patches::anonymise_file_names::install(host));
         status.push(patches::auto_zipper::install(host));
+        status.push(patches::edit_attachments::install(host));
+        status.push(patches::always_animate::install(host));
     } else {
         status.push("native_plugins: host image not found".to_owned());
     }
@@ -392,7 +400,6 @@ fn on_attach() {
                     }
                 });
             }
-            #[cfg(any(windows, target_os = "macos"))]
             if let Some(host) = &host {
                 timings.run(StartupStep::UsersPrepare, || api::users::prepare(host));
             }
@@ -450,7 +457,6 @@ enum StartupStep {
     WindowsPatches,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     GpuiPrepare,
-    #[cfg(any(windows, target_os = "macos"))]
     UsersPrepare,
     BridgeStart,
     ReleaseTables,
@@ -473,7 +479,6 @@ impl StartupStep {
             Self::WindowsPatches => "windows_patches",
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::GpuiPrepare => "gpui::prepare",
-            #[cfg(any(windows, target_os = "macos"))]
             Self::UsersPrepare => "users::prepare",
             Self::BridgeStart => "bridge::start",
             Self::ReleaseTables => "release_tables",

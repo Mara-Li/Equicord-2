@@ -352,6 +352,9 @@ declare namespace Equicord {
          * "equicord:speaking" is sent with { userId: string, speakingFlags: number } when someone in your call, you
          * included, starts or stops speaking.
          * "equicord:draft-change" is sent with { channelId: string, draft: string } when a chat input's text changes.
+         * "equicord:message-edit" is sent with { channelId: string, messageId: string } when you start editing a message.
+         * "equicord:edit-paste" is sent with { channelId: string, messageId: string, files?: { name: string, bytesBase64: string }[], error?: string }
+         * when files are pasted while editing a message and AddAttachments is on.
          * "equicord:channel-select" is sent with { channelId: string, guildId: string | null } when Phoenix opens a channel.
          * "equicord:messages-loaded" is sent with { channelId: string } when a page of a channel's history lands.
          * "equicord:guild-channels" is sent with { guildId: string } when the channels of a server Discord left out of READY
@@ -819,6 +822,8 @@ declare namespace Equicord {
         askBeforeReply?(enabled: boolean): void;
         /** Opens a channel in Phoenix's window, at a message when one is given. Leave guildId out for DMs. */
         openChannel?(channelId: string, guildId?: string | null, messageId?: string | null): boolean;
+        /** Opens your profile popout above `trigger`, your server profile when a guild is given. */
+        openAccountPanelProfile?(guildId: string | null, trigger: { x: number; y: number; width: number; height: number; }): boolean;
         /** Whether the anonymise button is on for each upload the composer shows, in the order the message sends them. */
         anonymisedUploads?(): boolean[];
         /** Whether your camera is on, null before Phoenix has a voice client. */
@@ -888,6 +893,12 @@ declare namespace Equicord {
         /** Toggles self mute or self deafen the way Phoenix's keybinds do. False when it can't. */
         toggleSelfMute?(): boolean;
         toggleSelfDeaf?(): boolean;
+        /** Draws each user's banner behind their member list row, keyed by user id. Null takes them away. */
+        setMemberBanners?(banners: Record<string, string> | null): boolean;
+        /** Takes the answer of USRBG's `/users` as text. Its banners win over `setMemberBanners` while USRBG is on. */
+        setUsrbgBanners?(list: string): boolean;
+        /** The banner hashes of the profiles the current account has cached, keyed by user id. */
+        profileBanners?(): Record<string, { banner: string; fetchedAt: number; }>;
         listPluginSettings?(): Record<string, string[]>;
         getDebugInfo?(): {
             equicordVersion: string;
@@ -1097,8 +1108,10 @@ declare namespace Equicord {
         danger?: boolean;
         /** headerBar: the title bar ("headerbar", the default) or the channel toolbar ("channeltoolbar"). */
         location?: "headerbar" | "channeltoolbar" | "roles";
-        /** chatBox: only the main chat ("main"), or the main chat and the thread sidebar ("any"). Every composer when unset. */
-        chat?: "main" | "any";
+        /** chatBox: only the main chat ("main"), the main chat and the thread sidebar ("any"), or the box a message is edited in ("edit"), where clicks carry channelId and messageId. Every composer when unset. */
+        chat?: "main" | "any" | "edit";
+        /** chatBox: with chat "edit", only while one of these messages is edited. */
+        messageIds?: string[];
         chatBarButtonWrapper?: { open: boolean; priority?: number; hideWhenDisabled?: boolean; };
         /** userArea: colors the icon like a muted button (redGlow) or in Discord's warning orange (orangeGlow). */
         redGlow?: boolean;
@@ -1484,6 +1497,12 @@ declare const equicord: {
             }): boolean;
             remove(navId: string, id: string): boolean;
             list(navId?: string): Equicord.UiExtensionEntry[];
+            /** Opens a menu of your own at the pointer. A function is asked again after a click that keeps the menu open. */
+            open(
+                event: Pick<Equicord.SurfacePointerEvent, "clientX" | "clientY">,
+                navId: string,
+                items: Equicord.UiMenuItem[] | (() => Equicord.UiMenuItem[]),
+            ): boolean;
             addPatch(navId: string | readonly string[], patch: Equicord.NavContextMenuPatchCallback): void;
             removePatch(navId: string, patch: Equicord.NavContextMenuPatchCallback): boolean;
             removePatch(navId: readonly string[], patch: Equicord.NavContextMenuPatchCallback): boolean[];

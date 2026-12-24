@@ -37,10 +37,10 @@ fast: bundle
 launch *args:
     target/release/equicord-inject "$@"
 
-# Start Discord Phoenix once with the loader from the last release build
+# Start Discord Phoenix once with the loader from the last release build. Pass a folder for an install elsewhere
 [windows]
-launch:
-    target\release\equicord-inject.exe
+launch *args:
+    target\release\equicord-inject.exe {{ args }}
 
 # Build, then launch
 [unix]
@@ -50,8 +50,8 @@ build-launch *args: build
 
 # Build, then launch
 [windows]
-build-launch: build
-    target\release\equicord-inject.exe
+build-launch *args: build
+    target\release\equicord-inject.exe {{ args }}
 
 # Same as build-launch, with a debug build
 [unix]
@@ -61,8 +61,8 @@ dev *args: build-dev
 
 # Same as build-launch, with a debug build
 [windows]
-dev: build-dev
-    cargo run -p equicord-inject
+dev *args: build-dev
+    cargo run -p equicord-inject -- {{ args }}
 
 # Install the loader from the last release build into Discord Phoenix (Windows)
 [windows]
@@ -81,8 +81,8 @@ fast-inject: fast
 
 # Remove the installed loader (Windows)
 [windows]
-uninject:
-    cargo run --release -p equicord-inject -- --uninstall
+uninject *args:
+    cargo run --release -p equicord-inject -- --uninstall {{ args }}
 
 # Run equicord-devkit, a separate workspace. Pass the Discord binary
 [unix]

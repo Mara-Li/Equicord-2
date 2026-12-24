@@ -1,10 +1,16 @@
+pub mod account_panel_server_profile;
 pub mod advanced_permissions;
 pub mod alt_krisp_switch;
+pub mod always_animate;
 pub mod always_expand_profiles;
 pub mod always_expand_roles;
 pub mod always_trust;
 pub mod anonymise_file_names;
+pub mod app_access;
+pub(crate) mod authorize_page;
+pub mod at_someone;
 pub mod auto_zipper;
+pub mod banners_everywhere;
 pub mod better_activities;
 pub mod better_folders;
 pub mod better_gif_picker;
@@ -22,6 +28,7 @@ pub mod declared;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod declutter;
 pub mod disable_call_idle;
+pub mod edit_attachments;
 pub mod font_loader;
 pub mod force_owner_crown;
 pub mod gate;

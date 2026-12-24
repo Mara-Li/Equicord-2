@@ -189,7 +189,7 @@ enum InputKind {
     Area,
     Password { masked: bool },
 }
-// TextArea::new and its Div child. The TextArea takes the same FieldState as TextInput.
+// TextArea::new and its into_any. The TextArea takes the same FieldState as TextInput.
 static AREAS: OnceLock<[usize; 2]> = OnceLock::new();
 static PLACEHOLDER: OnceLock<usize> = OnceLock::new();
 // The strong FieldState handle is never dropped, so the entity keeps its text and focus.
@@ -2240,6 +2240,10 @@ fn text_input_size(image: &Image, input_child: usize) -> Result<usize, String> {
     let into_any = *direct_calls(image, input_child, 0x40, false)?
         .first()
         .ok_or("TextInput into AnyElement missing")?;
+    element_size(image, into_any)
+}
+
+fn element_size(image: &Image, into_any: usize) -> Result<usize, String> {
     let size =
         flow::argument_registers(arguments::abi(image).map_err(|refusal| refusal.describe("TextInput size"))?)[2];
     ops::code(image, into_any, into_any + 0x30)
@@ -2254,7 +2258,7 @@ fn text_input_size(image: &Image, input_child: usize) -> Result<usize, String> {
 // The sticker upload form builds its description TextArea right before it names it.
 fn prepare_text_area(image: &Image, inputs: &Inputs) -> Result<[usize; 2], String> {
     let site = anchor(image, b"sticker-description")?;
-    let start = image.function_start(site).ok_or("sticker form outside a function")?;
+    let (start, end) = image.function_bounds(site).ok_or("sticker form outside a function")?;
     let area_new = *direct_calls(image, start, site - start, false)?
         .last()
         .ok_or("TextArea::new missing")?;
@@ -2266,26 +2270,16 @@ fn prepare_text_area(image: &Image, inputs: &Inputs) -> Result<[usize; 2], Strin
         .flat_map(|name| image.lea_refs(name))
         .filter_map(|site| image.function_start(site))
         .collect();
-    // The sticker form adds its TextArea to a form field, which keeps its children elsewhere than a Div. The Div child
-    // is the one that pushes with the same function as TextInput's.
-    let [_, div_push, ..] = direct_calls(image, inputs.input_child, 0x60, false)?[..] else {
-        return Err("TextInput Div child changed".to_owned());
-    };
-    let area_child = into_any
-        .iter()
-        .flat_map(|&into_any| callers(image, into_any))
-        .filter_map(|at| image.function_bounds(at))
-        .find(|&(start, end)| {
-            end - start < 0x100
-                && direct_calls(image, start, end - start, false)
-                    .is_ok_and(|calls| calls.len() >= 2 && into_any.contains(&calls[0]) && calls[1] == div_push)
-        })
-        .ok_or("TextArea Div child missing")?
-        .0;
-    if text_input_size(image, area_child)? > size_of::<InputBuffer>() {
+    // The form's own child call wants a 0x90 byte container with its children at 0, not a Div.
+    let area_into_any = direct_calls(image, site, end - site, false)?
+        .into_iter()
+        .filter_map(|call| direct_calls(image, call, 0x40, true).ok()?.first().copied())
+        .find(|first| into_any.contains(first))
+        .ok_or("TextArea into AnyElement missing")?;
+    if element_size(image, area_into_any)? > size_of::<InputBuffer>() {
         return Err("TextArea layout changed".to_owned());
     }
-    Ok([area_new, area_child])
+    Ok([area_new, area_into_any])
 }
 
 // Phoenix passes this string to the setter as a field's placeholder.
@@ -3876,6 +3870,25 @@ impl Gpui {
         built.ok()
     }
 
+    pub fn current_user(app: *mut c_void) -> Option<u64> {
+        let id = WORKSPACE.load(Ordering::Relaxed);
+        if app.is_null() || id == 0 {
+            return None;
+        }
+        let (avatars, &scope) = (AVATARS.get()?, SCOPE.get()?);
+        // SAFETY: the account lookup build_native_avatar makes, a session entry holds its client at 0x20.
+        unsafe {
+            let mut key = [0u64; 2];
+            eq_call_pair(&[app as u64, id], scope, &mut key);
+            let session: extern "C" fn(u64, u64, usize) -> usize = transmute(avatars.session);
+            let entry = session(key[0], key[1], app as usize);
+            if entry == 0 {
+                return None;
+            }
+            crate::api::users::current(((entry + 0x20) as *const usize).read())
+        }
+    }
+
     fn build_native_avatar(&self, user: u64, name: &str, size: u8) -> Result<Div, AvatarOutcome> {
         #[repr(C)]
         struct Options {
@@ -4054,7 +4067,7 @@ impl Gpui {
             InputKind::Password { masked } => Some((PASSWORD_INPUT.get()?, masked)),
             InputKind::Text | InputKind::Area => None,
         };
-        let [element_new, element_child] = match kind {
+        let [element_new, element_add] = match kind {
             InputKind::Area => *AREAS.get()?,
             InputKind::Text | InputKind::Password { .. } => [inputs.input_new, inputs.input_child],
         };
@@ -4141,8 +4154,15 @@ impl Gpui {
             {
                 let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(element_new);
                 new(input.0.as_mut_ptr(), &fields[id].handle);
-                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(element_child);
-                child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), input.0.as_mut_ptr());
+                if let InputKind::Area = kind {
+                    let mut element = [0u64; 4];
+                    let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(element_add);
+                    into_any(element.as_mut_ptr(), input.0.as_mut_ptr());
+                    out = self.push_any(parent, element);
+                } else {
+                    let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(element_add);
+                    child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), input.0.as_mut_ptr());
+                }
             }
             #[cfg(target_arch = "aarch64")]
             {
@@ -4151,20 +4171,30 @@ impl Gpui {
                     input.0.as_mut_ptr(),
                     [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
                 );
-                arm64::call_sret(
-                    element_child,
-                    out.0.as_mut_ptr(),
-                    [
-                        parent.0.as_mut_ptr() as usize,
-                        input.0.as_mut_ptr() as usize,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
-                );
+                if let InputKind::Area = kind {
+                    let mut element = [0u64; 4];
+                    arm64::call_sret(
+                        element_add,
+                        element.as_mut_ptr().cast(),
+                        [input.0.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
+                    );
+                    out = self.push_any(parent, element);
+                } else {
+                    arm64::call_sret(
+                        element_add,
+                        out.0.as_mut_ptr(),
+                        [
+                            parent.0.as_mut_ptr() as usize,
+                            input.0.as_mut_ptr() as usize,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                    );
+                }
             }
         }
         drop(fields);
@@ -5095,14 +5125,12 @@ mod tests {
             let m = modals(&image, super::super::locate::section_renderer(&image).unwrap()).unwrap();
             let inputs =
                 prepare_inputs(&image, m.entity.unwrap().lookup).unwrap_or_else(|refusal| refused("inputs", refusal));
-            let [area_new, area_child] =
+            let [area_new, area_into_any] =
                 prepare_text_area(&image, &inputs).unwrap_or_else(|refusal| refused("text area", refusal));
             let mut pins = Pins::open(&image, "modal.text_area");
             pins.address("new", area_new);
-            pins.address("child", area_child);
-            pins.pin("size", Size(text_input_size(&image, area_child).unwrap()));
-            let pushes = |child| direct_calls(&image, child, 0x60, false).unwrap()[1];
-            assert_eq!(pushes(area_child), pushes(inputs.input_child), "{variable}");
+            pins.address("into_any", area_into_any);
+            pins.pin("size", Size(element_size(&image, area_into_any).unwrap()));
         }
     }
 

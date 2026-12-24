@@ -12480,3 +12480,28 @@ fn clean_channel_name_kinds_and_servers_have_their_own_settings() {
     assert_eq!(applied(&mut rig), ccn_names(&[(CCN_CHANNEL, "💬┃general-chat")]));
     ccn_done();
 }
+
+#[test]
+fn the_edit_box_button_is_only_for_your_own_messages() {
+    let mut rig = Rig::new();
+    crate::api::state::ingest("READY", r#"{"user":{"id":"848339671629299742","username":"thororen"}}"#);
+    rig.builtin("AddAttachments");
+    rig.pump();
+    for (id, author) in [("7101", "848339671629299742"), ("7102", "1")] {
+        crate::api::state::ingest(
+            "MESSAGE_CREATE",
+            &json!({ "id": id, "channel_id": "7100", "type": 0, "flags": 0, "author": { "id": author }, "attachments": [] })
+                .to_string(),
+        );
+        rig.after(
+            "equicord:message-edit",
+            &json!({ "channelId": "7100", "messageId": id }).to_string(),
+        );
+    }
+    rig.pump();
+    let entries = crate::plugin_api::extensions::visible_for_slot("chat_button");
+    let button = entries.iter().find(|entry| entry.owner == "AddAttachments").unwrap();
+    assert_eq!(button.meta["chat"], "edit");
+    assert_eq!(button.meta["messageIds"], json!(["7101"]));
+    plugins::unregister("AddAttachments");
+}
