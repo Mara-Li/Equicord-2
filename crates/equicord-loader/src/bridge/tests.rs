@@ -3737,11 +3737,12 @@ fn clean_channel_name_one_ping_per_dm_and_voice_join_messages() {
     // CleanChannelName
     settings_model::put("plugins.CleanChannelName.ignoredChannels", json!("keep-ch"));
     rig.builtin("CleanChannelName");
-    let ch = json!({ "id": "111", "name": "🔥│ɢᴇɴᴇʀᴀʟ-ᴄʜᴀᴛ", "type": 0 }).to_string();
+    let ch = json!({ "id": "111", "guild_id": "110", "name": "🔥│ɢᴇɴᴇʀᴀʟ-ᴄʜᴀᴛ", "type": 0 }).to_string();
     let Some(Verdict::Replace(out)) = rig.before("CHANNEL_CREATE", &ch) else {
         panic!("expected CleanChannelName rewrite");
     };
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["name"], "general-chat");
+    crate::api::state::ingest("CHANNEL_CREATE", &out);
     let save = json!({ "method": "PATCH", "url": "/channels/111", "body": { "name": "general-chat", "topic": "t" } });
     let Some(Verdict::Replace(out)) = rig.before("equicord:rest-before", &save.to_string()) else {
         panic!("expected the original name in the channel save");
@@ -3765,16 +3766,17 @@ fn clean_channel_name_one_ping_per_dm_and_voice_join_messages() {
         let key = "plugins.CleanChannelName.ignoredChannels";
         settings_model::put(key, json!(ids));
         rig.engine.handle(Task::Setting(key.to_owned()));
+        rig.pump();
         std::iter::from_fn(crate::api::gateway::next_local_frame)
             .map(|frame| serde_json::from_slice(&frame.bytes).unwrap())
             .collect()
     };
-    for ids in ["keep-ch,111", "keep-ch"] {
+    for (ids, name) in [("keep-ch,111", "🔥│ɢᴇɴᴇʀᴀʟ-ᴄʜᴀᴛ"), ("keep-ch", "general-chat")] {
         let frames = set_ignored(ids);
         assert_eq!(frames.len(), 1, "one live update after ignoredChannels became {ids}");
         assert_eq!(frames[0]["t"], "CHANNEL_UPDATE");
         assert_eq!(frames[0]["d"]["id"], "111");
-        assert_eq!(frames[0]["d"]["name"], "🔥│ɢᴇɴᴇʀᴀʟ-ᴄʜᴀᴛ");
+        assert_eq!(frames[0]["d"]["name"], name);
     }
     crate::api::gateway::disable_local();
     settings_model::put("plugins.CleanChannelName.ignoredChannels", json!(""));
@@ -12002,6 +12004,400 @@ fn platform_indicators_appear_in_chat_once_the_presence_arrives() {
         assert_eq!(icons(row), [json!(icon)]);
     }
     plugins::unregister("PlatformIndicators");
+}
+
+const CCN_GUILD: &str = "7100";
+const CCN_CHANNEL: &str = "7101";
+const CCN_NAME: &str = "🔥│ɢᴇɴᴇʀᴀʟ-ᴄʜᴀᴛ";
+
+fn ccn_channel(id: &str, name: &str) -> Value {
+    json!({ "id": id, "guild_id": CCN_GUILD, "type": 0, "name": name, "position": 3 })
+}
+
+// The names of the channels Phoenix was told about since the last call.
+fn ccn_delivered() -> Vec<(String, String)> {
+    std::iter::from_fn(crate::api::gateway::next_local_frame)
+        .map(|frame| {
+            let frame: Value = serde_json::from_slice(&frame.bytes).unwrap();
+            let thread = frame["d"]["type"] == 11;
+            assert_eq!(frame["t"], if thread { "THREAD_UPDATE" } else { "CHANNEL_UPDATE" });
+            assert_eq!(frame["d"]["position"], 3);
+            let text = |key: &str| frame["d"][key].as_str().unwrap().to_owned();
+            (text("id"), text("name"))
+        })
+        .collect()
+}
+
+fn ccn_reset_settings() {
+    let defaults = json!({
+        "ignoredChannels": "", "cleaning": "simple", "spaces": false, "casing": "none",
+        "keptCharacters": "│, ┃, ・, ︙", "kinds": {}, "servers": {},
+    });
+    for (name, value) in defaults.as_object().unwrap() {
+        settings_model::put(&format!("plugins.CleanChannelName.{name}"), value.clone());
+    }
+}
+
+fn ccn_rig(guild: Value) -> Rig {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::gateway::disable_local();
+    crate::api::gateway::enable_local();
+    ccn_reset_settings();
+    rig.builtin("CleanChannelName");
+    let ready =
+        json!({ "user": { "id": "848339671629299742", "username": "thororen" }, "guilds": [guild] }).to_string();
+    let ready = match rig.before("READY", &ready) {
+        Some(Verdict::Replace(cleaned)) => cleaned,
+        _ => ready,
+    };
+    crate::api::state::ingest("READY", &ready);
+    rig
+}
+
+fn ccn_set(rig: &mut Rig, name: &str, value: Value) {
+    let key = format!("plugins.CleanChannelName.{name}");
+    settings_model::put(&key, value);
+    rig.engine.handle(Task::Setting(key));
+    rig.pump();
+}
+
+fn ccn_ignore(rig: &mut Rig, ids: &str) {
+    ccn_set(rig, "ignoredChannels", json!(ids));
+}
+
+// The names after a changed setting, once every server had its turn.
+fn ccn_applied(rig: &mut Rig) -> Vec<(String, String)> {
+    rig.pump();
+    rig.engine.fire_all_timers();
+    rig.pump();
+    let mut names = ccn_delivered();
+    names.sort();
+    names
+}
+
+fn ccn_saved_name(rig: &mut Rig, body: Value) -> Value {
+    let request = json!({ "method": "PATCH", "url": format!("/channels/{CCN_CHANNEL}"), "body": body });
+    let Some(Verdict::Replace(sent)) = rig.before("equicord:rest-before", &request.to_string()) else {
+        panic!("the request was not answered");
+    };
+    serde_json::from_str::<Value>(&sent).unwrap()["body"].clone()
+}
+
+fn ccn_done() {
+    crate::api::gateway::disable_local();
+    crate::api::state::reset();
+    ccn_reset_settings();
+    plugins::unregister("CleanChannelName");
+}
+
+#[test]
+fn clean_channel_name_follows_its_setting_and_reverts_when_it_is_turned_off() {
+    let named = |name: &str| vec![(CCN_CHANNEL.to_owned(), name.to_owned())];
+    let mut rig = ccn_rig(json!({
+        "id": CCN_GUILD, "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME), ccn_channel("7102", "plain")],
+    }));
+    let name = || crate::api::state::query("channel", CCN_CHANNEL, "")["name"].clone();
+    assert_eq!(name(), "general-chat");
+    assert!(ccn_delivered().is_empty());
+
+    ccn_ignore(&mut rig, CCN_CHANNEL);
+    assert_eq!(ccn_delivered(), named(CCN_NAME));
+    ccn_ignore(&mut rig, &format!("{CCN_CHANNEL},7102"));
+    assert!(ccn_delivered().is_empty());
+    ccn_ignore(&mut rig, "");
+    assert_eq!(ccn_delivered(), named("general-chat"));
+
+    rig.disable("CleanChannelName");
+    assert_eq!(ccn_delivered(), named(CCN_NAME));
+    assert_eq!(name(), CCN_NAME);
+
+    let key = "plugins.CleanChannelName.enabled";
+    settings_model::set(key, true);
+    rig.engine.handle(Task::Setting(key.to_owned()));
+    rig.pump();
+    assert_eq!(ccn_delivered(), named("general-chat"));
+    ccn_done();
+}
+
+#[test]
+fn clean_channel_name_gives_the_channel_settings_the_original_name_and_leaves_the_list_clean() {
+    static TOLD: Mutex<BTreeMap<String, Value>> = Mutex::new(BTreeMap::new());
+    plugins::natives::register("setChannelSettingsNames", |args| {
+        let names = args[0].as_object().ok_or("expected an object")?.clone();
+        TOLD.lock().unwrap().extend(names);
+        Ok(Value::Null)
+    });
+    let told = |id: &str| TOLD.lock().unwrap().get(id).cloned();
+    let mut rig = ccn_rig(json!({
+        "id": CCN_GUILD, "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME), ccn_channel("7102", "plain")],
+        "threads": [{ "id": "7104", "guild_id": CCN_GUILD, "type": 11, "name": "🎉-party", "position": 3 }],
+    }));
+    assert_eq!(told(CCN_CHANNEL), Some(json!(CCN_NAME)));
+    assert_eq!(told("7102"), None);
+    assert_eq!(told("7104"), Some(json!("🎉-party")));
+
+    // A right click shows nothing else in the list.
+    let menu = json!({
+        "navId": "channel-context", "navIds": ["channel-context"], "channelId": CCN_CHANNEL, "children": [[]],
+    });
+    let _ = rig.before("equicord:context-menu-patch", &menu.to_string());
+    assert!(ccn_delivered().is_empty());
+    // The settings started from the original name, so the clean one is what the user typed.
+    assert_eq!(
+        ccn_saved_name(&mut rig, json!({ "name": "general-chat" })),
+        json!({ "name": "general-chat" })
+    );
+
+    let update = ccn_channel(CCN_CHANNEL, "🔥│ɴᴇᴡꜱ").to_string();
+    assert!(matches!(
+        rig.before("CHANNEL_UPDATE", &update),
+        Some(Verdict::Replace(_))
+    ));
+    assert_eq!(told(CCN_CHANNEL), Some(json!("🔥│ɴᴇᴡꜱ")));
+    let update = ccn_channel(CCN_CHANNEL, "news").to_string();
+    let _ = rig.before("CHANNEL_UPDATE", &update);
+    assert_eq!(told(CCN_CHANNEL), Some(Value::Null));
+
+    rig.disable("CleanChannelName");
+    assert_eq!(told("7104"), Some(Value::Null));
+    let key = "plugins.CleanChannelName.enabled";
+    settings_model::set(key, true);
+    rig.engine.handle(Task::Setting(key.to_owned()));
+    rig.pump();
+    assert_eq!(told("7104"), Some(json!("🎉-party")));
+    ccn_done();
+    plugins::natives::unregister("setChannelSettingsNames");
+}
+
+#[test]
+fn clean_channel_name_never_saves_the_clean_name_when_the_channel_settings_were_not_found() {
+    let mut rig = ccn_rig(json!({ "id": CCN_GUILD, "channels": [ccn_channel(CCN_CHANNEL, CCN_NAME)] }));
+    for (sent, saved) in [
+        (
+            json!({ "name": "general-chat", "topic": "hi" }),
+            json!({ "name": CCN_NAME, "topic": "hi" }),
+        ),
+        (json!({ "topic": "hi" }), json!({ "topic": "hi" })),
+        (json!({ "name": "news" }), json!({ "name": "news" })),
+    ] {
+        assert_eq!(ccn_saved_name(&mut rig, sent), saved);
+    }
+    ccn_ignore(&mut rig, CCN_CHANNEL);
+    assert_eq!(
+        ccn_saved_name(&mut rig, json!({ "name": "general-chat" })),
+        json!({ "name": "general-chat" })
+    );
+    ccn_done();
+}
+
+#[test]
+fn clean_channel_name_handles_channels_a_partial_ready_left_out() {
+    let named = |name: &str| vec![(CCN_CHANNEL.to_owned(), name.to_owned())];
+    let partial = json!({
+        "id": CCN_GUILD, "data_mode": "partial", "partial_updates": { "channels": [ccn_channel("7103", "🎉-party")] },
+    });
+    let mut rig = ccn_rig(partial);
+    assert_eq!(crate::api::state::query("channel", "7103", "")["name"], "party");
+
+    // What the loader does when the server is opened.
+    let fetched = ccn_channel(CCN_CHANNEL, CCN_NAME).to_string();
+    crate::api::state::ingest("CHANNEL_UPDATE", &fetched);
+    rig.after("equicord:guild-channels", r#"{"guildId":"7100"}"#);
+    assert_eq!(ccn_delivered(), named("general-chat"));
+    rig.after("equicord:guild-channels", r#"{"guildId":"7100"}"#);
+    assert!(ccn_delivered().is_empty());
+
+    // The next start gets another READY without the channel. Its original name is still known.
+    rig.engine.fire_all_timers();
+    plugins::unregister("CleanChannelName");
+    rig.engine = Engine::new().unwrap();
+    crate::api::state::reset();
+    rig.builtin("CleanChannelName");
+    rig.pump();
+    assert_eq!(
+        ccn_saved_name(&mut rig, json!({ "name": "general-chat" })),
+        json!({ "name": CCN_NAME })
+    );
+    let sink = fetched.clone();
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        assert_eq!(req["path"], format!("/channels/{CCN_CHANNEL}"));
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            text: sink.clone(),
+            bytes: sink.clone().into_bytes(),
+        })
+    }));
+    ccn_ignore(&mut rig, CCN_CHANNEL);
+    assert_eq!(ccn_delivered(), named(CCN_NAME));
+    crate::api::rest::clear_test_mock();
+    ccn_done();
+}
+
+fn ccn_names(names: &[(&str, &str)]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .map(|&(id, name)| (id.to_owned(), name.to_owned()))
+        .collect()
+}
+
+fn ccn_kinds_rig() -> Rig {
+    let mut voice = ccn_channel("7102", "🔊 ɢᴀᴍᴇ-ʀᴏᴏᴍ");
+    voice["type"] = json!(2);
+    ccn_rig(json!({
+        "id": CCN_GUILD, "name": "Test Server",
+        "channels": [ccn_channel(CCN_CHANNEL, "💬┃𝗴𝗲𝗻𝗲𝗿𝗮𝗹-ᴄʜᴀᴛ"), voice, ccn_channel("7103", "plain-talk")],
+    }))
+}
+
+#[test]
+fn clean_channel_name_options_apply_to_every_channel_at_once() {
+    let mut rig = ccn_kinds_rig();
+    let name = |id: &str| crate::api::state::query("channel", id, "")["name"].clone();
+    assert_eq!(name(CCN_CHANNEL), "general-chat");
+    assert_eq!(name("7103"), "plain-talk");
+
+    ccn_set(&mut rig, "cleaning", json!("advanced"));
+    assert_eq!(
+        ccn_applied(&mut rig),
+        ccn_names(&[(CCN_CHANNEL, "💬┃general-chat"), ("7102", "🔊 game-room")])
+    );
+    ccn_set(&mut rig, "casing", json!("capitalize"));
+    assert_eq!(
+        ccn_applied(&mut rig),
+        ccn_names(&[
+            (CCN_CHANNEL, "💬┃General-Chat"),
+            ("7102", "🔊 Game-Room"),
+            ("7103", "Plain-Talk")
+        ])
+    );
+    ccn_set(&mut rig, "spaces", json!(true));
+    ccn_set(&mut rig, "casing", json!("title"));
+    assert_eq!(
+        ccn_applied(&mut rig),
+        ccn_names(&[
+            (CCN_CHANNEL, "💬┃General chat"),
+            ("7102", "🔊 Game room"),
+            ("7103", "Plain talk")
+        ])
+    );
+
+    // Discord writes the name of a text channel its own way.
+    for sent in ["💬┃General chat", "💬┃general-chat"] {
+        assert_eq!(
+            ccn_saved_name(&mut rig, json!({ "name": sent })),
+            json!({ "name": "💬┃𝗴𝗲𝗻𝗲𝗿𝗮𝗹-ᴄʜᴀᴛ" })
+        );
+    }
+
+    ccn_set(&mut rig, "cleaning", json!("off"));
+    ccn_set(
+        &mut rig,
+        "kinds",
+        json!({ "voice": { "spaces": false, "casing": "none" } }),
+    );
+    assert_eq!(
+        ccn_applied(&mut rig),
+        ccn_names(&[(CCN_CHANNEL, "💬┃𝗴𝗲𝗻𝗲𝗿𝗮𝗹 ᴄʜᴀᴛ"), ("7102", "🔊 ɢᴀᴍᴇ-ʀᴏᴏᴍ")])
+    );
+
+    rig.disable("CleanChannelName");
+    let mut reverted = ccn_delivered();
+    reverted.sort();
+    assert_eq!(
+        reverted,
+        ccn_names(&[(CCN_CHANNEL, "💬┃𝗴𝗲𝗻𝗲𝗿𝗮𝗹-ᴄʜᴀᴛ"), ("7103", "plain-talk")])
+    );
+    ccn_done();
+}
+
+#[test]
+fn clean_channel_name_kinds_and_servers_have_their_own_settings() {
+    const PLUGIN: &str = "CleanChannelName";
+    let setting = |name: &str| settings_model::value(&format!("plugins.CleanChannelName.{name}"));
+    // The rig does not hear the settings a plugin writes.
+    let applied = |rig: &mut Rig| {
+        for name in ["kinds", "servers"] {
+            let key = format!("plugins.CleanChannelName.{name}");
+            rig.engine.handle(Task::Setting(key));
+        }
+        ccn_applied(rig)
+    };
+    // An open page takes the place of the global settings.
+    let globals_hidden = |rig: &mut Rig| {
+        let (reply, answer) = sync_channel(1);
+        rig.engine.handle(Task::CheckSettings {
+            plugin: PLUGIN.to_owned(),
+            check: None,
+            deadline: Instant::now() + BEFORE_LIMIT,
+            reply,
+        });
+        let states: Value = serde_json::from_str(&answer.recv().unwrap().unwrap()).unwrap();
+        ["cleaning", "keptCharacters", "spaces", "casing", "ignoredChannels"].map(|name| states[name]["hidden"] == true)
+    };
+    let mut rig = ccn_kinds_rig();
+
+    assert_eq!(globals_hidden(&mut rig), [false; 5]);
+    rig.ui_action(PLUGIN, "pages", "kind:voice", None);
+    assert_eq!(globals_hidden(&mut rig), [true; 5]);
+    let page = rig.render_ui(PLUGIN, "pages").unwrap().to_string();
+    assert!(page.contains("Default (Simple)") && !page.contains("Servers"), "{page}");
+    rig.ui_action(PLUGIN, "pages", "rule:casing", Some("capitalize"));
+    assert_eq!(setting("kinds"), Some(json!({ "voice": { "casing": "capitalize" } })));
+    assert_eq!(applied(&mut rig), ccn_names(&[("7102", "Game-Room")]));
+
+    rig.ui_action(PLUGIN, "pages", "back", None);
+    assert_eq!(globals_hidden(&mut rig), [false; 5]);
+    rig.ui_action(PLUGIN, "pages", "server-search", Some("test"));
+    let page = rig.render_ui(PLUGIN, "pages").unwrap().to_string();
+    assert!(page.contains("server:7100"), "{page}");
+    rig.ui_action(PLUGIN, "pages", "server:7100", None);
+    rig.ui_action(PLUGIN, "pages", "kind:voice", None);
+    let page = rig.render_ui(PLUGIN, "pages").unwrap().to_string();
+    assert!(page.contains("Default (Capitalize Each Word)"), "{page}");
+    rig.ui_action(PLUGIN, "pages", "rule:spaces", Some("true"));
+    assert_eq!(
+        setting("servers"),
+        Some(json!({ CCN_GUILD: { "kinds": { "voice": { "spaces": true } } } }))
+    );
+    assert_eq!(applied(&mut rig), ccn_names(&[("7102", "Game Room")]));
+    // The default again leaves nothing behind.
+    rig.ui_action(PLUGIN, "pages", "rule:spaces", Some(""));
+    assert_eq!(setting("servers"), Some(json!({})));
+    assert_eq!(applied(&mut rig), ccn_names(&[("7102", "Game-Room")]));
+
+    let click = |rig: &mut Rig, row: &str| {
+        let menu = json!({
+            "navId": "guild-context", "navIds": ["guild-context"], "guildId": CCN_GUILD,
+            "children": [[{ "id": "privacy", "native": true }]],
+        });
+        let Some(Verdict::Replace(menu)) = rig.before("equicord:context-menu-patch", &menu.to_string()) else {
+            panic!("the menu was not patched");
+        };
+        assert!(menu.contains(row), "{menu}");
+        rig.click(
+            "context_menu",
+            PLUGIN,
+            row,
+            json!({ "target": "guild-context", "guildId": CCN_GUILD }),
+        );
+    };
+    click(&mut rig, "vc-clean-channel-name-server-enabled");
+    assert_eq!(setting("servers"), Some(json!({ CCN_GUILD: { "disabled": true } })));
+    assert_eq!(
+        applied(&mut rig),
+        ccn_names(&[(CCN_CHANNEL, "💬┃𝗴𝗲𝗻𝗲𝗿𝗮𝗹-ᴄʜᴀᴛ"), ("7102", "🔊 ɢᴀᴍᴇ-ʀᴏᴏᴍ")])
+    );
+    click(&mut rig, "vc-clean-channel-name-server-reset");
+    assert_eq!(setting("servers"), Some(json!({})));
+    assert_eq!(
+        applied(&mut rig),
+        ccn_names(&[(CCN_CHANNEL, "general-chat"), ("7102", "Game-Room")])
+    );
+    click(&mut rig, "vc-clean-channel-name-text-cleaning-advanced");
+    assert_eq!(applied(&mut rig), ccn_names(&[(CCN_CHANNEL, "💬┃general-chat")]));
+    ccn_done();
 }
 
 #[test]
