@@ -1,0 +1,96 @@
+name: Sync with Equicord
+on:
+    schedule:
+        - cron: "17 6 * * *"
+    workflow_dispatch:
+permissions:
+    contents: write
+concurrency:
+    group: ${{ github.workflow }}
+    cancel-in-progress: false
+
+jobs:
+    Sync:
+        name: Merge the newest Equicord changes
+        if: github.repository == 'Mara-Li/Equicord-2'
+        runs-on: ubuntu-latest
+        timeout-minutes: 60
+
+        steps:
+            - name: Checkout Mara-Li
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: Mara-Li
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            # The default token cannot push changes to workflow files, SYNC_TOKEN can.
+            - name: Update dev from Equicord
+              env:
+                  TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+              run: |
+                  git fetch --no-tags https://github.com/Equicord/Equicord-2.git dev
+                  git branch --no-track -f upstream-dev FETCH_HEAD
+                  if ! git merge-base --is-ancestor origin/dev upstream-dev; then
+                      echo "::error::dev has commits that Equicord's dev does not have, so it cannot be fast-forwarded."
+                      exit 1
+                  fi
+                  if [ "$(git rev-parse origin/dev)" != "$(git rev-parse upstream-dev)" ]; then
+                      git push "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git" upstream-dev:refs/heads/dev
+                  fi
+
+            - name: Merge dev into Mara-Li
+              id: merge
+              run: |
+                  if git merge-base --is-ancestor upstream-dev HEAD; then
+                      echo "Mara-Li already has everything from dev." >> "$GITHUB_STEP_SUMMARY"
+                      echo "merged=false" >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+                  git config user.name "Mara-Li"
+                  git config user.email "30244939+Mara-Li@users.noreply.github.com"
+                  git log --no-merges --format='- %h %s' HEAD..upstream-dev > "$RUNNER_TEMP/commits.txt"
+                  if ! git merge --no-ff -m "chore: merge dev into Mara-Li" upstream-dev; then
+                      {
+                          echo "The merge has conflicts, so Mara-Li was left as it was. Files to resolve by hand:"
+                          echo
+                          git diff --name-only --diff-filter=U | sed 's/^/- /'
+                      } >> "$GITHUB_STEP_SUMMARY"
+                      echo "::error::dev conflicts with Mara-Li, merge it by hand."
+                      exit 1
+                  fi
+                  echo "merged=true" >> "$GITHUB_OUTPUT"
+
+            - name: Setup pnpm
+              if: steps.merge.outputs.merged == 'true'
+              uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+              with:
+                  version: 12
+
+            - name: Setup Node
+              if: steps.merge.outputs.merged == 'true'
+              uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 24
+                  cache: pnpm
+                  cache-dependency-path: plugins/pnpm-lock.yaml
+
+            - name: Check that the result builds and passes the tests
+              if: steps.merge.outputs.merged == 'true'
+              run: |
+                  pnpm --dir plugins install --frozen-lockfile
+                  pnpm --dir plugins run check
+                  pnpm --dir plugins run bundle
+                  cargo test --workspace --locked
+
+            - name: Push Mara-Li
+              if: steps.merge.outputs.merged == 'true'
+              env:
+                  TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+              run: |
+                  git push "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY.git" HEAD:refs/heads/Mara-Li
+                  {
+                      echo "Merged into Mara-Li:"
+                      echo
+                      cat "$RUNNER_TEMP/commits.txt"
+                  } >> "$GITHUB_STEP_SUMMARY"
