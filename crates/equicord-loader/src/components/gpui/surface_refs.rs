@@ -1196,7 +1196,6 @@ fn publish_geometry(current: &mut Window, elements: Vec<Element>) {
                 "id": element.id.to_string(),
                 "surface": element.surface,
                 "nativeId": surface_classes::native_id(element.surface),
-                "nativeKey": element.key.map(|key| key.to_string()),
                 "bounds": element.bounds,
                 "ancestors": element.ancestors.iter().map(ToString::to_string).collect::<Vec<_>>(),
             })

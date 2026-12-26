@@ -26,7 +26,7 @@ The API exists, the port does not use it yet.
 ### Composer
 
 - Read the uploads waiting in the composer: previewMessage
-- Set and clear the reply target before sending: quickReply
+- Read, set and clear the reply target and mention toggle before sending: quickReply
 - Drop a cancelled send without leaving a failed message: messageBurst
 
 ### Files and images

@@ -1367,10 +1367,6 @@ export const EquicordDevs = Object.freeze({
         name: "greyxp1",
         id: "1233920168196046892",
     },
-    MaraLi: {
-        name: "Mara-Li",
-        id: "189390243676422144",
-    },
     rusk: {
         name: "rusk",
         id: "1143039379317719121",
@@ -1400,7 +1396,6 @@ export const PermissionsBits = Object.freeze({
     USE_VAD: 1n << 25n,
     MANAGE_ROLES: 1n << 28n,
     MANAGE_GUILD_EXPRESSIONS: 1n << 30n,
-    MANAGE_THREADS: 1n << 34n,
     USE_EXTERNAL_STICKERS: 1n << 37n,
     SEND_MESSAGES_IN_THREADS: 1n << 38n,
     MODERATE_MEMBERS: 1n << 40n,

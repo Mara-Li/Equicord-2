@@ -79,13 +79,6 @@ impl ReadStates {
         }
     }
 
-    pub(super) fn latest(&self, channel: u64) -> Option<u64> {
-        self.0
-            .get(&channel)
-            .map(|state| state.latest)
-            .filter(|&latest| latest != 0)
-    }
-
     pub(super) fn sync_threads(&mut self, data: &Value) {
         let Some(guild) = id(&data["guild_id"]) else { return };
         let Some(threads) = data["threads"].as_array() else {

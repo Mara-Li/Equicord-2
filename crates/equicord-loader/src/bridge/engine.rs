@@ -404,12 +404,6 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
             },
         )?,
     )?;
-    host.set(
-        "updateChannel",
-        Function::new(ctx.clone(), |channel_id: String, patch_json: String| {
-            host::update_channel(&channel_id, &patch_json)
-        })?,
-    )?;
     let owner = name.to_owned();
     host.set(
         "overlay",

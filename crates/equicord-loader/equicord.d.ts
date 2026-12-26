@@ -373,9 +373,7 @@ declare namespace Equicord {
          * "equicord:edit-paste" is sent with { channelId: string, messageId: string, files?: { name: string, bytesBase64: string }[], error?: string }
          * when files are pasted while editing a message and AddAttachments is on.
          * "equicord:channel-select" is sent with { channelId: string, guildId: string | null } when Phoenix opens a channel.
-         * "equicord:messages-loaded" is sent with { channelId: string } when a page of a channel's history lands.
-         * "equicord:guild-channels" is sent with { guildId: string } when the channels of a server Discord left out of READY
-         * were fetched. ChannelStore has them with the names Discord gave them, whatever interceptors changed before. */
+         * "equicord:messages-loaded" is sent with { channelId: string } when a page of a channel's history lands. */
         gateway?: Record<string, Listener>;
         /** Runs before Discord sees the event. Keep it fast, it holds the event for at most 100 ms. */
         gatewayBefore?: Record<string, Interceptor>;
@@ -922,10 +920,6 @@ declare namespace Equicord {
         setLocalActivity?(id: string, activity: Record<string, any> | null): boolean;
         /** Rounds relative times like "3 days ago" down instead of to the nearest unit. */
         setRelativeTimeFloor?(enabled: boolean): boolean;
-        /** Sets the names the settings page of these channels shows and compares with when it saves, by channel id. null
-         * goes back to the name Phoenix has. The channel list and the rest of Phoenix keep theirs. Missing when the
-         * settings page was not found. */
-        setChannelSettingsNames?(names: Record<string, string | null>): void;
         /** Your own self mute and self deafen settings, null before Phoenix has a voice client. `equicord.gateway.on`
          * gets `equicord:self-voice-state` with the same object when either changes. */
         selfVoiceState?(): { mute: boolean; deaf: boolean } | null;
@@ -1824,11 +1818,6 @@ declare const equicord: {
         sendBotMessage(channelId: string, message: string | Record<string, any>): Record<string, any>;
         /** Patches a cached message in shared stores and notifies local MESSAGE_UPDATE listeners. */
         updateMessage(channelId: string, messageId: string, patch?: Record<string, any>): boolean;
-    };
-    readonly channels: {
-        /** Changes fields of a server channel or thread in this client only. Interceptors do not see it.
-         * False when ChannelStore does not have the channel, or on a build that takes no local events. */
-        updateChannel(channelId: string, patch?: Record<string, any>): boolean;
     };
     /** Users Phoenix has cached, and the signed in user. Undefined for anyone else. */
     readonly users: {

@@ -35,8 +35,8 @@ for (const name of [
     "sendGateway", "setSetting", "setTimer", "settingsOp", "settingsTab",
     "soundpackMap", "soundpacks", "storeQuery", "styleOp", "subscribe",
     "surfaceClassesAvailable", "surfaceData", "syncOp", "takeCommandArgs",
-    "unregisterCommand", "unsubscribe", "updateChannel", "updateMessage",
-    "userSettingsOp", "writeStorage",
+    "unregisterCommand", "unsubscribe", "updateMessage", "userSettingsOp",
+    "writeStorage",
 ]) {
     hostApi[name] = (...args) => invoke(name, ...args);
 }

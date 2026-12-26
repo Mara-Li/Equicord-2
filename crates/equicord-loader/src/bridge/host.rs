@@ -103,7 +103,6 @@ pub(super) const METHODS: &[&str] = &[
     "host.takeUploadChunk",
     "host.unregisterCommand",
     "host.unsubscribe",
-    "host.updateChannel",
     "host.updateMessage",
     "host.userSettingsOp",
     "host.writeStorage",
@@ -865,10 +864,6 @@ pub(super) fn send_gateway(op: u8, d_json: &str) -> String {
     .to_string()
 }
 
-pub(super) fn update_channel(channel_id: &str, patch_json: &str) -> bool {
-    serde_json::from_str(patch_json).is_ok_and(|patch| crate::api::state::patch_channel(channel_id, &patch))
-}
-
 pub(super) fn update_message(channel_id: &str, message_id: &str, patch_json: &str) -> bool {
     let Ok(patch @ Value::Object(_)) = serde_json::from_str(patch_json) else {
         return false;
@@ -1533,7 +1528,6 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
         "host.syncOp" => Value::String(sync_op(str_arg(0), str_arg(1))),
         "host.gatewayOpName" => Value::String(gateway_op_name(f64_arg(0)).to_owned()),
         "host.sendGateway" => Value::String(send_gateway(u32_arg(0) as u8, str_arg(1))),
-        "host.updateChannel" => Value::Bool(update_channel(str_arg(0), str_arg(1))),
         "host.updateMessage" => Value::Bool(update_message(str_arg(0), str_arg(1), str_arg(2))),
         "host.overlay" => Value::String(overlay(owner, str_arg(0))),
         "host.extensionOp" => Value::String(extension_op(owner, str_arg(0), str_arg(1))),
