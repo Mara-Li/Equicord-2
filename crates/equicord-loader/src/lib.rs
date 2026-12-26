@@ -119,13 +119,20 @@ fn save_active_answers(host: &Image) -> Option<String> {
 fn on_attach() {
     let attach_started = Instant::now();
     let host = Image::host();
+    if let Some(build) = host.as_ref().and_then(|image| image.build().ok())
+        && let Some((_, id)) = build.split_once('-')
+    {
+        let _ = plugins::natives::PHOENIX_BUILD.set(id.to_owned());
+    }
     let answers = host.as_ref().map(restore_answers);
     plugins::register_native();
     let mut status = vec![
         host.as_ref()
             .map_or_else(|| "gate: host image not found".to_owned(), patches::gate::open),
-        host.as_ref()
-            .map_or_else(|| "app access: host image not found".to_owned(), patches::app_access::open),
+        host.as_ref().map_or_else(
+            || "app access: host image not found".to_owned(),
+            patches::app_access::open,
+        ),
     ];
     status.extend(answers.iter().map(|answers| match answers {
         Ok((_, restored)) => restored.clone(),
@@ -228,6 +235,10 @@ fn on_attach() {
         crate::plugin_api::message_decorations::install,
     ));
     status.push(host.as_ref().map_or_else(
+        || "TypingTweaks: host image not found".to_owned(),
+        crate::plugin_api::typing_tweaks::install,
+    ));
+    status.push(host.as_ref().map_or_else(
         || "theme_engine: host image not found".to_owned(),
         components::theme_engine::install,
     ));
@@ -239,6 +250,7 @@ fn on_attach() {
         status.push(patches::unlimited_accounts::install(host));
         status.push(patches::bypass_pin_prompt::install(host));
         status.push(patches::limitless_screenshare::install(host));
+        status.push(patches::loading_quotes::install(host));
         status.push(patches::streaming_codec_disabler::install(host));
         status.push(patches::no_rpc::install(host));
         status.push(patches::volume_booster::install(host));
@@ -250,20 +262,30 @@ fn on_attach() {
         status.push(patches::no_typing_animation::install(host));
         status.push(patches::gif_paste::install(host));
         status.push(patches::better_folders::install(host));
+        status.push(patches::custom_folder_icons::install(host));
         status.push(patches::middle_click_tweaks::install(host));
         #[cfg(any(target_os = "macos", target_arch = "aarch64"))]
         status.push(patches::middle_click_tweaks::install_keyboard(host));
         status.push(patches::blur_nsfw::install(host));
         status.push(patches::better_gif_picker::install(host));
+        status.push(patches::better_plus_reacts::install(host));
+        status.push(patches::better_poll_details::install(host));
+        status.push(patches::better_search::install(host));
+        status.push(patches::better_sessions::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(components::gif_picker::install(host));
         status.push(patches::cleaner_channel_groups::install(host));
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+        status.push(patches::channel_tabs::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::declutter::install(host));
+        status.push(patches::picture_in_picture::install(host));
         status.push(patches::plain_folder_icon::install(host));
         status.push(patches::color_sighted::install(host));
+        status.push(patches::custom_user_colors::install(host));
         status.push(patches::better_activities::install(host));
         status.push(patches::banners_everywhere::install(host));
+        status.push(patches::decor::install(host));
         status.push(patches::no_role_headers::install(host));
         status.push(patches::force_owner_crown::install(host));
         status.push(patches::clickable_roles::install(host));
@@ -312,6 +334,24 @@ fn on_attach() {
     // Install the sidebar before Phoenix can open settings.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let settings = host.as_ref().map(components::settings::install);
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    if let Some(image) = host.as_ref() {
+        let gpui = crate::plugin_api::profile_sections::tabs::install(image);
+        let leyline = crate::plugin_api::profile_sections::leyline::install(image);
+        if (gpui.is_ok() || leyline.is_ok())
+            && let Err(err) = crate::plugin_api::profile_sections::tabs::install_open(image)
+        {
+            status.push(format!("profile_tabs: cannot reset tabs on open, {err}"));
+        }
+        status.push(match gpui {
+            Ok(()) => "profile_tabs: hooked the GPUI tab body".into(),
+            Err(err) => format!("profile_tabs: {err}"),
+        });
+        status.push(match leyline {
+            Ok(()) => "profile_tabs: hooked the Leyline tab body".into(),
+            Err(err) => format!("profile_tabs: Leyline {err}"),
+        });
+    }
     #[cfg(all(windows, target_arch = "x86_64"))]
     if let Some(image) = host.as_ref() {
         status.push(components::gpui::surface_hooks::install_draw(image));
@@ -390,6 +430,7 @@ fn on_attach() {
             timings.run(StartupStep::WindowsPatches, || {
                 log(&patches::krisp::install());
                 patches::ctrl_q::install();
+                taskbar_icon::title::install();
                 taskbar_icon::start();
             });
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
