@@ -27,9 +27,13 @@ build: bundle
 build-dev: bundle
     cargo build
 
-# Same as build, but rebuilds much faster and is a bit less optimized (output in target/fast)
+# Same as build, but rebuilds much faster, is a bit less optimized and reads user plugins (output in target/fast)
 fast: bundle
-    cargo build --profile fast
+    cargo build --profile fast --features equicord-loader/dev
+
+# Bundle the user plugins into the plugins folder of Equicord, where a running Discord picks them up
+userplugins:
+    node userplugins/build.ts
 
 [doc('Build the injector and loader with Rushc (experimental)')]
 build-native: bundle
@@ -88,7 +92,7 @@ build-inject *args: build
 
 # Same as build-inject, with a fast build (Windows)
 [windows]
-fast-inject: fast
+fast-inject: fast userplugins
     target\fast\equicord-inject.exe --install
 
 # Remove the installed loader (Windows)
