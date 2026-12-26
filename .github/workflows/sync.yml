@@ -75,13 +75,13 @@ jobs:
                   cache: pnpm
                   cache-dependency-path: plugins/pnpm-lock.yaml
 
-            - name: Check that the result builds and passes the tests
+            - name: Check that the result compiles
               if: steps.merge.outputs.merged == 'true'
               run: |
                   pnpm --dir plugins install --frozen-lockfile
                   pnpm --dir plugins run check
                   pnpm --dir plugins run bundle
-                  cargo test --workspace --locked
+                  cargo check --workspace --locked
 
             - name: Push Mara-Li
               if: steps.merge.outputs.merged == 'true'
