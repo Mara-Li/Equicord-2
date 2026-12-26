@@ -1,0 +1,10 @@
+{
+    "extends": "../plugins/tsconfig.json",
+    "compilerOptions": {
+        "paths": {
+            "@api/*": ["../plugins/shared/api/*"],
+            "@utils/*": ["../plugins/shared/utils/*"]
+        }
+    },
+    "include": ["../crates/equicord-loader/equicord.d.ts", "*/**/*.ts"]
+}
