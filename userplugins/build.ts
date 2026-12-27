@@ -50,7 +50,6 @@ for (const name of names) {
         `// @description ${plugin.description}`,
         ...plugin.authors.map((author: Record<string, any>) => `// @author ${author.name} ${author.id}`),
         `// @tags ${plugin.tags.join(", ")}`,
-        ...(plugin.patches ?? []).map((patch: object) => `// @patch ${JSON.stringify(patch)}`),
     ];
     const file = join(out, `${name}.js`);
     await writeFile(file, `${header.join("\n")}\n${code}`);
