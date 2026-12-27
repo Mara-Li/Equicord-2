@@ -41,11 +41,15 @@ static BEFORE_ROLES: AtomicBool = AtomicBool::new(false);
 static ROLE_SECTION: AtomicUsize = AtomicUsize::new(0);
 static ACTIVITY_SHOWN: AtomicBool = AtomicBool::new(false);
 #[cfg(all(windows, target_arch = "x86_64"))]
+static COLLECTIONS_SHOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, target_arch = "x86_64"))]
 static BANNER_HEIGHT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(windows, target_arch = "x86_64"))]
 static BANNER: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(windows, target_arch = "x86_64"))]
 static ACTIVITY_CARD: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static ACTIVITY_STACK: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(windows, target_arch = "x86_64"))]
 static PROFILE_PALETTE: AtomicBool = AtomicBool::new(false);
 
@@ -1174,8 +1178,12 @@ extern "C" fn eq_profile_div_post(out: *mut u8, user_id: u64) {
 extern "C" fn eq_profile_popout_post(out: *mut [u64; 4], user_id: u64) {
     let side_bar = SCOPE_SIDE_BAR.load(Ordering::Relaxed);
     let activity = ACTIVITY_SHOWN.swap(false, Ordering::Relaxed);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let collections_shown = COLLECTIONS_SHOWN.swap(false, Ordering::Relaxed);
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let collections_shown = false;
     if !MEMBER_SINCE_SHOWN.swap(false, Ordering::Relaxed) {
-        let placement = if activity || BEFORE_ROLES.load(Ordering::Relaxed) {
+        let placement = if activity || collections_shown || BEFORE_ROLES.load(Ordering::Relaxed) {
             Placement::Sections
         } else {
             Placement::All
@@ -1470,12 +1478,68 @@ activity_card!(activity_card_19, a: usize, b: usize, c: u8, d: u8, e: usize, f: 
     i: usize, j: usize, k: u8, l: usize, m: usize, n: usize, o: usize, p: usize, q: usize, r: usize, app: usize);
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+fn activity_stack_call(image: &Image, body: usize) -> Result<(usize, usize), String> {
+    let (_, end) = image.function_bounds(body).ok_or("profile body has no bounds")?;
+    let anchors: Vec<usize> = image
+        .find(b"profile-activity-stack")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .filter(|&site| site >= body && site < end)
+        .collect();
+    let [anchor] = anchors[..] else {
+        return Err(format!(
+            "expected one profile-activity-stack reference, found {}",
+            anchors.len()
+        ));
+    };
+    let stacked = functions_referencing(
+        image,
+        b"discord_desktop_profile::features_ui::stacked_cards::StackedWidgetCards",
+    );
+    let calls: Vec<_> = image
+        .calls_in(anchor, (anchor + 0x200).min(end))
+        .into_iter()
+        .filter(|(_, target)| stacked.contains(target))
+        .collect();
+    let [(site, target)] = calls[..] else {
+        return Err(format!(
+            "expected one profile activity stack box call, found {}",
+            calls.len()
+        ));
+    };
+    crate::utils::arguments::forwards(image, target, 2).map_err(|err| err.describe("profile activity stack"))?;
+    Ok((site, target))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+extern "C-unwind" fn activity_stack(out: *mut [u64; 4], stack: usize) -> *mut [u64; 4] {
+    // SAFETY: activity_stack_call verified the two-argument StackedWidgetCards::into_any_element target.
+    let original: extern "C-unwind" fn(*mut [u64; 4], usize) -> *mut [u64; 4] =
+        unsafe { core::mem::transmute(ACTIVITY_STACK.load(Ordering::Acquire)) };
+    let result = original(out, stack);
+    let user = SCOPE_USER.load(Ordering::Relaxed);
+    if user != 0 && !BEFORE_ROLES.load(Ordering::Relaxed) && !COLLECTIONS_SHOWN.swap(true, Ordering::Relaxed) {
+        let side_bar = SCOPE_SIDE_BAR.load(Ordering::Relaxed);
+        if !MEMBER_SINCE_SHOWN.load(Ordering::Relaxed)
+            || had_activity(user, side_bar)
+            || ACTIVITY_SHOWN.load(Ordering::Relaxed)
+        {
+            let presence = crate::api::state::query("presence", &user.to_string(), "");
+            eq_profile_any_post(out, user, side_bar, collection_placement(&presence["activities"]));
+        }
+    }
+    result
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn after_activity(out: *mut [u64; 4]) {
     let user = SCOPE_USER.load(Ordering::Relaxed);
     if user != 0 && !ACTIVITY_SHOWN.swap(true, Ordering::Relaxed) {
         let side_bar = SCOPE_SIDE_BAR.load(Ordering::Relaxed);
         eq_profile_any_post(out, user, side_bar, Placement::Activity);
-        if !BEFORE_ROLES.load(Ordering::Relaxed)
+        if ACTIVITY_STACK.load(Ordering::Acquire) == 0
+            && !BEFORE_ROLES.load(Ordering::Relaxed)
+            && !COLLECTIONS_SHOWN.swap(true, Ordering::Relaxed)
             && (!MEMBER_SINCE_SHOWN.load(Ordering::Relaxed) || had_activity(user, side_bar))
         {
             let presence = crate::api::state::query("presence", &user.to_string(), "");
@@ -1755,6 +1819,8 @@ extern "C-unwind" fn popout_detour(out: *mut u8, card: usize, a: usize, b: usize
     MEMBER_SINCE_SHOWN.store(false, Ordering::Relaxed);
     BEFORE_ROLES.store(false, Ordering::Relaxed);
     ACTIVITY_SHOWN.store(false, Ordering::Relaxed);
+    #[cfg(windows)]
+    COLLECTIONS_SHOWN.store(false, Ordering::Relaxed);
     SCOPE_USER.store(user, Ordering::Relaxed);
     // SAFETY: `cx` is the card's `&mut Context`, which starts with its `&mut App`.
     SCOPE_APP.store(unsafe { (cx as *const usize).read() }, Ordering::Relaxed);
@@ -1899,6 +1965,21 @@ pub fn install(image: &Image) -> String {
             }) {
                 crate::log(&format!("profile_sections: {err}"));
             }
+            #[cfg(windows)]
+            if let Err(err) = activity_stack_call(image, bodies.popout_any).and_then(|(site, target)| {
+                crate::utils::hook::replace_direct_call(
+                    image,
+                    site,
+                    target,
+                    activity_stack as *const () as usize,
+                    || {
+                        ACTIVITY_STACK.store(target, Ordering::Release);
+                        Ok(())
+                    },
+                )
+            }) {
+                crate::log(&format!("profile_sections: {err}"));
+            }
             format!(
                 "profile_sections: hooked popout at {:#x}, about section at {} and {}, user at card {:#x}",
                 bodies.popout_any - image.base,
@@ -1978,6 +2059,7 @@ mod tests {
         pins.address("target", target);
         pins.pin("arguments", crate::utils::pins::Count(arguments));
         assert!(palette);
+        activity_stack_call(&image, bodies.popout_any).unwrap();
         banner_call(&image, &bodies).unwrap();
         role_section_calls(&image, bodies.popout_any).unwrap();
     }

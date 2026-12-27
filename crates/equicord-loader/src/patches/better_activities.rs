@@ -77,6 +77,18 @@ impl Targets {
         })
     }
 
+    pub unsafe fn column(&self, gap: f32) -> usize {
+        let element: extern "C-unwind" fn() -> usize = transmute(self.element);
+        let flex: extern "C-unwind" fn(usize) -> usize = transmute(self.flex);
+        self.styled(flex(element()), |style| {
+            if let Some(direction) = style.layout.flex_direction {
+                style.put(direction, 1u8); // FlexDirection::Column
+            }
+            style.put(style.layout.align_items, 2u8); // AlignItems::FlexStart
+            style.px::<2>(style.layout.gap, gap);
+        })
+    }
+
     pub unsafe fn styled(&self, mut element: usize, apply: impl FnOnce(gpui::locate::Style)) -> usize {
         let style: extern "C-unwind" fn(*mut usize) -> *mut u8 = transmute(self.style);
         if let Some(style) = Gpui::style_at(style(&mut element)) {
@@ -440,28 +452,97 @@ fn activity_lines(activity: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|key| activity[key].as_str().filter(|line| !line.is_empty()))
 }
 
+fn activity_header(activity: &Value) -> String {
+    let name = activity["name"].as_str().unwrap_or_default().trim();
+    match activity["type"].as_u64() {
+        Some(1) => "Streaming".to_owned(),
+        Some(2) if !name.is_empty() => format!("Listening to {name}"),
+        Some(2) => "Listening".to_owned(),
+        Some(3) if !name.is_empty() => format!("Watching {name}"),
+        Some(3) => "Watching".to_owned(),
+        Some(5) if !name.is_empty() => format!("Competing in {name}"),
+        Some(5) => "Competing".to_owned(),
+        _ => "Playing".to_owned(),
+    }
+}
+
+fn is_spotify_activity(activity: &Value) -> bool {
+    activity["name"] == "Spotify" || activity["id"].as_str().is_some_and(|id| id.starts_with("spotify:"))
+}
+
+fn format_clock(ms: u64) -> String {
+    let secs = ms / 1000;
+    let hours = secs / 3600;
+    let mins = (secs / 60) % 60;
+    let rem = secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{rem:02}")
+    } else {
+        format!("{mins:02}:{rem:02}")
+    }
+}
+
+fn elapsed_time(start: u64, now: u64) -> String {
+    format_clock(now.saturating_sub(start))
+}
+
+fn playback_range((start, end): (u64, u64), now: u64) -> String {
+    let elapsed = now.clamp(start, end) - start;
+    let duration = end - start;
+    format!("{} - {}", format_clock(elapsed), format_clock(duration))
+}
+
+fn activity_start(activity: &Value) -> Option<u64> {
+    activity["timestamps"]["start"].as_u64().filter(|&s| s > 0)
+}
+
+fn activity_button(activity: &Value) -> Option<String> {
+    activity["buttons"]
+        .as_array()?
+        .iter()
+        .find_map(|item| {
+            item.as_str()
+                .or_else(|| item["label"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+}
+
+fn activity_card_fields(activity: &Value) -> (String, Option<String>, Option<String>) {
+    let non_empty = |key: &str| {
+        activity[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let name = non_empty("name");
+    let details = non_empty("details");
+    let state = non_empty("state");
+    let album = activity["assets"]["large_text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if activity["type"].as_u64() == Some(2) {
+        let title = details.or(name).unwrap_or_default();
+        let subtitle = state;
+        let tertiary = album.filter(|a| *a != title);
+        (title, subtitle, tertiary)
+    } else {
+        let title = name.or_else(|| details.clone()).unwrap_or_default();
+        let subtitle = details.filter(|d| *d != title);
+        let tertiary = state.filter(|s| *s != title && subtitle.as_deref() != Some(s.as_str()));
+        (title, subtitle, tertiary)
+    }
+}
+
 fn playback_times(activity: &Value) -> Option<(u64, u64)> {
     let times = &activity["timestamps"];
     let start = times["start"].as_u64()?;
     let end = times["end"].as_u64()?;
     (start < end).then_some((start, end))
-}
-
-fn playback((start, end): (u64, u64), now: u64) -> (String, f32) {
-    let elapsed = now.clamp(start, end) - start;
-    let duration = end - start;
-    let clock = |ms: u64| format!("{}:{:02}", ms / 60000, ms / 1000 % 60);
-    (
-        format!("{} / {}", clock(elapsed), clock(duration)),
-        elapsed as f32 / duration as f32,
-    )
-}
-
-fn playback_bar(style: gpui::locate::Style, fraction: f32, alpha: f32) {
-    style.width(fraction);
-    style.px::<1>(style.layout.size + 8, 3.0);
-    style.px::<4>(style.layout.corner_radii, 1.5);
-    style.background([0.0, 0.0, 0.6, alpha]);
 }
 
 fn icons(
@@ -675,63 +756,195 @@ pub(crate) fn profile(
         }
     }
     let gifs = settings_model::get_or("plugins.BetterActivities.renderGifs", true);
+    let fg_primary = if light {
+        [0.0, 0.0, 0.08, 1.0]
+    } else {
+        [0.0, 0.0, 0.96, 1.0]
+    };
+    let fg_secondary = if light {
+        [0.0, 0.0, 0.28, 0.9]
+    } else {
+        [0.0, 0.0, 0.78, 1.0]
+    };
+    let fg_muted = if light {
+        [0.0, 0.0, 0.42, 0.85]
+    } else {
+        [0.0, 0.0, 0.68, 1.0]
+    };
+    let green = if light {
+        [0.39, 0.65, 0.30, 1.0]
+    } else {
+        [0.39, 0.65, 0.48, 1.0]
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
     for (index, activity) in activities.iter().enumerate().skip(usize::from(original.is_some())) {
         if !list && index != current {
             continue;
         }
-        let mut card = g.style(g.flex(g.div()), |style| {
+        let mut card = g.style(g.stack(8.0), |style| {
+            style.width(1.0);
+            style.px::<1>(style.layout.padding, 10.0);
+            style.px::<1>(style.layout.padding + 8, 12.0);
+            style.px::<1>(style.layout.padding + 16, 10.0);
+            style.px::<1>(style.layout.padding + 24, 12.0);
+            style.px::<4>(style.layout.corner_radii, 8.0);
+            style.background([0.0, 0.0, 0.0, if light { 0.04 } else { 0.22 }]);
+            style.border_with_color([0.0, 0.0, if light { 0.0 } else { 1.0 }, 0.09]);
+        });
+        let header_text = activity_header(activity);
+        let mut header_left = g.style(g.flex(g.div()), |style| {
+            style.put(style.layout.align_items, 4u8);
+            style.px::<2>(style.layout.gap, 5.0);
+            style.px::<1>(style.layout.min_size, 0.0);
+            style.flex_shrink(1.0);
+        });
+        header_left = g.child(header_left, g.text(&header_text, 12.0, 600.0, fg_primary));
+        if is_spotify_activity(activity) {
+            header_left = g.child(
+                header_left,
+                g.hover_icon("icons/SpotifyNeutral.svg", 13.0, fg_muted, fg_primary),
+            );
+        }
+        let mut header = g.style(g.flex(g.div()), |style| {
+            style.width(1.0);
+            style.put(style.layout.align_items, 4u8);
+            style.put(style.layout.justify_content, 6u8);
+        });
+        header = g.child(header, header_left);
+        header = g.child(
+            header,
+            g.hover_icon("icons/MoreHorizontal.svg", 14.0, fg_muted, fg_primary),
+        );
+        card = g.child(card, header);
+
+        let mut body = g.style(g.flex(g.div()), |style| {
             style.width(1.0);
             style.put(style.layout.align_items, 4u8);
             style.px::<2>(style.layout.gap, 10.0);
-            style.px::<4>(style.layout.padding, 10.0);
-            style.px::<4>(style.layout.corner_radii, 8.0);
-            style.background([0.0, 0.0, 0.0, if light { 0.06 } else { 0.2 }]);
         });
         if let Some(url) = picture(activity, gifs, application_icon).filter(|url| url.len() <= URL_LIMIT) {
             let image = if gifs && url.ends_with(".gif") {
-                g.animated_cover_image(&url, 42.0, 6.0, user.wrapping_add(index as u64))
+                g.animated_cover_image(&url, 60.0, 8.0, user.wrapping_add(index as u64))
             } else {
-                g.rounded_image_with_radius(&url, 42.0, 6.0)
+                g.rounded_image_with_radius(&url, 60.0, 8.0)
             };
-            card = g.child(card, image);
+            let image = g.style(image, |style| style.flex_shrink(0.0));
+            body = g.child(body, image);
         }
-        let mut lines = g.style(g.stack(2.0), |style| style.px::<1>(style.layout.min_size, 0.0));
-        for (i, line) in activity_lines(activity).enumerate() {
-            lines = g.child(
-                lines,
-                g.card_text(line, if i == 0 { 14.0 } else { 12.0 }, i == 0, light),
-            );
+        let (title, subtitle, tertiary) = activity_card_fields(activity);
+        let mut lines = g.style(g.stack(2.0), |style| {
+            style.flex_grow(1.0);
+            style.flex_shrink(1.0);
+            style.px::<1>(style.layout.min_size, 0.0);
+            style.put(style.layout.overflow, [2u8; 2]);
+        });
+        if !title.is_empty() {
+            lines = g.child(lines, g.card_text(&title, 14.0, true, light));
+        }
+        if let Some(subtitle) = subtitle {
+            lines = g.child(lines, g.card_text(&subtitle, 12.0, false, light));
+        }
+        if let Some(tertiary) = tertiary {
+            lines = g.child(lines, g.text(&tertiary, 12.0, 400.0, fg_secondary));
         }
         if let Some(times) = playback_times(activity) {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let (clock, fraction) = playback(times, now);
-            let track = g.style(g.div(), |style| playback_bar(style, 1.0, 0.3));
-            let fill = g.style(g.div(), |style| playback_bar(style, fraction, 1.0));
-            lines = g.child(lines, g.child(track, fill));
-            lines = g.child(lines, g.card_text(&clock, 12.0, false, light));
+            lines = g.child(lines, g.text(&playback_range(times, now), 12.0, 500.0, fg_secondary));
+        } else if let Some(start) = activity_start(activity) {
+            let mut elapsed_row = g.style(g.flex(g.div()), |style| {
+                style.put(style.layout.align_items, 4u8);
+                style.px::<2>(style.layout.gap, 5.0);
+            });
+            elapsed_row = g.child(
+                elapsed_row,
+                g.hover_icon("icons/GameController.svg", 13.0, green, green),
+            );
+            elapsed_row = g.child(elapsed_row, g.text(&elapsed_time(start, now), 12.0, 600.0, green));
+            lines = g.child(lines, elapsed_row);
         }
-        column = g.child(column, g.child(card, lines));
+        card = g.child(card, g.child(body, lines));
+        if let Some(label) = activity_button(activity) {
+            let btn = g.style(g.flex(g.div()), |style| {
+                style.width(1.0);
+                style.put(style.layout.align_items, 4u8);
+                style.put(style.layout.justify_content, 4u8);
+                style.px::<1>(style.layout.padding, 6.0);
+                style.px::<1>(style.layout.padding + 8, 10.0);
+                style.px::<1>(style.layout.padding + 16, 6.0);
+                style.px::<1>(style.layout.padding + 24, 10.0);
+                style.px::<4>(style.layout.corner_radii, 6.0);
+                style.background([0.0, 0.0, if light { 0.0 } else { 1.0 }, 0.08]);
+                style.border_with_color([0.0, 0.0, if light { 0.0 } else { 1.0 }, 0.10]);
+            });
+            card = g.child(card, g.child(btn, g.text(&label, 12.5, 600.0, fg_primary)));
+        }
+        column = g.child(column, card);
     }
     if !list && activities.len() > 1 {
-        let mut controls = g.style(g.flex(g.div()), |style| {
+        let chevron_idle = if light {
+            [0.0, 0.0, 0.65, 1.0]
+        } else {
+            [0.0, 0.0, 0.60, 0.85]
+        };
+        let chevron_hover = if light {
+            [0.0, 0.0, 0.20, 1.0]
+        } else {
+            [0.0, 0.0, 0.95, 1.0]
+        };
+        let hover_bg = [0.0, 0.0, if light { 0.0 } else { 1.0 }, 0.07];
+        let arrow = |target: usize, icon: &'static str| {
+            let arg = format!("{user}:{side}:{}", activity_id(&activities[target]));
+            let btn = g.style(g.flex(g.div()), |style| {
+                style.px::<2>(style.layout.size, 24.0);
+                style.put(style.layout.align_items, 4u8);
+                style.put(style.layout.justify_content, 4u8);
+                style.px::<4>(style.layout.corner_radii, 6.0);
+                style.put(style.layout.mouse_cursor, 5u8);
+            });
+            let btn = g.hover_background(btn, hover_bg);
+            let btn = g.child(btn, g.hover_icon(icon, 16.0, chevron_idle, chevron_hover));
+            g.attach_left_click_owned(btn, &arg, |arg, _| select_activity(arg))
+        };
+        let mut dots = g.style(g.flex(g.div()), |style| {
             style.put(style.layout.align_items, 4u8);
             style.put(style.layout.justify_content, 4u8);
-            style.px::<2>(style.layout.gap, 8.0);
+            style.px::<2>(style.layout.gap, 6.0);
         });
-        for (target, key, label) in [(previous, "activity-prev", "‹"), (next, "activity-next", "›")] {
-            let arg = format!("{user}:{side}:{}", activity_id(&activities[target]));
-            controls = g.button_for_icon_owned(controls, key, &arg, label, 1, 0, None, select_activity);
-            if key == "activity-prev" {
-                let count = format!("{} / {}", current + 1, activities.len());
-                controls = g.child(
-                    controls,
-                    g.text(&count, 12.0, 500.0, [0.0, 0.0, if light { 0.1 } else { 1.0 }, 0.85]),
-                );
-            }
+        for (index, activity) in activities.iter().enumerate() {
+            let active = index == current;
+            let dot_color = if active {
+                [0.653, 0.86, 0.65, 1.0] // Discord blurple
+            } else if light {
+                [0.0, 0.0, 0.74, 1.0]
+            } else {
+                [0.0, 0.0, 0.48, 0.85]
+            };
+            let dot = g.style(g.div(), |style| {
+                style.px::<2>(style.layout.size, 8.0);
+                style.px::<4>(style.layout.corner_radii, 4.0);
+                style.background(dot_color);
+                style.put(style.layout.mouse_cursor, 5u8);
+            });
+            let arg = format!("{user}:{side}:{}", activity_id(activity));
+            dots = g.child(
+                dots,
+                g.attach_left_click_owned(dot, &arg, |arg, _| select_activity(arg)),
+            );
         }
+        let mut controls = g.style(g.flex(g.div()), |style| {
+            style.width(1.0);
+            style.put(style.layout.align_items, 4u8);
+            style.put(style.layout.justify_content, 6u8);
+            style.px::<1>(style.layout.padding, 2.0);
+            style.px::<1>(style.layout.padding + 8, 6.0);
+            style.px::<1>(style.layout.padding + 16, 2.0);
+            style.px::<1>(style.layout.padding + 24, 6.0);
+        });
+        controls = g.child(controls, arrow(previous, "icons/ChevronSmallLeft.svg"));
+        controls = g.child(controls, dots);
+        controls = g.child(controls, arrow(next, "icons/ChevronSmallRight.svg"));
         column = g.child(column, controls);
     }
     Some(column)
@@ -769,14 +982,21 @@ mod tooltip {
 
     const MARKER: char = '\u{2063}';
 
-    #[derive(Clone)]
-    struct Art {
+    #[derive(Clone, Debug, PartialEq)]
+    struct Card {
         url: String,
-        times: Option<(u64, u64)>,
+        header: String,
+        is_spotify: bool,
+        title: String,
+        subtitle: Option<String>,
+        tertiary: Option<String>,
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+        button: Option<String>,
     }
 
     thread_local! {
-        static ART: RefCell<HashMap<String, Art>> = RefCell::new(HashMap::new());
+        static CARDS: RefCell<HashMap<String, Card>> = RefCell::new(HashMap::new());
     }
 
     pub(super) fn remember(text: &mut String, url: &str, activity: &Value) {
@@ -793,36 +1013,63 @@ mod tooltip {
         if text.len() + MARKER.len_utf8() > 1024 {
             return;
         }
+        let (title, subtitle, tertiary) = activity_card_fields(activity);
         let times = playback_times(activity);
-        ART.with_borrow_mut(|art| {
-            if art.get(text.as_str()).is_some_and(|a| a.url == url && a.times == times) {
+        let card = Card {
+            url: url.to_owned(),
+            header: activity_header(activity),
+            is_spotify: is_spotify_activity(activity),
+            title,
+            subtitle,
+            tertiary,
+            start_ms: times.map(|(s, _)| s).or_else(|| activity_start(activity)),
+            end_ms: times.map(|(_, e)| e),
+            button: activity_button(activity),
+        };
+        CARDS.with_borrow_mut(|cards| {
+            if cards.get(text.as_str()).is_some_and(|existing| *existing == card) {
                 return;
             }
-            if art.len() >= 256 {
-                art.clear();
+            if cards.len() >= 256 {
+                cards.clear();
             }
-            art.insert(
-                text.clone(),
-                Art {
-                    url: url.to_owned(),
-                    times,
-                },
-            );
+            cards.insert(text.clone(), card);
         });
         text.push(MARKER);
     }
 
-    fn details(text: &str, now: u64) -> Option<(String, String, Option<f32>)> {
+    fn lookup(text: &str) -> Option<Card> {
         let text = text.strip_suffix(MARKER)?;
-        let art = ART.with_borrow(|a| a.get(text).cloned())?;
-        let mut info = text.to_owned();
-        let fraction = art.times.map(|times| {
-            let (clock, fraction) = playback(times, now);
-            info.push('\n');
-            info.push_str(&clock);
-            fraction
-        });
-        Some((art.url, info, fraction))
+        CARDS.with_borrow(|cards| cards.get(text).cloned())
+    }
+
+    unsafe fn styled_line(
+        native: &Targets,
+        text: &str,
+        size: f32,
+        weight: f32,
+        color: [f32; 4],
+        max_width: f32,
+    ) -> usize {
+        // SAFETY: caller verified `native` and holds live Leyline builder handles.
+        unsafe {
+            let element: extern "C-unwind" fn() -> usize = transmute(native.element);
+            let node = native.styled(element(), |style| {
+                style.px::<1>(style.layout.max_size, max_width);
+                style.px::<1>(style.layout.min_size, 0.0);
+                style.flex_shrink(1.0);
+                style.put(style.layout.overflow, [2u8; 2]);
+                style.put(style.layout.white_space, 1u8);
+                style.put(style.layout.text_overflow, 0u64);
+                style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
+                style.px::<1>(style.layout.font_size, size);
+                style.put(style.layout.font_weight, 1u32);
+                style.put(style.layout.font_weight + 4, weight);
+                style.put(style.layout.text_color, 1u32);
+                style.put(style.layout.text_color + 4, color);
+            });
+            native.push(node, &Child::text(SharedString::owned(text)))
+        }
     }
 
     extern "C-unwind" fn body(out: *mut Child, id: usize, len: usize, tip: *const u8, flag: u8) -> *mut Child {
@@ -833,67 +1080,218 @@ mod tooltip {
         let text = unsafe { SharedString::bytes_at(tip, 1024) }
             .ok()
             .and_then(|bytes| std::str::from_utf8(bytes).ok());
-        let Some((url, info, fraction)) = text.and_then(|text| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            details(text, now)
-        }) else {
+        let Some(card_data) = text.and_then(lookup) else {
             return original(out, id, len, tip, flag);
         };
         let Some(native) = native().filter(|_| settings_model::get_or("plugins.BetterActivities.enabled", false))
         else {
             return original(out, id, len, tip, flag);
         };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         // SAFETY: the builder writes one owned Leyline child into the caller's result slot.
         unsafe {
-            let element: extern "C-unwind" fn() -> usize = transmute(native.element);
-            let (title, details) = info.split_once('\n').unwrap_or((&info, ""));
-            let card = native.push(element(), &Child::text(SharedString::owned(title)));
-            let line = native.push_picture(
-                native.line(6.0),
-                SharedString::owned(&url),
-                56.0 * native.scale(),
-                false,
-            );
-            let text = native.styled(element(), |style| {
-                style.px::<1>(style.layout.size, 128.0);
+            // Phoenix's tooltip container caps outer width around ~180px (~160px inner content).
+            const CARD_WIDTH: f32 = 160.0;
+            const PAD: f32 = 8.0;
+            const INNER_WIDTH: f32 = CARD_WIDTH - PAD * 2.0;
+            const ART_SIZE: f32 = 48.0;
+            const BODY_GAP: f32 = 8.0;
+            const INFO_WIDTH: f32 = INNER_WIDTH - ART_SIZE - BODY_GAP;
+
+            let scale = native.scale();
+            let mut card = native.styled(native.column(6.0), |style| {
+                style.px::<1>(style.layout.size, CARD_WIDTH);
+                style.px::<1>(style.layout.max_size, CARD_WIDTH);
+                style.px::<4>(style.layout.padding, PAD);
+                style.px::<4>(style.layout.corner_radii, 8.0);
+                style.put(style.layout.overflow, [2u8; 2]);
+                style.background([0.65, 0.05, 0.21, 0.92]);
+            });
+
+            // Header row: left-aligned "Playing" / "Listening to ..." + optional Spotify icon + "..."
+            let header_text_max = if card_data.is_spotify {
+                INNER_WIDTH - 36.0
+            } else {
+                INNER_WIDTH - 20.0
+            };
+            let mut header_left = native.styled(native.line(4.0), |style| {
+                style.px::<1>(style.layout.max_size, INNER_WIDTH - 18.0);
+                style.px::<1>(style.layout.min_size, 0.0);
+                style.flex_shrink(1.0);
                 style.put(style.layout.overflow, [2u8; 2]);
             });
-            let mut text = native.push(text, &Child::text(SharedString::owned(details)));
-            if let Some(fraction) = fraction {
-                let track = native.styled(element(), |style| playback_bar(style, 1.0, 0.3));
-                let fill = native.styled(element(), |style| playback_bar(style, fraction, 1.0));
-                text = native.push_element(text, native.push_element(track, fill));
+            header_left = native.push_element(
+                header_left,
+                styled_line(
+                    native,
+                    &card_data.header,
+                    11.5,
+                    600.0,
+                    [0.0, 0.0, 0.94, 1.0],
+                    header_text_max,
+                ),
+            );
+            if card_data.is_spotify
+                && let Some(icon) = Gpui::icon_id("icons/SpotifyNeutral.svg")
+            {
+                header_left = native.push_icon(header_left, icon, 0xb5ba_c1ff, 12.0 * scale);
             }
-            let line = native.push_element(line, text);
-            out.write(Child::element(native.push_element(card, line)));
+            let mut header = native.styled(native.line(4.0), |style| {
+                style.width(1.0);
+                style.put(style.layout.justify_content, 6u8);
+            });
+            header = native.push_element(header, header_left);
+            if let Some(more) = Gpui::icon_id("icons/MoreHorizontal.svg") {
+                header = native.push_icon(header, more, 0x949b_a4ff, 13.0 * scale);
+            }
+            card = native.push_element(card, header);
+
+            // Body row: 48x48 rounded artwork on the left + left-aligned truncated text stack on the right
+            let art_frame = native.styled(native.line(0.0), |style| {
+                style.px::<2>(style.layout.size, ART_SIZE);
+                style.px::<4>(style.layout.corner_radii, 8.0);
+                style.put(style.layout.overflow, [2u8; 2]);
+                style.flex_shrink(0.0);
+            });
+            let art = native.push_picture(art_frame, SharedString::owned(&card_data.url), ART_SIZE * scale, false);
+
+            let mut info = native.styled(native.column(1.5), |style| {
+                style.px::<1>(style.layout.size, INFO_WIDTH);
+                style.px::<1>(style.layout.max_size, INFO_WIDTH);
+                style.px::<1>(style.layout.min_size, 0.0);
+                style.flex_shrink(1.0);
+                style.put(style.layout.overflow, [2u8; 2]);
+            });
+            if !card_data.title.is_empty() {
+                info = native.push_element(
+                    info,
+                    styled_line(native, &card_data.title, 12.5, 700.0, [0.0, 0.0, 0.98, 1.0], INFO_WIDTH),
+                );
+            }
+            if let Some(subtitle) = &card_data.subtitle {
+                info = native.push_element(
+                    info,
+                    styled_line(native, subtitle, 11.5, 400.0, [0.0, 0.0, 0.80, 1.0], INFO_WIDTH),
+                );
+            }
+            if let Some(tertiary) = &card_data.tertiary {
+                info = native.push_element(
+                    info,
+                    styled_line(native, tertiary, 11.5, 400.0, [0.0, 0.0, 0.72, 1.0], INFO_WIDTH),
+                );
+            }
+            if let Some(start) = card_data.start_ms {
+                if let Some(end) = card_data.end_ms.filter(|&end| end > start) {
+                    let range = playback_range((start, end), now);
+                    info = native.push_element(
+                        info,
+                        styled_line(native, &range, 11.5, 500.0, [0.0, 0.0, 0.88, 1.0], INFO_WIDTH),
+                    );
+                } else {
+                    let mut elapsed_row = native.styled(native.line(4.0), |style| {
+                        style.px::<1>(style.layout.max_size, INFO_WIDTH);
+                        style.put(style.layout.overflow, [2u8; 2]);
+                    });
+                    if let Some(pad) = Gpui::icon_id("icons/GameController.svg") {
+                        elapsed_row = native.push_icon(elapsed_row, pad, 0x23a5_5aff, 12.0 * scale);
+                    }
+                    let elapsed = elapsed_time(start, now);
+                    elapsed_row = native.push_element(
+                        elapsed_row,
+                        styled_line(
+                            native,
+                            &elapsed,
+                            11.5,
+                            600.0,
+                            [0.39, 0.65, 0.48, 1.0],
+                            INFO_WIDTH - 16.0,
+                        ),
+                    );
+                    info = native.push_element(info, elapsed_row);
+                }
+            }
+            let body = native.styled(native.line(BODY_GAP), |style| style.width(1.0));
+            let body = native.push_element(native.push_element(body, art), info);
+            card = native.push_element(card, body);
+
+            if let Some(label) = &card_data.button {
+                let btn = native.styled(native.line(0.0), |style| {
+                    style.width(1.0);
+                    style.put(style.layout.justify_content, 4u8);
+                    style.px::<1>(style.layout.padding, 5.0);
+                    style.px::<1>(style.layout.padding + 8, 8.0);
+                    style.px::<1>(style.layout.padding + 16, 5.0);
+                    style.px::<1>(style.layout.padding + 24, 8.0);
+                    style.px::<4>(style.layout.corner_radii, 6.0);
+                    style.background([0.65, 0.04, 0.28, 1.0]);
+                });
+                let btn = native.push_element(
+                    btn,
+                    styled_line(native, label, 12.0, 600.0, [0.0, 0.0, 0.96, 1.0], INNER_WIDTH - 16.0),
+                );
+                card = native.push_element(card, btn);
+            }
+
+            out.write(Child::element(card));
         }
         out
     }
 
     #[cfg(test)]
     #[test]
-    fn only_activity_tooltips_show_the_album_and_clamped_playback_time() {
-        let mut text = "Spotify\nSong".to_owned();
-        let activity = json!({"assets":{"large_text":"Album"}, "timestamps":{"start":1000,"end":124000}});
-        remember(&mut text, "cover", &activity);
-        assert_eq!(details("Spotify\nSong\nAlbum", 1000), None);
-        for (now, time, progress) in [(0, "0:00", 0.0), (64000, "1:03", 63.0 / 123.0), (130000, "2:03", 1.0)] {
-            assert_eq!(
-                details(&text, now),
-                Some((
-                    "cover".to_owned(),
-                    format!("Spotify\nSong\nAlbum\n{time} / 2:03"),
-                    Some(progress)
-                ))
-            );
+    fn only_activity_tooltips_show_card_metadata_and_clamped_times() {
+        let mut text = "Listening to Spotify\nSong\nArtist".to_owned();
+        let spotify = json!({
+            "type": 2,
+            "name": "Spotify",
+            "details": "Song",
+            "state": "Artist",
+            "assets": { "large_text": "Album" },
+            "timestamps": { "start": 1000, "end": 124000 },
+        });
+        remember(&mut text, "cover", &spotify);
+        assert_eq!(lookup("Listening to Spotify\nSong\nArtist\nAlbum"), None);
+        let card = lookup(&text).unwrap();
+        assert_eq!(card.url, "cover");
+        assert_eq!(card.header, "Listening to Spotify");
+        assert!(card.is_spotify);
+        assert_eq!(card.title, "Song");
+        assert_eq!(card.subtitle.as_deref(), Some("Artist"));
+        assert_eq!(card.tertiary.as_deref(), Some("Album"));
+        assert_eq!(card.start_ms, Some(1000));
+        assert_eq!(card.end_ms, Some(124000));
+        assert_eq!(card.button, None);
+        for (now, expected) in [
+            (0, "00:00 - 02:03"),
+            (64000, "01:03 - 02:03"),
+            (130000, "02:03 - 02:03"),
+        ] {
+            assert_eq!(playback_range((1000, 124000), now), expected);
         }
         for end in [0, 1000] {
             assert_eq!(playback_times(&json!({"timestamps":{"start":1000,"end":end}})), None);
         }
-        assert_eq!(playback((1000, 2000), 1250), ("0:00 / 0:01".into(), 0.25));
+
+        let mut game_text = "Albion Online".to_owned();
+        let game = json!({
+            "type": 0,
+            "name": "Albion Online",
+            "timestamps": { "start": 10_000 },
+            "buttons": ["Play on Tidal"],
+        });
+        remember(&mut game_text, "game-art", &game);
+        let game_card = lookup(&game_text).unwrap();
+        assert_eq!(game_card.header, "Playing");
+        assert!(!game_card.is_spotify);
+        assert_eq!(game_card.title, "Albion Online");
+        assert_eq!(game_card.start_ms, Some(10_000));
+        assert_eq!(game_card.end_ms, None);
+        assert_eq!(game_card.button.as_deref(), Some("Play on Tidal"));
+        assert_eq!(elapsed_time(10_000, 10_000 + 2_086_000), "34:46");
+        assert_eq!(elapsed_time(0, 3_661_000), "1:01:01");
     }
 
     pub(super) fn locate(image: &Image) -> Result<usize, String> {

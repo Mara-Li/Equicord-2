@@ -85,12 +85,24 @@ async function loadProfileRepos(conn: GitHubConnection): Promise<LoadedProfile> 
 
 function repoCard(repo: GitHubRepo, group?: string): Equicord.UiNode {
     const langColor = getLanguageColor(repo.language);
+    const title: Equicord.UiNode[] = [
+        { type: "text", text: group ? `${group}/${repo.name}` : repo.name, size: 14, weight: 600 },
+    ];
+    if (settings.store.showStars) {
+        title.push({
+            type: "row",
+            gap: 3,
+            align: "center",
+            flexShrink: 0,
+            children: [
+                { type: "icon", icon: "icons/Star.svg", size: 12, color: "muted" },
+                { type: "text", text: (repo.stargazers_count ?? 0).toLocaleString(), size: 12, color: "muted" },
+            ],
+        });
+    }
     const meta: Equicord.UiNode[] = [];
     if (settings.store.showLanguage && repo.language) {
         meta.push({ type: "dot", color: langColor, size: 8 }, { type: "text", text: repo.language, size: 12, color: "muted" });
-    }
-    if (settings.store.showStars) {
-        meta.push({ type: "icon", icon: "icons/Star.svg", size: 12, color: "muted" }, { type: "text", text: (repo.stargazers_count ?? 0).toLocaleString(), size: 12, color: "muted" });
     }
     return {
         type: "row",
@@ -105,9 +117,11 @@ function repoCard(repo: GitHubRepo, group?: string): Equicord.UiNode {
             {
                 type: "row",
                 width: 48,
+                minWidth: 48,
                 height: 48,
+                flexShrink: 0,
                 radius: 8,
-                background: `${langColor}2b`,
+                background: repo.language ? `${langColor}2b` : "#e6edf3cc",
                 align: "center",
                 justify: "center",
                 children: [{ type: "image", src: getLanguageIconUrl(repo.language), size: 28, radius: 0 }],
@@ -117,7 +131,7 @@ function repoCard(repo: GitHubRepo, group?: string): Equicord.UiNode {
                 gap: 4,
                 flexGrow: 1,
                 children: [
-                    { type: "text", text: group ? `${group}/${repo.name}` : repo.name, size: 14, weight: 600 },
+                    { type: "row", gap: 8, align: "center", wrap: true, children: title },
                     ...(repo.description ? [{ type: "text", text: repo.description, size: 13, color: "muted" } as Equicord.UiNode] : []),
                     ...(meta.length ? [{ type: "row", gap: 4, align: "center", children: meta } as Equicord.UiNode] : []),
                 ],

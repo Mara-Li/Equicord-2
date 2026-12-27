@@ -315,6 +315,12 @@ fn on_attach() {
         status.push(patches::anonymise_file_names::install(host));
         status.push(patches::auto_zipper::install(host));
         status.push(patches::edit_attachments::install(host));
+        status.push(patches::fix_codeblock_gap::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::fix_spotify_embeds::install(host));
+        status.push(patches::normalize_message_links::install(host));
+        status.push(patches::no_unblock_to_jump::install(host));
+        status.push(patches::permission_free_will::install(host));
         status.push(patches::always_animate::install(host));
     } else {
         status.push("native_plugins: host image not found".to_owned());

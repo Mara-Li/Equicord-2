@@ -36,7 +36,7 @@ At parity: AudioPlayer, Badges, ChatButtons, Commands, ContextMenu, DataStore, H
 
 ## Plugins
 
-Of 364 plugins, 101 are at parity, 236 are partial, 24 are stubs and 3 have no upstream.
+Of 364 plugins, 101 are at parity, 244 are partial, 16 are stubs and 3 have no upstream.
 
 ### At parity
 
@@ -118,7 +118,9 @@ accountPanelServerProfile, addAttachments, advancedPermissions, altKrispSwitch, 
 | favoriteAnything | Adds a star for each distinct HTTPS media embed below messages and forwards. Supports individual attachment favorites, an expression picker tab and Discord URL refresh. Favorites stay local. Synced GIF favorites, local file thumbnails and GIF tab filtering are missing. |
 | fileUpload | Uploads local files and re-hosts media links, including PixelVault and Encrypting.host. HTTPS WebDAV uploads request no overwrite and stay on the selected server without fallback. Nextcloud and ownCloud create a read-only public share. Generic WebDAV returns the file URL. S3, draft interception, paste auto-upload, progress and APNG conversion remain missing. Local verification history — Stable 2.0.102170 showed only the native upload row. The plugin menu works in the bridge test. The toolbox opened the file chooser and cancellation worked. The service selector persisted changes and was restored. Mock uploads passed for 13 hosts including ShareX. Live hosts, draft and paste handling, progress, APNG conversion, Encrypting.host, S3, Filebin and WebDAV remain open. Automatic fallback is limited to Catbox and Litterbox. |
 | findReply | Checks cached replies on hover even for older messages without an author. With the hide option off, a click can fetch up to 100 later messages. Previous, Next and Close are in the channel toolbar. Switching channels cancels pending jumps. |
+| fixCodeblockGap | Native hook on Phoenix's block margin calculator zeroes the bottom gap below fenced codeblocks across Windows, Linux and macOS. Trailing newline swallowing in the markdown parser and live layout checks remain open. |
 | fixImagesQuality | Rewrites Discord attachment proxy URLs in live messages and cached history on render, including embeds, replies and forwards. Preserves explicit animation freezes in optimized mode. Focus changes and the image modal have no hook. Final Phoenix image sizing is unverified. Local verification history — Repeated page events update cached embed proxy dimensions in bridge tests. Verify fetched rows, older pages outside the cache and final rendered resolution on Stable. Image modal originals and freezing animations when unfocused remain open. |
+| fixSpotifyEmbeds | On Windows x64, hooks Phoenix's WebView2 document-script and navigation-completed paths to inject the configured Spotify embed volume override for open.spotify.com/embed/ frames. Live slider updates for already-loaded embeds, Linux and macOS WebView hooks and live playback checks remain open. |
 | flattenCopyServerInfo | flattens exposed Copy Server Info submenu children into the server context menu and falls back to inline Copy Server ID, Name and Link rows when native submenu children are opaque; live native submenu check needed |
 | folderNotificationSettings | Server menus inside a folder offer bulk mute, notification level and mention suppression. Reads cached server settings on enable and refreshes on reconnect. The folder header menu still lacks a folder ID. |
 | followVoiceUser | Tracks friend moves, ignores duplicate states and only leaves a shared channel. Resets on READY or lost friendship. Uses gateway op 4. Phoenix audio selection remains unverified. |
@@ -192,13 +194,17 @@ accountPanelServerProfile, addAttachments, advancedPermissions, altKrispSwitch, 
 | noReplyMention | checks listed users and roles from member events, merged members and cached messages at send time. The native reply bar still shows its own default, manual changes can be overridden and dmMentionToggle is unused |
 | noServerEmojis | strips all guild emojis from gateway payloads, which removes them everywhere (picker, rendering) not only autocomplete; currentServer option does nothing |
 | noSystemBadge | only the macOS Dock badge is suppressed; Windows taskbar overlay and tray icon badge and Linux badge not handled |
+| noUnblockToJump | Native hook on Phoenix's jump guard monomorphizations bypasses the unblock, unignore and spammer confirmation modal across Windows, Linux and macOS. Live jump checks remain open. |
+| normalizeMessageLinks | Native hook on Phoenix's URL join helper rewrites canary.discord.com and ptb.discord.com to discord.com for channel and message links across Windows, Linux and macOS. Live Canary and PTB copy checks remain open. |
 | notificationTitle | skips focused, silent, muted and disabled guild alerts. Adds a separate notification after a Phoenix alert, so duplicates remain possible. Reply titles are English only |
 | onePingPerDM | reads existing unread DMs on startup and reconnect, including lazy group DMs. The silent flag also suppresses desktop notifications and alwaysPlaySound can duplicate Phoenix audio |
 | openInMpv | targets the selected attachment when the menu supplies its ID, otherwise uses the first video. Missing openOnClick and the video hover button |
 | orbolayBridge | uses voice member nicknames and waits for late user records. Disconnect still sends a gateway voice state update without invoking Phoenix's native leave action |
 | partyMode | typing confetti and a fading combo counter use a local timeout. Printable keys still count when text focus is unknown. Missing sounds and screen shake. Needs live verification on Windows arm64, Linux arm64 and Intel Mac |
+| permissionFreeWill | Separate settings skip the channel editor's self-deny and onboarding checks. Both call sites need a live check. Server permissions still apply. |
 | permissionsViewer | right-click role and user ID copying needs live verification. Profile permissions include granting roles, sort and details in a modal. Missing View as Role |
 | pictureInPicture | enables Phoenix sticky media playback where available without changing saved preferences. Needs live verification. Missing the manual video button and loop setting support |
+| pinDms | Colored pins on DM rows open a grouped header picker. Categories support editing, deletion, ordering and collapse. Pins follow recent messages or custom order. The native list still lacks category sections, reordering and uncategorized DM collapse. Friends sidebar integration and live checks remain open. |
 | pinIcon | Bridge test confirms pinned and unpinned cached messages render correctly without gateway events. Check Stable placement in the header versus the upstream top-right icon and live pin toggles. |
 | platformIndicators | message and profile icon tooltips need live verification. colorMobileIndicator does not change the native avatar status mask |
 | previewMessage | The button follows the selected channel in bridge tests. Check channel switching on Stable. Attachment previews and arm64 support are missing. |
@@ -226,6 +232,7 @@ accountPanelServerProfile, addAttachments, advancedPermissions, altKrispSwitch, 
 | sendTimestamps | Calendar and local time tests cover leap days, daylight saving gaps, epoch zero, copy and insertion. Check GPUI layout, keyboard focus and insertion on Stable. |
 | serverInfo | opens larger icons and banners, owner and member profiles, and shows up to three shared server icons. Mutual counts depend on cached member lists. Image zoom is missing |
 | serverSearch | Search under Home opens a plugin picker for visible server channels. Server matches open the first listed accessible text, announcement, forum or media channel. Native quick switcher dispatch remains open. Stable focus, navigation and disable checks pending. |
+| shikiCodeblocks | Fenced blocks get language-labeled copy buttons below the message. Ignored languages use the native view. Missing inline headers, Devicons, Shiki highlighting, highlighter selection and file previews. Theme colors need a native check. |
 | showAllMessageButtons | forces delete and hides quick reacts. The plugin pin button checks cached pin permissions and supports DMs. Missing the full native Shift hover bar |
 | showBadgesInChat | badge images have donor, contributor, Discord and Nitro tier tooltips. Nitro requires cached or message premium type. Native hover needs a live check |
 | showConnections | showOnModal needs a distinct full profile signal. The section API exposes only userId and isSideBar, so a full profile cannot be distinguished from a popout. |
@@ -235,6 +242,7 @@ accountPanelServerProfile, addAttachments, advancedPermissions, altKrispSwitch, 
 | showRolesInChat | Hide and restore actions use the message menu. The indicator has no separate menu. Role menus need a recognized Copy Role ID callback. |
 | showSongName | Member rows show the title when Spotify is first and there is no custom status. Other short status surfaces still use Discord's text. |
 | showTimeoutDuration | History and live messages use a plugin clock icon with a countdown tooltip and optional inline text. Discord's own tooltip is unchanged. |
+| sidebarChat | The header panel shows eight recent messages and jumps to individual messages. Live updates survive delayed history responses. No composer or separate chat window. Popout uses a Discord link and ignores always-on-top. |
 | silentTyping | When filtering typing events, visible indicators use a main composer label or dots beside member and DM names. Other plugins can miss filtered events. The textarea menu is hooked on x86-64 only. |
 | snowfall | Image mode rotates three local SVG designs in discrete steps. Text flakes do not rotate. The overlay caps flakes at 512 and needs live verification on Windows arm64, Linux arm64 and Intel Mac. |
 | songSpotlight | The full profile tab appears before GitHub and Mutual Groups. It loads on selection and shows the full list, an empty state or a retry action. Right-click a song to copy its link, open the editor with another user's song or confirm removal from your own list. An empty personal tab opens the song manager. The tab refreshes after edits and when a preview ends or fails. Saved songs stay local. No Song Spotlight authorization or uploads. Art and preview controls depend on track metadata. |
@@ -288,24 +296,16 @@ accountPanelServerProfile, addAttachments, advancedPermissions, altKrispSwitch, 
 | Plugin | Web feature |
 | --- | --- |
 | f8break | Pauses the web client in DevTools. |
-| fixCodeblockGap | only registers web CSS for pre/br elements, unclear whether the Phoenix CSS engine has such elements; markdown parse rule that swallows the newline after a codeblock not changed |
-| fixSpotifyEmbeds | volume is applied through the audio processor, which per equicord.d.ts covers plugin audio and Discord sounds, not Spotify embed playback; unclear whether Phoenix embed audio passes through it |
 | fullSearchContext | Windows and Linux x64 search results use the message menu patcher with the selected result's channel and message IDs. Adds missing jump, copy text, author ID and profile actions alongside native rows. Native reply and forward are missing. No arm64 hook or live check. |
 | fullVcPfp | Native QuickCSS targets call tile avatars and their image corners. Full tile coverage needs a visual check. No high-resolution image replacement or speaking avatar variant. |
 | instantScreenshare | Voice join uses native mute and deafen controls. A configurable in-app shortcut requests a stream or stops the current user's stream. Desktop capture, source selection, Discord keybind settings, audio and preview integration are missing. |
 | noDevtoolsWarning | Hides the web console warning. |
 | noOnboardingDelay | only web class CSS that zeroes animations, unclear it has any effect on Phoenix; the onboarding delay itself is not skipped |
-| normalizeMessageLinks | no implementation, copied message links are not normalized (unclear whether Phoenix ever uses canary or ptb hosts) |
-| noUnblockToJump | no implementation, jumping to blocked or ignored users' messages is not unblocked (unclear whether Phoenix gates it) |
 | openInApp | The native and plugin URL openers convert direct HTTPS links for all seven services. Unit tests cover service toggles and unsupported inputs. The Stable 2.0.102170 survey located the Phoenix opener. Check actual app launches and connected accounts. Short links remain unresolved. |
-| permissionFreeWill | settings only; permission lockout and onboarding checks not bypassed, lockout and onboarding not read |
 | petpet | Windows Stable 2.0.102170 shows User, URL and Image in chat. Settings offer 64, 128 or 256 px, 20, 50 or 100 ms per frame and a server avatar preference. Typed flags override these defaults. Enter after /petpet dismisses slash suggestions, User uses native mentions and a pasted HTTPS URL works directly. Both generated GIFs and the tester manually sent them. Check smaller composer widths. Hand frames require network access. |
-| pinDms | pins and categories are only stored, the DM list is not reordered or split into categories; no category create, edit, delete or move menu, no collapsible DM section, canCollapseDmSection, dmSectionCollapsed and friendsSidebarGroupDms not read |
 | profileSets | Toolbox and profile action manage local Main and Server presets with cached text and colors, JSON transfer, ordering and confirmed removal. Mock CRUD and account switching passed. Stable 2.0.102170 switched between Main and Server in both directions. Pending editor integration, media and cosmetic capture, settings tab and Stable checks remain open. |
 | quoter | Stable 26BFE28B42BD reopened the full preview after Escape. Searching “the boys test” listed #test first, followed by #test-2 and a labeled voice channel. Selecting the first row restored the preview with the destination in the search placeholder. One synthetic PNG was sent and verified in The Boys #test. GIF, permission changes and duplicate sends passed mocked checks. Uses local font fallbacks and a separate send confirmation. |
 | reactErrorDecoder | no implementation; Phoenix has no React so there are no minified React errors to decode |
-| shikiCodeblocks | no Shiki syntax highlighting, no codeblock header with language name or devicon, no copy button; only registers CSS for theme background and foreground colors; tryDiscordHighlighter and ignoredLanguages not read |
-| sidebarChat | sidebar is only a header bar panel listing 8 recent messages as text, no real chat view, no sending or live updates; popout just navigates via a discord:// link instead of opening a separate window; popoutAlwaysOnTop not read; no popout header bar button for the current channel |
 | themeAttributes | no per element attributes: no data-tab-id on tabs, no data-author-id, data-author-username or data-is-self on messages, no per avatar --avatar-url vars; only sets root CSS vars for your own user id, name and avatar |
 | vcPanelSettings | settings only, no volume sliders or device and camera selectors in the voice panel |
 | voiceMessageTranscriber | Displays and copies full cached transcripts in live and historical rows. No Whisper inference, language selection or model downloads. GPU and quantization settings have no runtime effect. |

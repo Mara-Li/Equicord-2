@@ -838,6 +838,9 @@ pub(super) fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> (Div, Opt
         if node["overflowHidden"].as_bool() == Some(true) {
             style.put(style.layout.overflow, [2u8; 2]);
         }
+        if hover {
+            style.put(style.layout.mouse_cursor, 5u8);
+        }
     });
 
     if hover && !active {

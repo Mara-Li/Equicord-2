@@ -408,6 +408,28 @@ pub(super) unsafe fn last_child_first(div: *mut Div) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn move_last_user_panel_child_first(div: *mut Div) -> bool {
+    let Some(layer) = USER_PANEL.get() else {
+        return false;
+    };
+    // SAFETY: the caller owns this live user-panels-host Div and USER_PANEL verified its children field.
+    let Some(children) = (unsafe { layer.children(div) }) else {
+        return false;
+    };
+    if children.count < 2 {
+        return false;
+    }
+    // SAFETY: the count covers initialized elements of the vector this call has to itself.
+    unsafe { std::slice::from_raw_parts_mut(children.elements, children.count) }.rotate_right(1);
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn user_panel_children_ready() -> bool {
+    USER_PANEL.get().is_some()
+}
+
 #[cfg(any(
     all(any(windows, target_os = "linux"), target_arch = "x86_64"),
     all(target_os = "macos", target_arch = "aarch64")

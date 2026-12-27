@@ -15007,6 +15007,99 @@ fn home_typing_tracks_other_users_across_private_channels() {
 }
 
 #[test]
+fn pin_dms_groups_private_channels_and_keeps_category_changes_per_user() {
+    use crate::api::state;
+    use crate::plugin_api::member_list_decorators::{Row, for_row};
+
+    let mut rig = Rig::new();
+    state::reset();
+    state::ingest(
+        "READY",
+        &json!({
+            "user":{"id":"100","username":"me"},
+            "users":[{"id":"200","username":"Ada"}],
+            "private_channels":[
+                {"id":"20","type":1,"recipient_ids":["200"],"last_message_id":"999999999999999999"},
+                {"id":"21","type":3,"name":"Group","last_message_id":"1000000000000000000"}
+            ]
+        })
+        .to_string(),
+    );
+    state::ingest(
+        "CHANNEL_CREATE",
+        r#"{"id":"22","type":0,"guild_id":"50","name":"Public"}"#,
+    );
+    let key = "plugins.PinDMs.userBasedCategoryList";
+    settings_model::put(
+        key,
+        json!({
+            "100":[{"id":"one","name":"Friends","channels":["20","21","22","23"]},{"id":"two","name":"Work","channels":[]}],
+            "300":[{"id":"one","name":"Other","channels":[]}]
+        }),
+    );
+    rig.builtin("PinDMs");
+    rig.pump();
+    let row = Row::Dm { channel: 20 };
+    for_row(row);
+    rig.after(
+        "equicord:member-decorators",
+        r#"{"rows":[{"type":"dm","channelId":"20"}]}"#,
+    );
+    let pins = for_row(row);
+    assert!(pins.iter().any(|pin| pin.tooltip.as_deref() == Some("Friends")));
+    let panel = || {
+        crate::plugin_api::extensions::all_entries()
+            .into_iter()
+            .find(|entry| entry.owner == "PinDMs" && entry.slot == "header_bar")
+            .unwrap()
+            .meta["popout"]
+            .clone()
+    };
+    let click = |rig: &mut Rig, action: &str| {
+        rig.click("header_bar", "PinDMs", "pin-dms", json!({"action":action}));
+    };
+    click(&mut rig, "");
+    assert_eq!(panel()["type"], "stack");
+    let rows = panel()["children"].clone();
+    assert_eq!(rows[1]["label"], "Group", "{rows}");
+    assert_eq!(rows[2]["label"], "Ada");
+    assert_eq!(rows.as_array().unwrap().len(), 5);
+    settings_model::put("plugins.PinDMs.pinOrder", json!(1));
+    click(&mut rig, "");
+    click(&mut rig, "");
+    assert_eq!(panel()["children"][1]["label"], "Ada");
+    settings_model::remove("plugins.PinDMs.pinOrder");
+    click(&mut rig, "");
+    click(&mut rig, "");
+    assert_eq!(panel()["children"][1]["label"], "Group");
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"20","id":"1000000000000000001"}"#);
+    assert_eq!(panel()["children"][1]["label"], "Ada");
+    click(&mut rig, "toggle:one");
+    assert_eq!(panel()["children"].as_array().unwrap().len(), 3);
+    click(&mut rig, "down:one");
+    let saved = settings_model::value(key).unwrap();
+    assert_eq!(saved["100"][1]["collapsed"], true);
+    assert_eq!(saved["100"][1]["channels"], json!(["20", "21", "22", "23"]));
+    state::ingest("READY", r#"{"user":{"id":"300","username":"other"}}"#);
+    click(&mut rig, "toggle:one");
+    assert!(panel().is_null());
+    assert_eq!(settings_model::value(key).unwrap(), saved);
+    let many: Vec<_> = (0..10)
+        .map(|i| json!({"id":i.to_string(),"name":format!("Set {i}"),"channels":[]}))
+        .collect();
+    settings_model::put(key, json!({"300":many}));
+    click(&mut rig, "");
+    assert_eq!(panel()["children"][0]["children"][1]["label"], "Set 0");
+    click(&mut rig, "next");
+    assert_eq!(panel()["children"][0]["children"][1]["label"], "Set 8");
+    click(&mut rig, "previous");
+    assert_eq!(panel()["children"][0]["children"][1]["label"], "Set 0");
+    rig.disable("PinDMs");
+    settings_model::remove(key);
+    state::reset();
+}
+
+#[test]
 fn hide_messages_skips_dms_pinned_by_the_current_user() {
     use crate::api::state;
 
@@ -24577,7 +24670,7 @@ fn profile_collections_show_four_icons_when_no_overflow_tile_is_needed() {
     let tabs = test_tabs(org_user).0;
     let github = &tabs.iter().find(|(label, _)| label == "GitHub").unwrap().1;
     assert_eq!(
-        github["children"][0]["children"][1]["children"][0]["text"],
+        github["children"][0]["children"][1]["children"][0]["children"][0]["text"],
         "team/example"
     );
     assert_eq!(github["children"][0]["action"], "open:https://github.com/team/example");
@@ -24656,10 +24749,10 @@ fn github_repos_switches_and_sorts_groups_inside_each_profile() {
         "https://cdn.jsdelivr.net/gh/devicons/devicon@develop/icons/rust/rust-original.svg"
     );
     let details = &card[1]["children"];
-    assert_eq!(details[0]["text"], "person/repo29");
+    assert_eq!(details[0]["children"][0]["text"], "person/repo29");
+    assert_eq!(details[0]["children"][1]["children"][1]["text"], "29");
     assert_eq!(details[1]["text"], "Project 29");
     assert_eq!(details[2]["children"][1]["text"], "Rust");
-    assert_eq!(details[2]["children"][3]["text"], "29");
     assert_eq!(card[2]["icon"], "icons/LinkExternalSmall.svg");
     assert_eq!(rows[30]["action"], "open:https://github.com/person/repo0");
     assert_eq!(rows[31]["action"], "open:https://github.com/person?tab=repositories");
@@ -25885,6 +25978,128 @@ fn a_header_bar_factory_is_asked_again_and_its_newest_click_handler_runs() {
     assert_eq!(meta().expect("the hidden button was removed")["visible"], json!(false));
     rig.disable("HeaderFactoryTest");
     assert_eq!(meta(), None);
+}
+
+#[test]
+fn shiki_codeblocks_copies_only_the_selected_fence_from_the_current_message() {
+    let mut rig = Rig::new();
+    let plugin = "ShikiCodeblocks";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ShikiCodeblocks\n"))
+        .unwrap();
+    rig.load(
+        plugin,
+        &[
+            "((equicord, fetch) => {\n",
+            code,
+            r#"
+        })({...equicord, native:{...equicord.native, showToast(){},
+            copyToClipboard(text) { equicord.storage.set("copied",text); return true; }
+        }}, async () => ({ok:false}));
+        "#,
+        ]
+        .concat(),
+    );
+    let key = "plugins.ShikiCodeblocks.ignoredLanguages";
+    settings_model::put(key, json!("ansi, DiFF "));
+    let content =
+        "text ```JS\nlet n = 1;\n```\n```diff\n+ignored\n```\n````rust\r\n  let s = \"```\";\r\n````\n```rs\nunclosed";
+    let row = rig.message_accessory(plugin, 411, 412, json!({"content":content}));
+    assert_eq!(row["children"].as_array().unwrap().len(), 2, "{row}");
+    assert_eq!(row["children"][0]["label"], "Copy JavaScript (1)");
+    assert_eq!(row["children"][1]["label"], "Copy Rust (2)");
+    let mut click = json!({
+        "slot":"message_accessory", "owner":plugin, "id":plugin,
+        "channelId":"411","messageId":"412","action":row["children"][1]["action"]
+    });
+    rig.after("equicord:extension-action", &click.to_string());
+    assert_eq!(rig.storage(plugin)["copied"], "  let s = \"```\";");
+    crate::api::state::ingest(
+        "MESSAGE_UPDATE",
+        r#"{"channel_id":"411","id":"412","content":"```ts\nchanged\n```"}"#,
+    );
+    rig.after("equicord:extension-action", &click.to_string());
+    assert_eq!(rig.storage(plugin)["copied"], "  let s = \"```\";");
+    click["action"] = json!("copy:0");
+    rig.after("equicord:extension-action", &click.to_string());
+    assert_eq!(rig.storage(plugin)["copied"], "changed");
+    settings_model::remove(key);
+    rig.disable(plugin);
+    crate::api::state::reset();
+}
+
+#[test]
+fn sidebar_chat_keeps_message_changes_while_loading_history() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::rest::set_test_mock(Some(|req: &Value| {
+        assert_eq!(req["method"], "GET");
+        assert!(req["path"].as_str().unwrap().starts_with("/channels/154/messages"));
+        let text = json!([
+            {"id":"4","content":"duplicate"},
+            {"id":"3","content":"bulk deleted"},
+            {"id":"2","content":"deleted"},
+            {"id":"1","content":"old","author":{"username":"Ada"}}
+        ])
+        .to_string();
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: Default::default(),
+            bytes: text.as_bytes().to_vec(),
+            text,
+        })
+    }));
+    let plugin = "SidebarChat";
+    settings_model::remove("plugins.SidebarChat.sidebarChannelId");
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name SidebarChat\n"))
+        .unwrap();
+    rig.load(
+        plugin,
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+        })({...equicord, native:{...equicord.native,
+            openChannel(...args) { equicord.storage.set("jump",args); return true; }
+        }});
+        "#,
+        ]
+        .concat(),
+    );
+    rig.after(
+        "equicord:extension-click",
+        r#"{"slot":"header_bar","owner":"SidebarChat","id":"sidebar-chat","channelId":"154"}"#,
+    );
+    rig.after("MESSAGE_UPDATE", r#"{"channel_id":"154","id":"1","content":"edited"}"#);
+    rig.after("MESSAGE_DELETE", r#"{"channel_id":"154","id":"2"}"#);
+    rig.after("MESSAGE_DELETE_BULK", r#"{"channel_id":"154","ids":["3"]}"#);
+    for _ in 0..2 {
+        rig.after("MESSAGE_CREATE", r#"{"channel_id":"154","id":"4","content":"new"}"#);
+    }
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"155","id":"5","content":"other"}"#);
+    rig.pump();
+    let panel = crate::plugin_api::extensions::all_entries()
+        .into_iter()
+        .find(|entry| entry.owner == plugin && entry.slot == "header_bar")
+        .unwrap()
+        .meta["popout"]
+        .clone();
+    let lines: Vec<_> = panel["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["children"][0]["text"].as_str())
+        .collect();
+    let jump = &panel["children"][1]["children"][1]["action"];
+    rig.click("header_bar", plugin, "sidebar-chat", json!({"action":jump}));
+    rig.click("header_bar", plugin, "sidebar-chat", json!({"action":"jump:2"}));
+    rig.click("header_bar", plugin, "sidebar-chat", json!({"action":"close"}));
+    assert_eq!(lines, ["Ada: edited", "Unknown: new"]);
+    assert_eq!(rig.storage(plugin)["jump"], json!(["154", null, "1"]));
+    rig.disable(plugin);
 }
 
 #[test]

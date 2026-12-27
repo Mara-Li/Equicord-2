@@ -1511,6 +1511,8 @@ pub(crate) fn render_extension_node_at(
                 style.width(1.0);
                 style.px::<4>(style.layout.padding, 8.0);
                 style.px::<4>(style.layout.corner_radii, 8.0);
+                style.put(style.layout.mouse_cursor, 5u8);
+                style.border_with_color([0.0, 0.0, if light { 0.0 } else { 1.0 }, 0.08]);
                 if let Some(color) = background.or_else(|| g.theme_color("user-profile-overlay-background")) {
                     style.background(color);
                 }
