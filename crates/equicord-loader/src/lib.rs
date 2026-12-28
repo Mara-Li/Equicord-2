@@ -275,6 +275,8 @@ fn on_attach() {
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(components::gif_picker::install(host));
         status.push(patches::cleaner_channel_groups::install(host));
+        #[cfg(target_arch = "x86_64")]
+        status.push(patches::thread_names::install(host));
         #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
         status.push(patches::channel_tabs::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]

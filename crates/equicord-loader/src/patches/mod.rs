@@ -84,6 +84,8 @@ pub mod reply_mention;
 pub mod streaming_codec_disabler;
 #[cfg(windows)]
 pub mod text_gamma;
+#[cfg(target_arch = "x86_64")]
+pub mod thread_names;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod typing;
 pub mod unlimited_accounts;
