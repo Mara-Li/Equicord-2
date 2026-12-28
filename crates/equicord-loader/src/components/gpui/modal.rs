@@ -446,6 +446,16 @@ pub struct Ask {
     pub action: fn(),
 }
 
+// Asks from any thread. False when this build has no confirm modal, or no window to show it in yet.
+pub fn open_confirm(ask: Ask) -> bool {
+    if MODALS.get().is_none() || CONFIRM.get().is_none() || WORKSPACE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    crate::plugin_api::notifications::run_on_app(move |app| {
+        update_workspace(app, (&ask as *const Ask).cast_mut().cast(), &ASK_OPEN_CALLBACK);
+    })
+}
+
 static ASK_CALLBACK: CallbackVtable = CallbackVtable::new(on_ask as *const c_void);
 static ASK_OPEN_CALLBACK: CallbackVtable = CallbackVtable::new(on_ask_workspace as *const c_void);
 static ASKED_CALLBACK: CallbackVtable = CallbackVtable::new(on_asked as *const c_void);

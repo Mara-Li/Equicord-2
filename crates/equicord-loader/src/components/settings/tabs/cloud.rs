@@ -11,7 +11,7 @@ use crate::api::rest::{self, Response};
 use crate::api::settings_model::{self, CLOUD_KEYS, CORE_KEYS, Literal, TOGGLES};
 use crate::api::{datastore, gateway, local_net, styles};
 use crate::components::artwork;
-use crate::components::gpui::{Ask, Choice, Div, Gpui, SharedString};
+use crate::components::gpui::{self, Ask, Choice, Div, Gpui, SharedString};
 use crate::patches::authorize_page;
 use crate::plugin_api::notifications::{self, card::Click};
 use crate::plugin_api::settings;
@@ -629,13 +629,25 @@ fn authorize_for(setup: usize, id: String) {
             "client_id={client}&response_type=code&redirect_uri={}&scope=identify",
             escape(redirect)
         );
+        let ask = Ask {
+            title: "Authorize Cloud Integration",
+            message: format!(
+                "Allow {base} to connect to your Discord account? It can see your username, avatar and banner. It cannot read your messages."
+            )
+            .leak(),
+            confirm: "Authorize",
+            action: || submit(approve, false, Box::new(|_| {})),
+        };
         *AWAITED.lock().unwrap_or_else(|err| err.into_inner()) = Some(Grant {
             setup,
+            query: query.clone(),
             base,
             id,
             redirect: redirect.to_owned(),
         });
-        if !authorize_page::open(&query) {
+        if gpui::open_confirm(ask) {
+            log("cloud: asking to authorize");
+        } else if !authorize_page::open(&query) {
             return report("Could not open Discord's authorization page.".to_owned());
         }
         finish();
@@ -645,9 +657,42 @@ fn authorize_for(setup: usize, id: String) {
 
 struct Grant {
     setup: usize,
+    query: String,
     base: String,
     id: String,
     redirect: String,
+}
+
+// Authorizes with Discord's API once the confirmation is accepted, then redeems the redirect it answers.
+fn approve() {
+    if !begin() {
+        return;
+    }
+    let query = AWAITED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_ref()
+        .filter(|grant| grant.setup == SETUP.load(Ordering::Acquire))
+        .map(|grant| grant.query.clone());
+    let Some(query) = query else { return finish() };
+    let request = json!({
+        "method": "POST",
+        "path": format!("/oauth2/authorize?{query}"),
+        "body": { "permissions": "0", "authorize": true, "integration_type": 0 },
+    });
+    rest::send(&request.to_string(), |result| match result {
+        Ok(response) if response.status == 200 => {
+            if !json(&response)["location"].as_str().is_some_and(take_redirect) {
+                return report("Setup failed, Discord returned an unexpected redirect.".to_owned());
+            }
+            finish();
+        }
+        Ok(response) => report(format!(
+            "Setup failed, Discord refused the authorization with status {}.",
+            response.status
+        )),
+        Err(err) => report(format!("Could not reach Discord: {err}")),
+    });
 }
 
 // True for the redirect the authorize page opens, which then stays out of the browser.
@@ -1567,6 +1612,7 @@ mod tests {
             }));
             *super::AWAITED.lock().unwrap() = Some(super::Grant {
                 setup: super::SETUP.load(std::sync::atomic::Ordering::Acquire),
+                query: String::new(),
                 base: "https://cloud.equicord.org".to_owned(),
                 id: "1".to_owned(),
                 redirect: redirect.to_owned(),
@@ -1581,6 +1627,61 @@ mod tests {
                 assert_eq!(secret, Value::Null, "{location}");
             }
         }
+    }
+
+    #[test]
+    fn an_accepted_confirmation_authorizes_with_discord_and_redeems_its_redirect() {
+        let _home = crate::api::settings_model::tests::Home::new("approve");
+        let redirect = "https://cloud.equicord.org/v1/oauth/callback";
+        for (status, answer, stale, saved) in [
+            (200, format!("{redirect}?code=1"), false, false),
+            (200, format!("{redirect}?code=1"), true, false),
+            (403, format!("{redirect}?code=1"), false, false),
+            (
+                200,
+                "https://example.com/v1/oauth/callback?code=1".to_owned(),
+                false,
+                false,
+            ),
+            (200, format!("{redirect}?code=2"), false, true),
+        ] {
+            crate::api::rest::set_test_mock(Some(move |request: &Value| {
+                let (status, body) = match request["path"].as_str().unwrap() {
+                    "/oauth2/authorize?client_id=123" => {
+                        assert!(!stale);
+                        assert_eq!(request["method"], "POST");
+                        assert_eq!(request["body"]["authorize"], true);
+                        (status, json!({ "location": answer }))
+                    }
+                    "/users/@me" => (200, json!({ "id": "1" })),
+                    "https://cloud.equicord.org/v1/oauth/callback?code=2" => {
+                        (200, json!({ "secret": "made-up-secret" }))
+                    }
+                    "https://cloud.equicord.org/v1/oauth/callback?code=1" => (200, json!({ "error": "made up" })),
+                    path => panic!("{path}"),
+                };
+                Ok(crate::api::rest::Response {
+                    status,
+                    text: body.to_string(),
+                    bytes: Vec::new(),
+                    headers: Default::default(),
+                })
+            }));
+            let setup = super::SETUP.load(std::sync::atomic::Ordering::Acquire);
+            *super::AWAITED.lock().unwrap() = Some(super::Grant {
+                setup: setup + usize::from(stale),
+                query: "client_id=123".to_owned(),
+                base: "https://cloud.equicord.org".to_owned(),
+                id: "1".to_owned(),
+                redirect: redirect.to_owned(),
+            });
+            super::submit(super::approve, false, Box::new(|_| {}));
+            crate::api::rest::clear_test_mock();
+            assert!(!super::BUSY.load(std::sync::atomic::Ordering::Acquire));
+            let secret = super::state()["secrets"]["https://cloud.equicord.org:1"].clone();
+            assert_eq!(secret == "made-up-secret", saved, "{status} {stale}");
+        }
+        *super::AWAITED.lock().unwrap() = None;
     }
 
     #[test]
