@@ -164,7 +164,7 @@ pub struct Raster {
 }
 
 fn raster_object_fit(image: &Image, construct: usize, extent: usize) -> Option<usize> {
-    if !cfg!(all(windows, target_arch = "x86_64")) || image.arm64 {
+    if image.arm64 {
         return None;
     }
     let (_, end) = image.function_bounds(construct)?;
@@ -184,8 +184,14 @@ fn raster_object_fit(image: &Image, construct: usize, extent: usize) -> Option<u
         }
         ControlFlow::Continue(())
     });
-    let ([_], Some((Target::Direct(finalizer), Value::Stack(fit), Value::Stack(img)))) = (&fits[..], finalize) else {
+    let ([_], Some((target, Value::Stack(fit), Value::Stack(img)))) = (&fits[..], finalize) else {
         return None;
+    };
+    // Linux calls the finalizer through its GOT slot.
+    let finalizer = match target {
+        Target::Direct(at) => at,
+        Target::Slot(slot) => image.slot(slot, Slots::InImage)?,
+        Target::Register(_) | Target::Memory(_) => return None,
     };
     let offset = fit - img;
     if offset <= 0 || offset + 8 > extent as i64 {
@@ -3450,6 +3456,7 @@ mod tests {
         }
         pins.pin("layout.font_family_offset", l.font_family.map(Offset));
         pins.pin("raster.source", raster.source.map(|at| Address(at - image.base)));
+        pins.pin("raster.object_fit_offset", raster.object_fit.map(Offset));
         pins.pin("widgets.switch_size", Size(builders.switch_size));
         pins.pin("widgets.button_size", Size(builders.button_size));
         drop(pins);

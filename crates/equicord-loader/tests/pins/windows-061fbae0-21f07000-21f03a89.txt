@@ -313,6 +313,7 @@ gpui.builders.location = 0x1414a450
 gpui.builders.push = 0xcf394b0
 gpui.builders.raster.add = 0xd27e299
 gpui.builders.raster.construct = 0xb5d3550
+gpui.builders.raster.object_fit_offset = 0x538
 gpui.builders.raster.source = none
 gpui.builders.raster.style_box_offset = 0x448
 gpui.builders.style_mut = 0xcfe9580

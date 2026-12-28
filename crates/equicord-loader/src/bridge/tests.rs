@@ -3796,6 +3796,7 @@ fn clear_urls_cleans_with_cached_rules_then_fetched_ones() {
         "https://example.com/keep?utm_source=x",
         "https://other.com/?utm_source=x",
         "https://www.example.com/ref=a",
+        "https://www.example.com/?prefix=a&refs=b",
         "no links",
     ] {
         assert_eq!(rig.send(kept), kept);
@@ -4869,6 +4870,129 @@ fn toast_notifications_read_both_guild_settings_formats() {
         card::drain().into_iter().map(|card| card.body).collect::<Vec<_>>(),
         ["a", "b"]
     );
+}
+
+#[test]
+fn partial_guild_updates_keep_mutes_and_notification_levels() {
+    use crate::plugin_api::notifications::{CARDS, card};
+    use std::sync::atomic::Ordering;
+
+    for plugin in ["PingNotifications", "ToastNotifications"] {
+        let mut rig = Rig::new();
+        rig.builtin(plugin);
+        CARDS.store(true, Ordering::Relaxed);
+        rig.after(
+            "READY",
+            &json!({
+                "user":{"id":"848339671629299742"},
+                "guilds":[{"id":"10","channels":[{"id":"11","type":0},{"id":"12","type":0}]}],
+                "user_guild_settings":[{"guild_id":"10","muted":true,"message_notifications":0,
+                    "channel_overrides":[{"channel_id":"12","muted":true}]}]
+            })
+            .to_string(),
+        );
+        for (update, content) in [
+            (json!({"guild_id":"10","flags":32}), "muted"),
+            (json!({"guild_id":"10","muted":false}), "unmuted"),
+        ] {
+            rig.after("USER_GUILD_SETTINGS_UPDATE", &update.to_string());
+            for channel in ["11", "12"] {
+                rig.after(
+                    "MESSAGE_CREATE",
+                    &json!({
+                        "guild_id":"10","channel_id":channel,"author":{"id":"1","username":"nobody"},
+                        "content":format!("{content} {channel}"),"mentions":[{"id":"848339671629299742"}]
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        CARDS.store(false, Ordering::Relaxed);
+        assert_eq!(
+            card::drain().into_iter().map(|card| card.body).collect::<Vec<_>>(),
+            ["unmuted 11"],
+            "{plugin}"
+        );
+    }
+}
+
+#[test]
+fn ping_and_toast_notifications_read_mutes_when_turned_on() {
+    use crate::plugin_api::notifications::{CARDS, card};
+    use std::sync::atomic::Ordering;
+
+    let ready = json!({
+        "user": {"id":"100"},
+        "sessions": [{"status":"online"}],
+        "private_channels": [
+            {"id":"31","type":1,"recipients":[{"id":"200","username":"alice"}]},
+            {"id":"32","type":1,"recipients":[{"id":"201","username":"bob"}]}
+        ],
+        "guilds": [
+            {"id":"10","channels":[{"id":"11","name":"loud","type":0}]},
+            {"id":"20","channels":[{"id":"21","name":"quiet","type":0}]},
+            {"id":"40","channels":[{"id":"41","name":"timed","type":0}]}
+        ],
+        "user_guild_settings": {"entries":[
+            {"guild_id":"10","message_notifications":0},
+            {"guild_id":"20","message_notifications":0,"muted":true},
+            {"guild_id":"40","message_notifications":0,"muted":true,"mute_config":{"end_time":"2030-01-01T00:00:00Z"}},
+            {"guild_id":null,"channel_overrides":[{"channel_id":"32","muted":true}]}
+        ]}
+    })
+    .to_string();
+    let messages = [
+        ("11", Some("10")),
+        ("21", Some("20")),
+        ("41", Some("40")),
+        ("31", None),
+        ("32", None),
+    ]
+    .map(|(channel, guild)| {
+        json!({
+            "id": channel, "channel_id": channel, "guild_id": guild,
+            "author": {"id":"200","username":"alice"}, "content": channel, "mentions": [{"id":"100"}]
+        })
+        .to_string()
+    });
+
+    for (plugin, bodies) in [
+        ("PingNotifications", ["11", "31", "41"]),
+        ("ToastNotifications", ["alice: 11", "31", "alice: 41"]),
+    ] {
+        let mut rig = Rig::new();
+        CARDS.store(true, Ordering::Relaxed);
+        crate::api::state::ingest("READY", &ready);
+        settings_model::set(&format!("plugins.{plugin}.enabled"), true);
+        let (_, code) = BUILTIN
+            .iter()
+            .find(|(_, code)| code.starts_with(&format!("// @name {plugin}\n")))
+            .unwrap();
+        rig.load(
+            plugin,
+            &[
+                r#"
+                let now = Date.parse("2029-12-31T23:59:59Z");
+                Date.now = () => now;
+                equicord.gateway.on("test:advance", () => now += 1000);
+                "#,
+                code,
+            ]
+            .concat(),
+        );
+        for message in &messages {
+            rig.after("MESSAGE_CREATE", message);
+        }
+        rig.after("test:advance", "{}");
+        rig.after("MESSAGE_CREATE", &messages[2]);
+        CARDS.store(false, Ordering::Relaxed);
+        assert_eq!(
+            card::drain().into_iter().map(|card| card.body).collect::<Vec<_>>(),
+            bodies,
+            "{plugin}"
+        );
+        plugins::unregister(plugin);
+    }
 }
 
 #[test]
@@ -6224,6 +6348,47 @@ fn anonymise_file_names_and_fix_file_extensions_rewrite_uploads() {
     settings_model::set("plugins.AnonymiseFileNames.spoilerMessages", false);
     settings_model::put("plugins.AnonymiseFileNames.method", json!(0));
     settings_model::put("plugins.AnonymiseFileNames.randomisedLength", json!(7));
+    plugins::unregister("AnonymiseFileNames");
+}
+
+#[test]
+fn anonymise_file_names_renames_forum_post_files() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.AnonymiseFileNames.anonymiseByDefault", true);
+    settings_model::set("plugins.AnonymiseFileNames.spoilerMessages", false);
+    settings_model::put("plugins.AnonymiseFileNames.method", json!(1));
+    settings_model::put("plugins.AnonymiseFileNames.consistent", json!("anon"));
+    // The chat composer last showed one file with its button off
+    plugins::natives::register("anonymisedUploads", |_| Ok(json!([false])));
+    rig.builtin("AnonymiseFileNames");
+
+    let post = |rig: &mut Rig, url: &str, names: &[&str]| {
+        let attachments: Vec<Value> = names.iter().map(|name| json!({ "filename": name })).collect();
+        let request = json!({
+            "method": "POST",
+            "url": url,
+            "body": { "name": "title", "message": { "content": "text", "attachments": attachments } }
+        });
+        let Some(Verdict::Replace(out)) = rig.before("equicord:rest-before", &request.to_string()) else {
+            panic!("expected AnonymiseFileNames to rewrite {url}");
+        };
+        serde_json::from_str::<Value>(&out).unwrap()["body"]["message"]["attachments"].clone()
+    };
+    assert_eq!(
+        post(&mut rig, "/channels/123/threads", &["secret.tar.gz"]),
+        json!([{ "filename": "anon.tar.gz" }])
+    );
+    assert_eq!(
+        post(
+            &mut rig,
+            "/channels/123/threads?use_nested_fields=true",
+            &["me.png", "SPOILER_home.jpg"]
+        ),
+        json!([{ "filename": "anon.png" }, { "filename": "SPOILER_anon.jpg" }])
+    );
+
+    settings_model::put("plugins.AnonymiseFileNames.method", json!(0));
+    plugins::natives::register("anonymisedUploads", |_| Ok(json!([])));
     plugins::unregister("AnonymiseFileNames");
 }
 

@@ -48,6 +48,10 @@ jobs:
             - name: Install plugin toolchain
               run: pnpm --dir plugins install --frozen-lockfile
 
+            - name: Collect third-party licenses
+              if: runner.os == 'Linux'
+              run: node scripts/third-party-licenses.mjs
+
             - name: Check formatting
               run: cargo fmt --all --check
 

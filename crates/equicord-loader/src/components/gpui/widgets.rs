@@ -328,9 +328,8 @@ unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8>(
     if BUTTON != ANY_BUTTON && unsafe { event.cast::<u8>().add(0x10).read() } != BUTTON {
         return;
     }
-    // SAFETY: MouseDownEvent starts with its position `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
-    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
-    if !(left..=left + width).contains(&x) || !(top..=top + height).contains(&y) {
+    // SAFETY: GPUI passes the pointer event and the listening element's Hitbox.
+    if !unsafe { hits(event, hitbox) } {
         return;
     }
     // SAFETY: `listener` holds `[handler_fn, arg_ptr, arg_len]` and the arg lives as long as the listener. A
@@ -384,6 +383,16 @@ fn pointer_vectors() -> Option<[usize; 4]> {
     None
 }
 
+/// Whether the pointer is over the hitbox where it shows: inside its bounds and inside its clip, so a row scrolled out
+/// of a scroll box does not take presses meant for what is drawn over it.
+unsafe fn hits(event: *const [f32; 2], hitbox: *const u8) -> bool {
+    // SAFETY: pointer events start with `[x, y]`, and Hitbox has its bounds and then its clip at +8.
+    let ([x, y], rects) = unsafe { (*event, hitbox.add(8).cast::<[[f32; 4]; 2]>().read_unaligned()) };
+    rects.into_iter().all(|[left, top, width, height]| {
+        width > 0.0 && height > 0.0 && (left..=left + width).contains(&x) && (top..=top + height).contains(&y)
+    })
+}
+
 unsafe fn is_left_press_inside(event: *const [f32; 2], phase: u8, hitbox: *const u8) -> bool {
     if under_dialog(phase) {
         return false;
@@ -397,9 +406,8 @@ unsafe fn is_left_press_inside(event: *const [f32; 2], phase: u8, hitbox: *const
     if unsafe { event.cast::<u8>().add(0x10).read() } != 2 {
         return false;
     }
-    // SAFETY: MouseDownEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
-    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
-    (left..=left + width).contains(&x) && (top..=top + height).contains(&y)
+    // SAFETY: the caller passes GPUI's pointer event and the listening element's Hitbox.
+    unsafe { hits(event, hitbox) }
 }
 
 unsafe extern "C-unwind" fn on_left_click_event(
@@ -632,9 +640,8 @@ unsafe extern "C-unwind" fn on_hover_move_event(
     if phase != 0 {
         return;
     }
-    // SAFETY: MouseMoveEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
-    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
-    let inside = width > 0.0 && height > 0.0 && (left..=left + width).contains(&x) && (top..=top + height).contains(&y);
+    // SAFETY: GPUI passes the pointer event and the listening element's Hitbox.
+    let inside = unsafe { hits(event, hitbox) };
     // SAFETY: `listener` holds `[flag_ptr, on_change_fn, 0]`.
     let (flag, on_change) = unsafe {
         let [flag_ptr, handler, _] = *listener;
@@ -659,9 +666,8 @@ unsafe extern "C-unwind" fn on_hover_id_event(
     if phase != 0 {
         return;
     }
-    // SAFETY: MouseMoveEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
-    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
-    let inside = width > 0.0 && height > 0.0 && (left..=left + width).contains(&x) && (top..=top + height).contains(&y);
+    // SAFETY: GPUI passes the pointer event and the listening element's Hitbox.
+    let inside = unsafe { hits(event, hitbox) };
     // SAFETY: `listener` holds `[target_id, current_ptr, on_change_fn]`.
     let (target_id, current, on_change) = unsafe {
         let [id, cur_ptr, handler] = *listener;
@@ -2211,8 +2217,13 @@ mod tests {
         drop(arg);
         // A MouseDownEvent at (10, 10) whose MouseButton, in the byte at +0x10, is Left (2).
         let event = [10.0f32, 10.0, 0.0, 0.0, f32::from_le_bytes([2, 0, 0, 0]), 0.0];
-        let mut hitbox = [0u8; 24];
-        hitbox[8..].copy_from_slice(&[0.0f32, 0.0, 20.0, 20.0].map(f32::to_ne_bytes).concat());
+        // The bounds and the clip of a 20 by 20 Hitbox at the origin.
+        let mut hitbox = [0u8; 40];
+        hitbox[8..].copy_from_slice(
+            &[0.0f32, 0.0, 20.0, 20.0, 0.0, 0.0, 20.0, 20.0]
+                .map(f32::to_ne_bytes)
+                .concat(),
+        );
         // SAFETY: the vtable's call and drop take this listener, which `leaked_text::leak` filled, and an event inside the
         // hitbox. The drop runs once, as Phoenix does when it drops the listener.
         unsafe {
@@ -2242,12 +2253,33 @@ mod tests {
     }
 
     #[test]
+    fn a_row_scrolled_out_of_its_clip_is_not_hit() {
+        // A 20 by 20 row whose scroll box clip starts 15px further down, so only its bottom 5px show.
+        let mut hitbox = [0u8; 40];
+        hitbox[8..].copy_from_slice(
+            &[0.0f32, 0.0, 20.0, 20.0, 0.0, 15.0, 20.0, 100.0]
+                .map(f32::to_ne_bytes)
+                .concat(),
+        );
+        // SAFETY: both points are `[x, y]` and the Hitbox holds its bounds and clip at +8.
+        unsafe {
+            assert!(!hits(&[10.0, 10.0], hitbox.as_ptr()));
+            assert!(hits(&[10.0, 18.0], hitbox.as_ptr()));
+        }
+    }
+
+    #[test]
     fn a_press_a_dialog_took_does_not_reach_what_is_under_it() {
         let listener = [record as fn(&str, *mut c_void) as usize, "card".as_ptr() as usize, 4];
         // A left press at (10, 10), inside the card.
         let event = [10.0f32, 10.0, 0.0, 0.0, f32::from_le_bytes([2, 0, 0, 0]), 0.0];
-        let mut hitbox = [0u8; 24];
-        hitbox[8..].copy_from_slice(&[0.0f32, 0.0, 20.0, 20.0].map(f32::to_ne_bytes).concat());
+        // The bounds and the clip of a 20 by 20 Hitbox at the origin.
+        let mut hitbox = [0u8; 40];
+        hitbox[8..].copy_from_slice(
+            &[0.0f32, 0.0, 20.0, 20.0, 0.0, 0.0, 20.0, 20.0]
+                .map(f32::to_ne_bytes)
+                .concat(),
+        );
         let dispatch = |vtable: &CallbackVtable, phase: u8| {
             // SAFETY: both callbacks have this signature, and the listener and event outlive the call.
             unsafe {
@@ -2320,8 +2352,12 @@ mod tests {
                 f32::from_le_bytes([2, 0, 0, 0]),
                 0.0,
             ];
-            let mut hitbox = [0u8; 24];
-            hitbox[8..].copy_from_slice(&[left, 0.0, 20.0, 20.0].map(f32::to_ne_bytes).concat());
+            let mut hitbox = [0u8; 40];
+            hitbox[8..].copy_from_slice(
+                &[left, 0.0, 20.0, 20.0, left, 0.0, 20.0, 20.0]
+                    .map(f32::to_ne_bytes)
+                    .concat(),
+            );
             // SAFETY: every slider callback has this signature, and the listener and event outlive the call.
             unsafe {
                 let call: unsafe extern "C-unwind" fn(
