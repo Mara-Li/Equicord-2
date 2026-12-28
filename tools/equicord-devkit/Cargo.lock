@@ -333,9 +333,9 @@ dependencies = [
 
 [[package]]
 name = "eframe"
-version = "0.38.0"
+version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b97e2e4b2c3b6322927d71869d13046eccaf0e7c8dd6f41da503a4d5aca5278"
+checksum = "a824764eaf4d7d9752c4642a54c105f0cbe35068823520b0120604b1b15f03fe"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1333,9 +1333,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.36.7"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
 dependencies = [
  "memchr",
 ]

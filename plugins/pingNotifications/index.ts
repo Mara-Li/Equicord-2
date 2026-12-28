@@ -1,6 +1,6 @@
-import { showNotification } from "@api/Notifications";
+import { mutedUntil, showNotification } from "@api/Notifications";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, PresenceStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, PresenceStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
 import { openChannel } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -48,17 +48,17 @@ let activeChannelId: string | null = null;
 const friends = new Set<string>();
 const blocked = new Set<string>();
 const channels = new Map<string, ChannelInfo>();
-const mutedGuilds = new Set<string>();
-const mutedChannels = new Set<string>();
+const mutedGuilds = new Map<string, number>();
+const mutedChannels = new Map<string, number>();
 
-function isMuteActive(muted: unknown, muteConfig: Record<string, any> | null | undefined): boolean {
-    if (!muted) return false;
-    const endTime = muteConfig?.end_time;
-    if (typeof endTime === "string") {
-        const parsed = Date.parse(endTime);
-        if (!Number.isNaN(parsed) && parsed <= Date.now()) return false;
-    }
-    return true;
+function recordMute(mutes: Map<string, number>, id: string, entry: Record<string, any>): void {
+    const until = mutedUntil(entry, mutes.get(id));
+    if (until) mutes.set(id, until);
+    else mutes.delete(id);
+}
+
+function isMuteActive(mutes: Map<string, number>, id: string): boolean {
+    return (mutes.get(id) ?? 0) > Date.now();
 }
 
 function recordChannel(ch: Record<string, any>, guildId?: string): void {
@@ -81,14 +81,12 @@ function recordChannel(ch: Record<string, any>, guildId?: string): void {
 function recordGuildSettings(entry: Record<string, any>): void {
     if (!entry) return;
     if (typeof entry.guild_id === "string") {
-        if (isMuteActive(entry.muted, entry.mute_config)) mutedGuilds.add(entry.guild_id);
-        else mutedGuilds.delete(entry.guild_id);
+        recordMute(mutedGuilds, entry.guild_id, entry);
     }
     if (Array.isArray(entry.channel_overrides)) {
         for (const ov of entry.channel_overrides) {
             if (typeof ov?.channel_id !== "string") continue;
-            if (isMuteActive(ov.muted, ov.mute_config)) mutedChannels.add(ov.channel_id);
-            else mutedChannels.delete(ov.channel_id);
+            recordMute(mutedChannels, ov.channel_id, ov);
         }
     }
 }
@@ -109,6 +107,7 @@ function hydrateFromStores(): void {
     for (const ch of ChannelStore.getChannels()) {
         recordChannel(ch);
     }
+    GuildStore.getGuildSettings().forEach(recordGuildSettings);
 }
 
 function formatContent(message: Record<string, any>): string {
@@ -126,9 +125,9 @@ function formatContent(message: Record<string, any>): string {
 
 function isMuted(ch: ChannelInfo | undefined, guildId: string | undefined, channelId: string): boolean {
     if (!settings.store.ignoreMuted) return false;
-    if (mutedChannels.has(channelId)) return true;
-    if (guildId && mutedGuilds.has(guildId)) return true;
-    if (ch?.parentId && mutedChannels.has(ch.parentId)) return true;
+    if (isMuteActive(mutedChannels, channelId)) return true;
+    if (guildId && isMuteActive(mutedGuilds, guildId)) return true;
+    if (ch?.parentId && isMuteActive(mutedChannels, ch.parentId)) return true;
     if (ch && (ch.type === 1 || ch.type === 3) && ch.recipientIds) {
         for (const uid of ch.recipientIds) {
             if (blocked.has(uid)) return true;
@@ -207,7 +206,8 @@ definePlugin({
                     }
                 }
             }
-            const ugs = data?.user_guild_settings?.entries ?? data?.user_guild_settings;
+            const guilds = data?.user_guild_settings;
+            const ugs = Array.isArray(guilds) ? guilds : guilds?.entries;
             if (Array.isArray(ugs)) {
                 for (const entry of ugs) recordGuildSettings(entry);
             }
