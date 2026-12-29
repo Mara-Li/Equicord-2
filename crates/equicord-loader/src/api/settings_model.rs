@@ -214,10 +214,53 @@ fn dir() -> PathBuf {
     home().join("settings")
 }
 
+fn merge_message_logger(values: &mut BTreeMap<String, Value>) {
+    let prefix = "plugins.MessageLoggerEnhanced.";
+    let legacy: Vec<_> = values.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
+    let base = "plugins.MessageLogger.";
+    let enabled = values.get("plugins.MessageLoggerEnhanced.enabled") == Some(&Value::Bool(true));
+    if !legacy.is_empty()
+        || values.contains_key("plugins.MessageLogger.enabled")
+        || ["ignoreUsers", "ignoreGuilds", "ignoreChannels"]
+            .iter()
+            .any(|key| values.contains_key(&format!("{base}{key}")))
+    {
+        values
+            .entry(format!("{base}saveMessages"))
+            .or_insert(Value::Bool(enabled));
+    }
+    for key in legacy {
+        let Some(value) = values.remove(&key) else { continue };
+        let name = &key[prefix.len()..];
+        let target = format!("{base}{name}");
+        if enabled && matches!(name, "enabled" | "saveMessages") {
+            values.insert(target, value);
+        } else {
+            values.entry(target).or_insert(value);
+        }
+    }
+    let mut blocked = Vec::new();
+    for name in ["ignoreUsers", "ignoreChannels", "ignoreGuilds", "blacklistedIds"] {
+        if let Some(Value::String(ids)) = values.remove(&format!("{base}{name}")) {
+            for id in ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+                if !blocked.iter().any(|item| item == id) {
+                    blocked.push(id.to_owned());
+                }
+            }
+        }
+    }
+    if !blocked.is_empty() {
+        values.insert(format!("{base}blacklistedIds"), Value::String(blocked.join(",")));
+    }
+}
+
 fn load() -> BTreeMap<String, Value> {
     match fs::read(dir().join("settings.json")) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(values) => return values,
+            Ok(mut values) => {
+                merge_message_logger(&mut values);
+                return values;
+            }
             Err(err) => {
                 // The next save replaces the unreadable file.
                 crate::log(&format!("settings: settings.json could not be read: {err}"));

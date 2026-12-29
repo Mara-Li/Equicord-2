@@ -22,6 +22,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, MemorySize, Mnemonic, OpKin
 use serde_json::json;
 
 use crate::components::gpui::{self, Div, Gpui, Places};
+use crate::components::plugin_modal::{MUTED, RED, node_text_color};
 use crate::components::settings::tabs::plugins::MOST_NODE_CONTROLS;
 use crate::plugin_api::extensions::ExtensionEntry;
 use crate::utils::arguments::Abi;
@@ -1054,18 +1055,20 @@ fn split_diff_chunks(text: &str) -> Vec<&str> {
     out
 }
 
-/// Build native GPUI inline edit history lines with exact Original Equicord `messageLogger.css`
-/// diff colors (`#85e89d` added green, `#f47068` removed red, 80% brightness unchanged gray)
-/// and a clickable `(edited)` marker opening `HistoryModal`.
-fn render_edit_history_lines(g: &Gpui, lines: &[crate::api::state::EditHistoryLine], click: RowClick) -> gpui::Div {
+/// Inline versions and the clickable edit-history marker use the active Discord palette.
+fn render_edit_history_lines(g: &Gpui, history: &crate::api::state::MessageRowOverride, click: RowClick) -> gpui::Div {
+    let inset = if history.compact_history { 16.0 } else { 72.0 };
     let mut col = g.style(g.flex_col(g.flex(g.div())), |style| {
         style.width(1.0);
-        style.px::<1>(style.layout.padding + 24, 72.0); // align with message body column
+        style.px::<1>(style.layout.padding + 24, inset);
         style.px::<1>(style.layout.padding + 8, 16.0);
         style.px::<1>(style.layout.padding + 16, 2.0);
         style.px::<2>(style.layout.gap, 2.0);
     });
-    for line in lines {
+    let muted = node_text_color(g, Some("theme:text-muted"), MUTED);
+    let added = node_text_color(g, Some("theme:text-positive"), muted);
+    let removed = node_text_color(g, Some("theme:text-danger"), RED);
+    for line in &history.edit_lines {
         let mut row = g.style(g.flex(g.div()), |style| {
             style.width(1.0);
             style.put(style.layout.flex_wrap, 1u8); // Wrap
@@ -1073,14 +1076,10 @@ fn render_edit_history_lines(g: &Gpui, lines: &[crate::api::state::EditHistoryLi
             style.px::<2>(style.layout.gap, 0.0);
         });
         for seg in &line.segments {
-            // Exact colors from Original Equicord `messageLogger.css`:
-            // .messagelogger-diff-added { color: #85e89d; } -> HSLA(135/360, 0.68, 0.72, 1.0)
-            // .messagelogger-diff-removed { color: #f47068; } -> HSLA(3/360, 0.87, 0.68, 1.0)
-            // .theme-dark .messagelogger-edited { filter: brightness(80%); } -> muted light gray
             let color = match seg.kind.as_str() {
-                "added" => [0.375, 0.68, 0.72, 1.0],
-                "removed" => [0.009, 0.87, 0.68, 1.0],
-                _ => [0.59, 0.08, 0.72, 1.0],
+                "added" => added,
+                "removed" => removed,
+                _ => muted,
             };
             for chunk in split_diff_chunks(&seg.text) {
                 if chunk == "\n" {
@@ -1091,7 +1090,7 @@ fn render_edit_history_lines(g: &Gpui, lines: &[crate::api::state::EditHistoryLi
                     row = g.child(row, br);
                     continue;
                 }
-                let span = g.text(chunk, 15.0, 400.0, color);
+                let span = g.text(chunk, 15.0, if seg.bold { 700.0 } else { 400.0 }, color);
                 row = g.child(row, span);
             }
         }
@@ -1101,9 +1100,12 @@ fn render_edit_history_lines(g: &Gpui, lines: &[crate::api::state::EditHistoryLi
                 style.px::<1>(style.layout.padding + 24, 2.0);
                 style.px::<4>(style.layout.corner_radii, 3.0);
             });
-            let marker = g.hover_background(marker, [0.0, 0.0, 1.0, 0.06]);
+            let marker = match g.theme_color("interactive-background-hover") {
+                Some(hover) => g.hover_background(marker, hover),
+                None => marker,
+            };
             let marker = attach_row_click(g, marker, click, on_edit_history_click);
-            let marker = g.child(marker, g.text(&suffix_label, 12.0, 400.0, [0.61, 0.06, 0.56, 1.0]));
+            let marker = g.child(marker, g.text(&suffix_label, 12.0, 400.0, muted));
             row = g.child(row, marker);
         }
         col = g.child(col, row);
@@ -1492,11 +1494,7 @@ fn eq_message_row_pre(row_self: *const u8) -> bool {
     if row_msg_id == 0 {
         return false;
     }
-    if let Some(ov) = crate::api::state::message_override(row_msg_id)
-        && ov.deleted
-        && !ov.highlight_hidden
-        && ov.delete_style != "overlay"
-    {
+    if crate::api::state::message_override(row_msg_id).is_some_and(|ov| ov.deleted_row_text()) {
         DELETED_TEXT_OVERRIDE.set(true);
         return true;
     }
@@ -1529,13 +1527,15 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
             let g = Gpui;
             let mut bar = g.style(g.flex(g.div()), |style| {
                 style.width(1.0);
-                style.px::<1>(style.layout.padding + 24, 72.0);
+                style.px::<1>(style.layout.padding + 24, if ov.compact_history { 16.0 } else { 72.0 });
                 style.px::<1>(style.layout.padding, 4.0);
                 style.px::<1>(style.layout.padding + 16, 4.0);
                 style.px::<2>(style.layout.gap, 8.0);
                 style.put(style.layout.align_items, 4u8);
             });
-            bar = g.hover_background(bar, [0.0, 0.0, 1.0, 0.04]);
+            if let Some(hover) = g.theme_color("interactive-background-hover") {
+                bar = g.hover_background(bar, hover);
+            }
             bar = attach_row_click(
                 &g,
                 bar,
@@ -1549,10 +1549,14 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
             let label = if keyword {
                 "1 blocked message"
             } else {
-                "1 deleted message"
+                ov.collapsed_label.as_deref().unwrap_or("Deleted message")
             };
-            bar = g.child(bar, g.text(label, 13.0, 500.0, [0.0, 0.85, 0.61, 0.9]));
-            bar = g.child(bar, g.text("— Show message", 13.0, 400.0, [0.61, 0.06, 0.62, 1.0]));
+            let danger = node_text_color(&g, Some("theme:text-danger"), RED);
+            bar = g.child(bar, g.text(label, 13.0, 500.0, danger));
+            if keyword {
+                let muted = node_text_color(&g, Some("theme:text-muted"), MUTED);
+                bar = g.child(bar, g.text("\u{2014} Show message", 13.0, 400.0, muted));
+            }
             let mut wrap = g.style(g.flex_col(g.flex(g.div())), |style| {
                 style.width(1.0);
             });
@@ -1629,8 +1633,13 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
     };
     let mut registered_accessories = registered_accessories;
     if native_accessory_controls.is_some() {
-        registered_accessories.retain(|entry| !super::message_accessories::is_factory(entry));
+        registered_accessories.retain(|entry| {
+            !super::message_accessories::is_factory(entry)
+                || matches!(entry.meta["position"].as_str(), Some("beforeMessage" | "afterMessage"))
+        });
     }
+    let mut leading = Vec::new();
+    let mut trailing = Vec::new();
     let mut accessory_children = Vec::new();
     for child in super::message_accessories::resolve(row_ch_id, row_msg_id, registered_accessories, || {
         msg_override
@@ -1638,6 +1647,17 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
             .and_then(|row| row.content.clone())
             .or_else(|| rendered_message_content(row_self))
     }) {
+        match child.entry.as_ref().and_then(|entry| entry.meta["position"].as_str()) {
+            Some("beforeMessage") => {
+                leading.extend(child.entry);
+                continue;
+            }
+            Some("afterMessage") => {
+                trailing.extend(child.entry);
+                continue;
+            }
+            _ => {}
+        }
         let index = accessory_index(accessory_children.len(), child.position);
         accessory_children.insert(index, child.entry);
     }
@@ -1675,6 +1695,8 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
     if decorations.is_empty()
         && nickname_icons.is_empty()
         && accessories.is_empty()
+        && leading.is_empty()
+        && trailing.is_empty()
         && accessory_warning.is_none()
         && popovers.is_empty()
         && !has_visual_override
@@ -1711,8 +1733,9 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
             style.px::<2>(style.layout.gap, 2.0);
         }
         if is_overlay_deleted {
-            // Exact `deleteStyleOverlay.css`: `hsl(var(--red-430-hsl, 0 85% 61%) / 15%)`
-            style.background([0.0, 0.85, 0.61, 0.15]);
+            let mut danger = node_text_color(&g, Some("theme:text-danger"), RED);
+            danger[3] *= 0.15;
+            style.background(danger);
             style.px::<4>(style.layout.corner_radii, 4.0);
         }
     });
@@ -1724,6 +1747,10 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
     }
     if clicks {
         outer = g.attach_message_click(outer, [row_msg_id, row_ch_id]);
+    }
+
+    for entry in &leading {
+        outer = render_accessory_in(&g, outer, entry, row, &next_control);
     }
 
     if !nickname_icons.is_empty() || !decorations.is_empty() {
@@ -1802,7 +1829,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
             if !ov.edit_lines.is_empty() {
                 outer = g.child(
                     outer,
-                    render_edit_history_lines(&g, &ov.edit_lines, RowClick::of_row(MessageId(row_msg_id), row_ch_id)),
+                    render_edit_history_lines(&g, ov, RowClick::of_row(MessageId(row_msg_id), row_ch_id)),
                 );
             }
             if ov.content.is_some() || ov.embed_title.is_some() || ov.embed_description.is_some() {
@@ -1843,6 +1870,10 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
             strip = render_accessory_in(&g, strip, entry, row, &next_control);
         }
         outer = g.child(outer, strip);
+    }
+
+    for entry in &trailing {
+        outer = render_accessory_in(&g, outer, entry, row, &next_control);
     }
 
     // Render `equicord.ui.messagePopover` buttons ONLY on the single hovered message row as a

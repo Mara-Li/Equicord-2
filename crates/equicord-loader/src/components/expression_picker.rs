@@ -22,7 +22,7 @@ use crate::{
     utils::{
         arguments,
         hook::{Hook, replace_direct_call},
-        image::Image,
+        image::{Image, Slots},
     },
 };
 
@@ -139,8 +139,49 @@ fn one<T>(mut matches: impl Iterator<Item = T>, reason: &'static str) -> Result<
     Ok(first)
 }
 
-fn call(ins: &Instruction) -> Option<(usize, usize)> {
-    (ins.code() == Code::Call_rel32_64).then(|| (ins.ip() as usize, ins.near_branch_target() as usize))
+/// A call straight to its target, or through a GOT slot as Linux builds call their own functions.
+fn call(image: &Image, ins: &Instruction) -> Option<(usize, usize)> {
+    let direct = ins.code() == Code::Call_rel32_64;
+    let slot = ins.code() == Code::Call_rm64 && ins.is_ip_rel_memory_operand();
+    if !direct && !slot {
+        return None;
+    }
+    Some((ins.ip() as usize, image.branch_target(ins, Slots::InCode)?))
+}
+
+/// The first argument registers, 64 and 32 bit, for the image's calling convention.
+#[derive(Clone, Copy)]
+struct Regs([Register; 3], [Register; 3]);
+
+impl Regs {
+    fn of(image: &Image) -> Self {
+        use Register::*;
+        match arguments::abi(image) {
+            Ok(arguments::Abi::Win64) => Self([RCX, RDX, R8], [ECX, EDX, R8D]),
+            _ => Self([RDI, RSI, RDX], [EDI, ESI, EDX]),
+        }
+    }
+}
+
+/// Windows builds address locals off rbp, Linux builds off rsp.
+fn frame(base: Register) -> bool {
+    matches!(base, Register::RBP | Register::RSP)
+}
+
+/// Follows a chain of functions that only jump on, as Linux slot thunks do.
+fn through_jumps(image: &Image, mut at: usize) -> usize {
+    for _ in 0..4 {
+        let Some(bytes) = image.read(at, 16) else { break };
+        let jump = Decoder::with_ip(64, bytes, at as u64, DecoderOptions::NONE).decode();
+        if jump.mnemonic() != Mnemonic::Jmp {
+            break;
+        }
+        let Some(next) = image.branch_target(&jump, Slots::InCode) else {
+            break;
+        };
+        at = next;
+    }
+    at
 }
 
 fn copies_div(instructions: &[Instruction], register: Register) -> bool {
@@ -182,17 +223,24 @@ fn locate_stock_click(image: &Image, builders: impl IntoIterator<Item = usize>) 
                     let (Ok(once), Ok(handler)) = (code(image, once as usize), code(image, callback)) else {
                         return false;
                     };
-                    let Some((_, handler_call)) =
-                        one(handler.iter().filter_map(call), "stock tab dispatcher not unique").ok()
-                    else {
+                    let Some((_, handler_call)) = one(
+                        handler.iter().filter_map(|ins| call(image, ins)),
+                        "stock tab dispatcher not unique",
+                    )
+                    .ok() else {
                         return false;
                     };
                     let literal = |instruction: &Instruction| {
                         (instruction.mnemonic() == Mnemonic::Lea && instruction.is_ip_rel_memory_operand())
                             .then(|| instruction.ip_rel_memory_address())
                     };
-                    once.iter().filter_map(call).any(|(_, target)| target == callback)
-                        || once.iter().filter_map(call).any(|(_, target)| target == handler_call)
+                    once.iter()
+                        .filter_map(|ins| call(image, ins))
+                        .any(|(_, target)| target == callback)
+                        || once
+                            .iter()
+                            .filter_map(|ins| call(image, ins))
+                            .any(|(_, target)| target == handler_call)
                             && handler
                                 .iter()
                                 .filter_map(literal)
@@ -212,18 +260,19 @@ fn locate_panel_child(
     anchor: usize,
     handle: usize,
 ) -> Result<(usize, usize), String> {
+    let regs = Regs::of(image);
     let basics = gpui::locate::basics(image)?;
     one(
         panel.iter().enumerate().filter_map(|(at, ins)| {
-            let site = call(ins)?;
+            let site = call(image, ins)?;
             if !(anchor..handle).contains(&site.0) {
                 return None;
             }
             let wrapper = code(image, site.1).ok()?;
-            if !copies_div(&wrapper, Register::R8D) {
+            if !copies_div(&wrapper, regs.1[2]) {
                 return None;
             }
-            let calls: Vec<_> = wrapper.iter().filter_map(call).collect();
+            let calls: Vec<_> = wrapper.iter().filter_map(|ins| call(image, ins)).collect();
             let [(_, copy), (_, child_push), ..] = calls.as_slice() else {
                 return None;
             };
@@ -236,7 +285,7 @@ fn locate_panel_child(
             let offset = child.decode();
             let tail = child.decode();
             if offset.mnemonic() != Mnemonic::Add
-                || offset.op0_register() != Register::RCX
+                || offset.op0_register() != regs.0[0]
                 || offset.immediate(1) as usize != basics.children
                 || tail.mnemonic() != Mnemonic::Jmp
                 || tail.near_branch_target() as usize != basics.push
@@ -248,32 +297,28 @@ fn locate_panel_child(
                 .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
                 .collect();
             let consumes_child = wrapper.iter().take(14).any(|ins| {
-                ins.mnemonic() == Mnemonic::Mov
-                    && ins.op0_register() == Register::RDX
-                    && ins.op1_register() == Register::R8
+                ins.mnemonic() == Mnemonic::Mov && ins.op0_register() == regs.0[1] && ins.op1_register() == regs.0[2]
             }) && [0, 16].into_iter().all(|offset| {
                 copy.iter().any(|ins| {
                     ins.mnemonic() == Mnemonic::Movups
                         && ins.op1_kind() == iced_x86::OpKind::Memory
-                        && ins.memory_base() == Register::RDX
+                        && ins.memory_base() == regs.0[1]
                         && ins.memory_displacement64() == offset
                 }) && copy.iter().any(|ins| {
                     ins.mnemonic() == Mnemonic::Movups
                         && ins.op0_kind() == iced_x86::OpKind::Memory
-                        && ins.memory_base() == Register::RCX
+                        && ins.memory_base() == regs.0[0]
                         && ins.memory_displacement64() == offset
                 })
             });
             let setup = &panel[at.saturating_sub(12)..at];
             let moves_child = setup.iter().any(|ins| {
-                ins.mnemonic() == Mnemonic::Lea
-                    && ins.op0_register() == Register::R8
-                    && ins.memory_base() == Register::RBP
+                ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == regs.0[2] && frame(ins.memory_base())
             }) && [0, 16].into_iter().all(|offset| {
                 setup.iter().any(|ins| {
                     ins.mnemonic() == Mnemonic::Movaps
                         && ins.op0_kind() == iced_x86::OpKind::Memory
-                        && ins.memory_base() == Register::R8
+                        && ins.memory_base() == regs.0[2]
                         && ins.memory_displacement64() == offset
                 })
             });
@@ -284,6 +329,7 @@ fn locate_panel_child(
 }
 
 fn locate(image: &Image) -> Result<Routes, String> {
+    let regs = Regs::of(image);
     let background = references(image, b"expression-picker-refresh-tab-bg");
     let text = references(image, b"expression-picker-refresh-tab-text");
     let navigation: std::collections::BTreeSet<_> = references(image, b"expression-picker-nav")
@@ -296,17 +342,11 @@ fn locate(image: &Image) -> Result<Routes, String> {
         .map(|(start, _)| start)
         .collect();
     let nav = one(navigation.into_iter(), "refreshed expression navigation unavailable")?;
-    let direct_target = |target| {
-        image
-            .read(target, 5)
-            .map(|bytes| Decoder::with_ip(64, bytes, target as u64, DecoderOptions::NONE).decode())
-            .filter(|entry| entry.code() == Code::Jmp_rel32_64)
-            .map_or(target, |entry| entry.near_branch_target() as usize)
-    };
+    let direct_target = |target| through_jumps(image, target);
     let is_div_conversion = |target| {
         let target = direct_target(target);
         let Ok(body) = code(image, target) else { return false };
-        copies_div(&body, Register::R8D)
+        copies_div(&body, regs.1[2])
             && body.windows(4).any(|stores| {
                 let [value, arena, vtable, store] = stores else {
                     return false;
@@ -335,12 +375,10 @@ fn locate(image: &Image) -> Result<Routes, String> {
     let tabs = one(
         code(image, nav)?.windows(3).filter_map(|block| {
             let [first, second, branch] = block else { return None };
-            let site = call(branch)?;
+            let site = call(image, branch)?;
             (site.0 > nav_id
                 && [first, second].iter().any(|row| {
-                    row.mnemonic() == Mnemonic::Lea
-                        && row.op0_register() == Register::RDX
-                        && row.memory_base() == Register::RBP
+                    row.mnemonic() == Mnemonic::Lea && row.op0_register() == regs.0[1] && frame(row.memory_base())
                 })
                 && is_div_conversion(site.1))
             .then_some(site)
@@ -352,14 +390,14 @@ fn locate(image: &Image) -> Result<Routes, String> {
         code(image, entry)
             .unwrap_or_default()
             .iter()
-            .filter_map(call)
+            .filter_map(|ins| call(image, ins))
             .map(|(_, target)| target)
             .collect::<Vec<_>>()
     };
     let stock_click = locate_stock_click(image, calls_from(nav))?;
     let nav_thunk = one(
         image
-            .call_refs(nav)
+            .callers(nav)
             .into_iter()
             .filter_map(|site| image.function_start(site)),
         "expression tab caller unavailable",
@@ -377,26 +415,25 @@ fn locate(image: &Image) -> Result<Routes, String> {
     let panel_code = code(image, panel_fn)?;
     let panel = one(
         panel_code.iter().enumerate().filter_map(|(at, branch)| {
-            let site = call(branch)?;
+            let site = call(image, branch)?;
             if site.0 <= anchor {
                 return None;
             }
             let before = &panel_code[..at];
             let out = |ins: &Instruction, reg| {
-                ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == reg && ins.memory_base() == Register::RBP
+                ins.mnemonic() == Mnemonic::Lea && ins.op0_register() == reg && frame(ins.memory_base())
             };
-            let nested = out(before.last()?, Register::RDX);
-            let input_reg = if nested { Register::R8 } else { Register::RDX };
+            let nested = out(before.last()?, regs.0[1]);
+            let input_reg = if nested { regs.0[2] } else { regs.0[1] };
             let (output, args) = before[..at - usize::from(nested)].split_last()?;
             let end = args.iter().rposition(|ins| {
-                !matches!(ins.code(), Code::Mov_rm8_imm8 | Code::Mov_rm8_r8) || ins.memory_base() != Register::RBP
+                !matches!(ins.code(), Code::Mov_rm8_imm8 | Code::Mov_rm8_r8) || !frame(ins.memory_base())
             })?;
             let [.., first, second, input, high, low] = &args[..=end] else {
                 return None;
             };
             let load = |ins: &Instruction| {
-                matches!(ins.code(), Code::Movups_xmm_xmmm128 | Code::Movdqu_xmm_xmmm128)
-                    && ins.memory_base() == Register::RBP
+                matches!(ins.code(), Code::Movups_xmm_xmmm128 | Code::Movdqu_xmm_xmmm128) && frame(ins.memory_base())
             };
             let store = |ins: &Instruction, register, offset| {
                 matches!(ins.code(), Code::Movaps_xmmm128_xmm | Code::Movdqa_xmmm128_xmm)
@@ -410,29 +447,29 @@ fn locate(image: &Image) -> Result<Routes, String> {
                 || !out(input, input_reg)
                 || !store(high, second.op0_register(), 16)
                 || !store(low, first.op0_register(), 0)
-                || !out(output, Register::RCX)
+                || !out(output, regs.0[0])
             {
                 return None;
             }
             if nested {
                 let tail = &panel_code[at + 1..];
-                let next = tail.iter().take(12).position(|ins| call(ins).is_some())?;
+                let next = tail.iter().take(12).position(|ins| call(image, ins).is_some())?;
                 let child = tail[..next].last()?;
-                if !out(child, Register::R8) || child.memory_displacement64() != output.memory_displacement64() {
+                if !out(child, regs.0[2]) || child.memory_displacement64() != output.memory_displacement64() {
                     return None;
                 }
             }
             let wrapper = code(image, site.1).ok()?;
             if nested
-                && !wrapper.iter().take_while(|ins| call(ins).is_none()).any(|ins| {
+                && !wrapper.iter().take_while(|ins| call(image, ins).is_none()).any(|ins| {
                     ins.mnemonic() == Mnemonic::Mov
-                        && ins.op0_register() == Register::RDX
-                        && ins.op1_register() == Register::R8
+                        && ins.op0_register() == regs.0[1]
+                        && ins.op1_register() == regs.0[2]
                 })
             {
                 return None;
             }
-            let copy = wrapper.iter().find_map(call)?.1;
+            let copy = wrapper.iter().find_map(|ins| call(image, ins))?.1;
             let copy: Vec<_> = Decoder::with_ip(64, image.read(copy, 32)?, copy as u64, DecoderOptions::NONE)
                 .into_iter()
                 .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
@@ -442,11 +479,11 @@ fn locate(image: &Image) -> Result<Routes, String> {
                 .all(|&offset| {
                     copy.iter().any(|ins| {
                         ins.code() == Code::Movups_xmm_xmmm128
-                            && ins.memory_base() == Register::RDX
+                            && ins.memory_base() == regs.0[1]
                             && ins.memory_displacement64() == offset
                     }) && copy.iter().any(|ins| {
                         ins.code() == Code::Movups_xmmm128_xmm
-                            && ins.memory_base() == Register::RCX
+                            && ins.memory_base() == regs.0[0]
                             && ins.memory_displacement64() == offset
                     })
                 })
@@ -495,7 +532,7 @@ fn locate(image: &Image) -> Result<Routes, String> {
                 code(image, compact_nav)
                     .ok()?
                     .iter()
-                    .filter_map(call)
+                    .filter_map(|ins| call(image, ins))
                     .filter(|&(_, target)| target == tabs.1),
                 "",
             )
@@ -506,14 +543,14 @@ fn locate(image: &Image) -> Result<Routes, String> {
     )?;
     let (compact_nav_site, compact_panel_fn) = one(
         image
-            .call_refs(compact_thunk)
+            .callers(compact_thunk)
             .into_iter()
             .filter_map(|site| Some((site, image.function_start(site)?))),
         "compact expression panel unavailable",
     )?;
     let root_fn = one(
         image
-            .call_refs(compact_panel_fn)
+            .callers(compact_panel_fn)
             .into_iter()
             .filter_map(|site| image.function_start(site))
             .filter(|&entry| {
@@ -525,13 +562,13 @@ fn locate(image: &Image) -> Result<Routes, String> {
     let compact_panel = one(
         code(image, compact_panel_fn)?
             .iter()
-            .filter_map(call)
+            .filter_map(|ins| call(image, ins))
             .filter(|&(site, target)| {
                 if site <= compact_nav_site {
                     return false;
                 }
                 let Ok(body) = code(image, target) else { return false };
-                let Some((_, copy)) = body.iter().find_map(call) else {
+                let Some((_, copy)) = body.iter().find_map(|ins| call(image, ins)) else {
                     return false;
                 };
                 let Some(bytes) = image.read(copy, 32) else {
@@ -543,7 +580,7 @@ fn locate(image: &Image) -> Result<Routes, String> {
                     .into_iter()
                     .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
                 {
-                    if ins.code() == Code::Movups_xmm_xmmm128 && ins.memory_base() == Register::RDX {
+                    if ins.code() == Code::Movups_xmm_xmmm128 && ins.memory_base() == regs.0[1] {
                         match ins.memory_displacement64() {
                             0 => words[0] = true,
                             16 => words[1] = true,
@@ -552,11 +589,11 @@ fn locate(image: &Image) -> Result<Routes, String> {
                     }
                 }
                 words == [true, true]
-                    && copies_div(&body, Register::R8D)
+                    && copies_div(&body, regs.1[2])
                     && body.iter().any(|ins| {
                         ins.code() == Code::Mov_rm64_r64
-                            && ins.op0_register() == Register::RDX
-                            && ins.op1_register() == Register::R8
+                            && ins.op0_register() == regs.0[1]
+                            && ins.op1_register() == regs.0[2]
                     })
             }),
         "compact expression panel append unavailable",
@@ -580,13 +617,28 @@ fn locate(image: &Image) -> Result<Routes, String> {
             })
         })
         .collect();
-    if collectors.is_empty() {
-        return Err("compact expression tab list collector unavailable".into());
-    }
-    let compact_click = locate_stock_click(image, collectors.into_iter().flat_map(calls_from).flat_map(calls_from))?;
+    let compact_click = if collectors.is_empty() {
+        // Linux builds copy the tab list with memcpy and share the full layout's callback. Confirm the compact
+        // navigation reaches that callback, so a build that splits them fails here instead of hooking another one.
+        let mut level: std::collections::BTreeSet<_> = calls_from(compact_nav).into_iter().collect();
+        let mut reached = false;
+        for _ in 0..4 {
+            if locate_stock_click(image, level.iter().copied()).is_ok_and(|click| click == stock_click) {
+                reached = true;
+                break;
+            }
+            level = level.iter().flat_map(|&entry| calls_from(entry)).collect();
+        }
+        if !reached {
+            return Err("compact expression tabs do not share the stock click".into());
+        }
+        stock_click
+    } else {
+        locate_stock_click(image, collectors.into_iter().flat_map(calls_from).flat_map(calls_from))?
+    };
     arguments::forwards(image, compact_panel.1, 3).map_err(|err| err.describe("compact panel"))?;
     let root = one(
-        image.call_refs(root_fn).into_iter().map(|site| (site, root_fn)),
+        image.callers(root_fn).into_iter().map(|site| (site, root_fn)),
         "expression picker root caller unavailable",
     )?;
     for (target, count, name) in [
@@ -631,7 +683,7 @@ fn locate_sticker_preview(image: &Image) -> Result<usize, String> {
                 });
                 (no_label
                     && forwards_overlay_flag
-                    && body.iter().filter_map(call).count() == 1
+                    && body.iter().filter_map(|ins| call(image, ins)).count() == 1
                     && arguments::forwards(image, wrapper, 9).is_ok())
                 .then_some(wrapper)
             }),
@@ -667,11 +719,11 @@ fn locate_sticker_context(image: &Image, renderer: usize) -> Result<usize, Strin
         for (index, (_, context)) in setup
             .iter()
             .enumerate()
-            .filter_map(|(i, ins)| call(ins).map(|call| (i, call)))
+            .filter_map(|(i, ins)| call(image, ins).map(|call| (i, call)))
         {
             let retained: std::collections::BTreeSet<_> = setup[index + 1..]
                 .iter()
-                .take_while(|ins| call(ins).is_none())
+                .take_while(|ins| call(image, ins).is_none())
                 .collect::<Vec<_>>()
                 .windows(2)
                 .filter_map(|pair| {
@@ -776,14 +828,14 @@ fn lottie(g: &Gpui, item: &Value, name: &str, size: f32) -> Option<Div> {
     (element[0] != 0).then(|| g.push_any(g.div(), element))
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn refresh_folders() {
     super::gif_picker::redraw();
     let _ = crate::plugin_api::notifications::on_app(redraw_on_app);
 }
 
 pub(crate) fn redraw() {
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     super::gif_picker::redraw();
     if ACTIVE.load(Relaxed) || extensions::has_visible_slot("expression_picker") {
         let _ = crate::plugin_api::notifications::on_app(redraw_on_app);
@@ -820,7 +872,7 @@ fn redraw_on_app(app: *mut c_void) {
 }
 
 unsafe extern "C-unwind" fn on_stock_click(capture: usize, event: usize, window: usize, app: *mut c_void) {
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     super::gif_picker::close_folder_menu();
     if ACTIVE.swap(false, Relaxed) {
         HOVERED.store(0, Relaxed);
@@ -852,7 +904,7 @@ fn selected_source<'a>(entries: &'a [ExtensionEntry], key: &str) -> Option<&'a E
 
 fn saved_entries() -> Vec<ExtensionEntry> {
     let entries = extensions::visible_for_slot(SLOT);
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     let entries = entries
         .into_iter()
         .filter(|entry| entry.owner != "GifCollections")
@@ -879,7 +931,7 @@ fn picker_button(g: &Gpui, label: &str, action: &str, selected: bool) -> Div {
     })
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn gif_collections() -> Option<ExtensionEntry> {
     let [mut entries] = extensions::visible_matching([SLOT], |entry| {
         entry.owner == "GifCollections" && entry.id == "gif-collections"
@@ -887,7 +939,7 @@ pub(super) fn gif_collections() -> Option<ExtensionEntry> {
     entries.pop()
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn open_collection(action: &str, app: *mut c_void) {
     let Some(entry) = gif_collections() else { return };
     Gpui.reset_menu_scroll(GALLERY_SCROLL);
@@ -898,7 +950,7 @@ pub(super) fn open_collection(action: &str, app: *mut c_void) {
     redraw_on_app(app);
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn collection_action(action: &str) {
     if let Some(entry) = gif_collections() {
         dispatch_picker(&entry, action);
@@ -916,7 +968,7 @@ fn dispatch_picker(entry: &ExtensionEntry, action: &str) {
 }
 
 fn panel_entry() -> Option<ExtensionEntry> {
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     if let Some(entry) = gif_collections()
         && *SELECTED.lock().unwrap_or_else(|e| e.into_inner()) == source_key(&entry)
     {
@@ -958,8 +1010,76 @@ fn on_click(action: &str) {
             ACTIVE.store(true, Relaxed);
         }
         dispatch_picker(&entry, action);
+        if action.starts_with("pick:") && entry.meta["closeOnPick"].as_bool() == Some(true) {
+            close_picker();
+        }
     }
     redraw_on_app(app);
+}
+
+static CLOSE_PICKERS: AtomicUsize = AtomicUsize::new(0);
+
+type ClosePickers = unsafe extern "C-unwind" fn(*mut c_void, *mut c_void);
+
+// Closes the picker the way the attach button does. Closing drops the picker's views, so it waits for the top of the
+// app thread, out of the click that is still running inside them.
+pub(super) fn close_picker() {
+    let close = CLOSE_PICKERS.load(Relaxed);
+    let channel = extensions::live_context().channel_id;
+    if close == 0 || channel == 0 {
+        return;
+    }
+    let _ = crate::plugin_api::notifications::run_on_app(move |app| {
+        crate::plugin_api::composer::update_pane(app, channel, |pane, cx| {
+            // SAFETY: the locator found the pickers.rs function on_attach_click calls with the leased pane and its Context.
+            unsafe { std::mem::transmute::<usize, ClosePickers>(close)(pane, cx) };
+        });
+    });
+}
+
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+/// The favourite star in a GIF tile's top right corner. Clicking it hands `star:<id>` to `click`.
+pub(super) fn favorite_star(g: &Gpui, id: &str, favorite: bool, click: fn(&str)) -> Div {
+    let ink = if favorite { [0.12, 1.0, 0.58, 1.0] } else { TEXT };
+    let tooltip = if favorite {
+        "Remove from Favourites"
+    } else {
+        "Add to Favourites"
+    };
+    let glyph = g.hover_icon("icons/Star.svg", 20.0, ink, ink);
+    let star = g.slot_glyph_button_owned(
+        "collection-star",
+        &format!("star:{id}"),
+        tooltip,
+        glyph,
+        32.0,
+        5.0,
+        Some([0.0, 0.0, 0.0, 0.45]),
+        click,
+    );
+    g.style(star, |s| {
+        s.put(s.layout.position, 1u8);
+        s.px::<1>(s.layout.inset, 6.0);
+        s.px::<1>(s.layout.inset + 8, 6.0);
+    })
+}
+
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+/// Left-click areas that cover a GIF tile `height` tall but leave the star corner free, so a click on the star does
+/// not also pick the GIF.
+pub(super) fn pick_areas(g: &Gpui, height: f32, action: &str, click: fn(&str, *mut c_void)) -> [Div; 2] {
+    let area = |top: f32, right: f32, height: f32| {
+        let hit = g.style(g.div(), |s| {
+            s.put(s.layout.position, 1u8);
+            s.px::<1>(s.layout.inset, top);
+            s.px::<1>(s.layout.inset + 24, 0.0);
+            s.px::<1>(s.layout.inset + 8, right);
+            s.px::<1>(s.layout.size + 8, height);
+        });
+        g.attach_left_click_owned(hit, action, click)
+    };
+    // Reserve the star corner even before the hover repaint.
+    [area(0.0, 40.0, 40.0), area(40.0, 0.0, (height - 40.0).max(0.0))]
 }
 
 fn on_tile_click(action: &str, app: *mut c_void) {
@@ -1110,7 +1230,7 @@ pub(crate) fn render_mana_gif_collections(g: &Gpui) -> Div {
     collection_page(g, &entry)
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 fn collection_page(g: &Gpui, entry: &ExtensionEntry) -> Div {
     use std::hash::{DefaultHasher, Hash, Hasher};
     const VIEWPORT: f32 = 393.0;
@@ -1157,11 +1277,17 @@ fn collection_page(g: &Gpui, entry: &ExtensionEntry) -> Div {
         });
         return g.child(body, g.child(empty, g.text("No GIFs yet", 15.0, 500.0, MUTED)));
     }
-    let (slots, height) = super::gif_picker::masonry(items.iter().map(|item| {
-        let w = item["width"].as_f64().unwrap_or(1.0).max(1.0);
-        let h = item["height"].as_f64().unwrap_or(1.0).max(1.0);
-        (230.0 * (h / w) as f32).clamp(72.0, 360.0)
-    }));
+    // The gallery pads its tiles by 12 on each side.
+    let (columns, column_width) =
+        super::gif_picker::columns(g.scroll_box_width(GALLERY_SCROLL).map(|width| width - 24.0));
+    let (slots, height) = super::gif_picker::masonry(
+        items.iter().map(|item| {
+            let w = item["width"].as_f64().unwrap_or(1.0).max(1.0);
+            let h = item["height"].as_f64().unwrap_or(1.0).max(1.0);
+            (column_width.unwrap_or(230.0) * (h / w) as f32).clamp(72.0, 360.0)
+        }),
+        columns,
+    );
     let scroll = -g.menu_scroll_offset(GALLERY_SCROLL);
     let mut canvas = g.style(g.div(), |s| {
         s.width(1.0);
@@ -1175,10 +1301,21 @@ fn collection_page(g: &Gpui, entry: &ExtensionEntry) -> Div {
         let Some(id) = item["id"].as_str() else { continue };
         let key = i as u64 + 1;
         let row = g.style(g.div(), |s| {
-            s.width(0.488);
             s.put(s.layout.position, 1u8);
             s.px::<1>(s.layout.inset, slot.top);
-            s.px::<1>(s.layout.inset + if slot.right_column { 8 } else { 24 }, 0.0);
+            match column_width {
+                Some(width) => {
+                    s.px::<1>(s.layout.size, width);
+                    s.px::<1>(
+                        s.layout.inset + 24,
+                        slot.column as f32 * (width + super::gif_picker::GAP),
+                    );
+                }
+                None => {
+                    s.width(0.488);
+                    s.px::<1>(s.layout.inset + if slot.column == 1 { 8 } else { 24 }, 0.0);
+                }
+            }
             s.px::<1>(s.layout.size + 8, slot.height);
             s.put(s.layout.overflow, [2u8; 2]);
             s.px::<4>(s.layout.corner_radii, 5.0);
@@ -1197,44 +1334,11 @@ fn collection_page(g: &Gpui, entry: &ExtensionEntry) -> Div {
             refresh_gallery();
         }
         let favorite = item["favorite"] == true;
-        let show_star = HOVERED.load(Relaxed) == key || favorite;
-        let area = |top: f32, right: f32, height: f32| {
-            let hit = g.style(g.div(), |s| {
-                s.put(s.layout.position, 1u8);
-                s.px::<1>(s.layout.inset, top);
-                s.px::<1>(s.layout.inset + 24, 0.0);
-                s.px::<1>(s.layout.inset + 8, right);
-                s.px::<1>(s.layout.size + 8, height);
-            });
-            g.attach_left_click_owned(hit, &format!("pick:{id}"), on_tile_click)
-        };
-        // Reserve the star corner even before the hover repaint.
-        row = g.child(row, area(0.0, 40.0, 40.0));
-        row = g.child(row, area(40.0, 0.0, slot.height - 40.0));
-        if show_star {
-            let ink = if favorite { [0.12, 1.0, 0.58, 1.0] } else { TEXT };
-            let star = g.slot_glyph_button_owned(
-                "collection-star",
-                &format!("star:{id}"),
-                if favorite {
-                    "Remove from Favourites"
-                } else {
-                    "Add to Favourites"
-                },
-                g.hover_icon("icons/Star.svg", 20.0, ink, ink),
-                32.0,
-                5.0,
-                Some([0.0, 0.0, 0.0, 0.45]),
-                on_click,
-            );
-            row = g.child(
-                row,
-                g.style(star, |s| {
-                    s.put(s.layout.position, 1u8);
-                    s.px::<1>(s.layout.inset, 6.0);
-                    s.px::<1>(s.layout.inset + 8, 6.0);
-                }),
-            );
+        for area in pick_areas(g, slot.height, &format!("pick:{id}"), on_tile_click) {
+            row = g.child(row, area);
+        }
+        if HOVERED.load(Relaxed) == key || favorite {
+            row = g.child(row, favorite_star(g, id, favorite, on_click));
         }
         canvas = g.child(canvas, row);
     }
@@ -1328,6 +1432,10 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    if category == Some("gif") {
+        return g.child(body, gif_gallery(g, extension, entries, gallery_height));
+    }
     let mut sections = g.stack(SECTION_GAP);
     let mut section_count = 0;
     let mut content_height = 0.0;
@@ -1394,7 +1502,143 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
     g.child(body, gallery_scrollbar(g, viewport, content_height, gallery_height))
 }
 
-#[cfg(windows)]
+/// A GIF-only source in masonry columns that keep each GIF's shape. Once the gallery's width is measured the columns
+/// are about gif_picker::COLUMN_WIDTH wide, until then it uses the GifCollections folder view's two.
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+fn gif_gallery(g: &Gpui, extension: &ExtensionEntry, entries: &[Value], gallery_height: f32) -> Div {
+    let gifs: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item["kind"] == "gif")
+        .collect();
+    let heading = g.style(
+        g.text(extension.meta["heading"].as_str().unwrap_or("GIFs"), 12.0, 600.0, TEXT),
+        |s| s.px::<1>(s.layout.size + 8, LABEL_HEIGHT),
+    );
+    let section = g.child(g.stack(TILE_GAP), heading);
+    if gifs.is_empty() {
+        let empty = extension.meta["emptyLabel"].as_str().unwrap_or("No GIFs yet");
+        return g.child(section, g.text(empty, 12.0, 400.0, MUTED));
+    }
+    let width = g.scroll_box_width(GALLERY_SCROLL);
+    let (columns, column_width) = super::gif_picker::columns(width);
+    let (slots, content_height) = super::gif_picker::masonry(
+        gifs.iter().map(|(_, item)| {
+            let w = item["width"].as_f64().unwrap_or(1.0).max(1.0);
+            let h = item["height"].as_f64().unwrap_or(1.0).max(1.0);
+            (column_width.unwrap_or(230.0) * (h / w) as f32).clamp(72.0, 360.0)
+        }),
+        columns,
+    );
+    let scroll = -g.menu_scroll_offset(GALLERY_SCROLL);
+    let mut canvas = g.style(g.div(), |s| {
+        s.width(1.0);
+        s.px::<1>(s.layout.size + 8, content_height);
+        s.flex_shrink(0.0);
+    });
+    for (&(index, item), slot) in gifs.iter().zip(slots) {
+        if g.tracks_scroll_offsets() && !slot.near(scroll, gallery_height) {
+            continue;
+        }
+        canvas = g.child(canvas, gif_cell(g, item, index, slot, column_width));
+    }
+    let scroll_box = g.scroll_box(
+        GALLERY_SCROLL,
+        Some(gallery_height),
+        None,
+        None,
+        false,
+        g.child(g.stack(0.0), canvas),
+    );
+    g.child(
+        section,
+        gallery_scrollbar(g, g.child(g.div(), scroll_box), content_height, gallery_height),
+    )
+}
+
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+fn gif_cell(g: &Gpui, item: &Value, index: usize, slot: super::gif_picker::TileSlot, column_width: Option<f32>) -> Div {
+    let height = slot.height;
+    let Some(id) = item["id"].as_str() else { return g.div() };
+    let key = index as u64 + 1;
+    let hovered = HOVERED.load(Relaxed) == key;
+    let mut cell = g.style(g.div(), |s| {
+        s.put(s.layout.position, 1u8);
+        s.px::<1>(s.layout.inset, slot.top);
+        match column_width {
+            Some(width) => {
+                s.px::<1>(s.layout.size, width);
+                s.px::<1>(
+                    s.layout.inset + 24,
+                    slot.column as f32 * (width + super::gif_picker::GAP),
+                );
+            }
+            None => {
+                s.width(0.488);
+                s.px::<1>(s.layout.inset + if slot.column == 1 { 8 } else { 24 }, 0.0);
+            }
+        }
+        s.px::<1>(s.layout.size + 8, height);
+        s.px::<4>(s.layout.corner_radii, 6.0);
+        s.put(s.layout.overflow, [2u8; 2]);
+        s.background(SURFACE);
+    });
+    let source = item["src"]
+        .as_str()
+        .filter(|src| src.starts_with("https://"))
+        .or_else(|| item["video"].as_str().and_then(video::preview));
+    if let Some(src) = source {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        ("equicord/gif-gallery", id, src).hash(&mut hasher);
+        let path = src.split(['?', '#']).next().unwrap_or(src);
+        if path.ends_with(".gif") || path.ends_with(".webp") {
+            refresh_gallery();
+        }
+        cell = g.child(cell, g.animated_cover_fill_width(src, height, 6.0, hasher.finish()));
+    }
+    // The outline sits over the GIF, a border on the cell itself would shrink and move it.
+    if hovered {
+        let outline = g.style(g.div(), |s| {
+            s.put(s.layout.position, 1u8);
+            for side in 0..4 {
+                s.px::<1>(s.layout.inset + side * 8, 0.0);
+            }
+            s.px::<4>(s.layout.corner_radii, 6.0);
+            s.px::<4>(s.layout.border_widths, 2.0);
+            s.put(s.layout.border_color, 1u32);
+            s.put(s.layout.border_color + 4, [0.0f32, 0.0, 1.0, 0.6]);
+        });
+        cell = g.child(cell, outline);
+    }
+    // A source that sends `favorite` gets the star, the rest of the tile picks.
+    let favorite = item["favorite"].as_bool();
+    if favorite.is_some() {
+        for area in pick_areas(g, height, &format!("pick:{id}"), on_tile_click) {
+            cell = g.child(cell, area);
+        }
+    }
+    if let Some(favorite) = favorite
+        && (hovered || favorite)
+    {
+        cell = g.child(cell, favorite_star(g, id, favorite, on_click));
+    }
+    let cell = g.attach_hover_id(cell, key, &HOVERED, on_hover);
+    let cell = if item["manageable"] == true {
+        g.attach_right_click_owned(cell, &format!("manage:{id}"), |action, app| {
+            on_click(action);
+            redraw_on_app(app);
+        })
+    } else {
+        cell
+    };
+    if favorite.is_some() {
+        return cell;
+    }
+    g.attach_left_click_owned(cell, &format!("pick:{id}"), on_tile_click)
+}
+
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
 fn gallery_scrollbar(g: &Gpui, viewport: Div, content_height: f32, gallery_height: f32) -> Div {
     let overflow = content_height - gallery_height;
     if overflow <= 0.0 {
@@ -1419,7 +1663,7 @@ fn gallery_scrollbar(g: &Gpui, viewport: Div, content_height: f32, gallery_heigh
     g.child(viewport, thumb)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
 fn gallery_scrollbar(_: &Gpui, viewport: Div, _: f32, _: f32) -> Div {
     viewport
 }
@@ -1530,13 +1774,13 @@ unsafe fn panel_content(child: *mut [u64; 4], width: f32) -> Option<[u64; 4]> {
     }
     let entry = panel_entry()?;
     let g = Gpui;
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     let body = if entry.owner == "GifCollections" {
         collection_page(&g, &entry)
     } else {
         content(&g, &entry, width)
     };
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
     let body = content(&g, &entry, width);
     let hidden = g.style(g.div(), |s| s.put(s.layout.display, 3u8));
     // SAFETY: take ownership of the stock AnyElement once and keep it mounted off the layout.
@@ -1576,7 +1820,7 @@ unsafe extern "C-unwind" fn render_panel(out: *mut c_void, child: *mut [u64; 4])
 }
 
 pub fn install(image: &Image) -> String {
-    if !cfg!(all(windows, target_arch = "x86_64")) {
+    if !cfg!(all(any(windows, target_os = "linux"), target_arch = "x86_64")) {
         return "expression_picker: unavailable on this platform".into();
     }
     let result = (|| {
@@ -1644,13 +1888,16 @@ pub fn install(image: &Image) -> String {
                     .map_err(|_| "compact panel already installed")
             },
         )?;
-        unsafe {
-            Hook::install(
-                routes.compact_click,
-                on_compact_click as *const () as usize,
-                &COMPACT_CLICK,
-            )
-        }?;
+        // Linux builds share one tab click callback between both layouts, which is already hooked.
+        if routes.compact_click != routes.stock_click {
+            unsafe {
+                Hook::install(
+                    routes.compact_click,
+                    on_compact_click as *const () as usize,
+                    &COMPACT_CLICK,
+                )
+            }?;
+        }
         match locate_sticker_preview(image)
             .and_then(|at| locate_sticker_context(image, at).map(|context| (at, context)))
         {
@@ -1664,6 +1911,12 @@ pub fn install(image: &Image) -> String {
                 });
             }
             Err(error) => crate::log(&format!("expression_picker: {error}")),
+        }
+        match crate::patches::better_upload_button::locate_close_pickers(image) {
+            Ok(at) => CLOSE_PICKERS.store(at, Relaxed),
+            Err(error) => crate::log(&format!(
+                "expression_picker: plugin tabs cannot close the picker, {error}"
+            )),
         }
         let trace_picker = std::env::var_os("EQUICORD_TRACE_PICKER").is_some();
         TRACE_PICKER.store(trace_picker, Relaxed);
@@ -1686,23 +1939,31 @@ pub fn install(image: &Image) -> String {
     }
 }
 
-#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[test]
 fn locates_composer_expression_picker() {
     use crate::utils::{image::testing::load, pins::Pins};
 
-    let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
-        return;
-    };
-    let routes = locate(&image).expect("expression picker");
-    let mut pins = Pins::open(&image, "expression_picker");
-    pins.address("stock_click", routes.stock_click);
-    pins.address("tabs", routes.tabs.0);
-    let _ = locate_sticker_context(&image, locate_sticker_preview(&image).unwrap()).expect("native sticker context");
-    pins.address(
-        "sticker_preview",
-        locate_sticker_preview(&image).expect("native sticker preview"),
-    );
-    pins.address("panel", routes.panel.0);
-    pins.address("root", routes.root.0);
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        let Some((_memory, image)) = load(variable) else {
+            continue;
+        };
+        let routes = locate(&image).unwrap_or_else(|error| panic!("{variable}: expression picker, {error}"));
+        let mut pins = Pins::open(&image, "expression_picker");
+        pins.address("stock_click", routes.stock_click);
+        pins.address("tabs", routes.tabs.0);
+        if variable == "EQUICORD_TEST_PE" {
+            let _ = locate_sticker_context(&image, locate_sticker_preview(&image).unwrap())
+                .expect("native sticker context");
+            pins.address(
+                "sticker_preview",
+                locate_sticker_preview(&image).expect("native sticker preview"),
+            );
+        }
+        pins.address("panel", routes.panel.0);
+        pins.address("root", routes.root.0);
+        pins.address("compact_tabs", routes.compact_tabs.0);
+        pins.address("compact_panel", routes.compact_panel.0);
+        pins.address("compact_click", routes.compact_click);
+    }
 }

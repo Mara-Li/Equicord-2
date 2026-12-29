@@ -59,7 +59,7 @@ impl PlaceKind {
     }
 }
 const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
-const MUTED: [f32; 4] = [0.63, 0.06, 0.65, 1.0];
+pub(crate) const MUTED: [f32; 4] = [0.63, 0.06, 0.65, 1.0];
 pub(crate) const RED: [f32; 4] = [0.996, 0.87, 0.60, 1.0];
 const GREEN: [f32; 4] = [0.402, 0.65, 0.39, 1.0];
 const BRAND: [f32; 4] = [0.653, 0.86, 0.65, 1.0];
@@ -225,6 +225,18 @@ pub(crate) fn hex_to_hsla(hex: &str) -> Option<[f32; 4]> {
     };
     h /= 6.0;
     Some([h, sat, l, af])
+}
+
+pub(crate) fn node_text_color(g: &Gpui, color: Option<&str>, fallback: [f32; 4]) -> [f32; 4] {
+    let Some(token) = color.and_then(|c| c.strip_prefix("theme:")) else {
+        return fallback;
+    };
+    g.theme_color(token).unwrap_or_else(|| match token {
+        "text-muted" => MUTED,
+        "text-danger" => g.theme_color("status-danger").unwrap_or(RED),
+        "text-positive" => g.theme_color("status-positive").unwrap_or(GREEN),
+        _ => fallback,
+    })
 }
 
 pub(crate) fn parse_color(raw: Option<&str>, fallback: [f32; 4]) -> [f32; 4] {
@@ -1067,11 +1079,16 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 inner = g.child(inner, render_node(g, child, depth + 1));
             }
             let mut height = node["height"].as_f64().map(|v| v as f32);
+            let mut max_height = node["maxHeight"].as_f64().map(|v| v as f32);
             if let Some(reserved) = node["reservedHeight"].as_f64().filter(|&v| v > 0.0) {
                 let available = Gpui::render_viewport().map_or(340.0, |[_, h]| (h - reserved as f32).max(80.0));
-                height = Some(height.map_or(available, |h| h.min(available)));
+                // A capped scroll area should still shrink to fit short content.
+                if height.is_none() && max_height.is_some() {
+                    max_height = max_height.map(|h| h.min(available));
+                } else {
+                    height = Some(height.map_or(available, |h| h.min(available)));
+                }
             }
-            let max_height = node["maxHeight"].as_f64().map(|v| v as f32);
             let width = node["width"].as_f64().map(|v| v as f32);
             let grow = node["flexGrow"].as_f64().is_some_and(|v| v > 0.0);
             g.scroll_box(id, height, max_height, width, grow, inner)
@@ -1085,6 +1102,14 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
         }
         "tabs" => {
             let active_id = node["active"].as_str().unwrap_or_default();
+            let active = g
+                .theme_color("interactive-text-active")
+                .or_else(|| g.theme_color("text-default"))
+                .unwrap_or(TEXT);
+            let inactive = g.theme_color("text-muted").unwrap_or(MUTED);
+            let indicator_color = g.theme_color("background-brand").unwrap_or(BRAND);
+            let divider = g.theme_color("border-subtle").unwrap_or(DIVIDER);
+            let hover = g.theme_color("interactive-background-hover").unwrap_or(HOVER_PILL);
             let action_prefix = node["action"].as_str().unwrap_or("tab");
             let mut bar = g.style(g.flex(g.div()), |style| {
                 style.put(style.layout.align_items, FLEX_END);
@@ -1092,19 +1117,19 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 style.px::<2>(style.layout.gap, 12.0);
                 style.px::<1>(style.layout.border_widths + 16, 1.0);
                 style.put(style.layout.border_color, 1u32);
-                style.put(style.layout.border_color + 4, DIVIDER);
+                style.put(style.layout.border_color + 4, divider);
             });
             for item in node["items"].as_array().into_iter().flatten() {
                 let item_id = item["id"].as_str().unwrap_or_default();
                 let label = item["label"].as_str().unwrap_or(item_id);
                 let is_active = item_id == active_id;
-                let text_color = if is_active { BRAND } else { MUTED };
+                let text_color = if is_active { active } else { inactive };
                 let tab_text = g.text(label, 14.0, if is_active { 600.0 } else { 500.0 }, text_color);
                 let indicator = g.style(g.div(), |style| {
-                    style.px::<1>(style.layout.size, 56.0);
+                    style.width(1.0);
                     style.px::<1>(style.layout.size + 8, 2.5);
                     style.px::<4>(style.layout.corner_radii, 2.0);
-                    style.background(if is_active { BRAND } else { TRANSPARENT });
+                    style.background(if is_active { indicator_color } else { TRANSPARENT });
                 });
                 let mut tab = g.style(g.stack(8.0), |style| {
                     style.put(style.layout.align_items, CENTER);
@@ -1116,7 +1141,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 tab = g.child(tab, tab_text);
                 tab = g.child(tab, indicator);
                 if !is_active {
-                    tab = g.hover_background(tab, HOVER_PILL);
+                    tab = g.hover_background(tab, hover);
                 }
                 tab = g.attach_left_click_owned(tab, &format!("{action_prefix}:{item_id}"), on_modal_click);
                 bar = g.child(bar, tab);
@@ -1214,7 +1239,8 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let text = node["text"].as_str().unwrap_or_default();
             let size = node["size"].as_f64().unwrap_or(14.0) as f32;
             let weight = node["weight"].as_f64().unwrap_or(0.0) as f32;
-            let color = parse_color(node["color"].as_str(), TEXT);
+            let raw = node["color"].as_str();
+            let color = node_text_color(g, raw, parse_color(raw, TEXT));
             let label = g.text(text, size, weight, color);
             let width = node["width"].as_f64().filter(|&w| w > 0.0);
             let grow = node["flexGrow"].as_f64().is_some_and(|v| v > 0.0);
@@ -1394,7 +1420,8 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             );
             let size = node["size"].as_f64().unwrap_or(14.0) as f32;
             let weight = node["weight"].as_f64().unwrap_or(0.0) as f32;
-            let color = parse_color(node["color"].as_str(), TEXT);
+            let raw = node["color"].as_str();
+            let color = node_text_color(g, raw, parse_color(raw, TEXT));
             let mut lines = g.stack(0.0);
             for line in text.lines() {
                 lines = g.child(
@@ -1501,6 +1528,15 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                     let side = if node["size"] == "small" { 18.0 } else { 22.0 };
                     (g.image(asset, side), side + 6.0)
                 });
+            if !disabled
+                && label.is_empty()
+                && let Some(tooltip) = node["tooltip"].as_str()
+                && let Some(icon) = g.valid_icon(node)
+            {
+                let (color, hover, bg) = Gpui::slot_icon_colors(node);
+                let glyph = g.hover_icon(icon, 18.0, color, hover);
+                return g.slot_glyph_button_owned(place, action, tooltip, glyph, 32.0, 4.0, bg, on_modal_button);
+            }
             let image = glyph.or_else(|| g.button_image(node, 28.0)).or_else(|| {
                 let url = node["image"]
                     .as_str()

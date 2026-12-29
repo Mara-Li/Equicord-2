@@ -1514,7 +1514,7 @@ fn prepare_switch_disabled(image: &Image, switch_new: usize, switch_size: usize)
         .ok_or_else(|| "switch disabled field missing".to_owned())
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub(crate) fn prepare_for_gif_picker(image: &Image) -> Result<(), String> {
     install(image)?;
     if !controls_ready() {
@@ -2671,7 +2671,7 @@ impl Gpui {
                     [asset.as_ptr() as usize, asset.len(), last, 0, 0, 0, 0, 0],
                 );
             }
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
             if let (Some(id), Some(&(_, offset, ..))) = (_animation_id, DISMISS.get()) {
                 // Img and Div start with GPUI's Interactivity. A native Img needs an
                 // ElementId to keep its frame index and schedule further frames.

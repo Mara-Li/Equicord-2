@@ -493,11 +493,18 @@ unsafe fn place_widgets(scope: &mut RowScope, capture: *const u8) {
             .unwrap_or_default(),
     };
     let [registered] = extensions::visible_matching([RowKind::Accessory.slot()], message_accessories::is_factory);
-    let resolved = message_accessories::resolve(channel, message, registered, || {
+    let mut resolved = message_accessories::resolve(channel, message, registered, || {
         overrides
             .as_ref()
             .and_then(|row| row.content.clone())
             .or_else(|| rendered_message_content(scope.row))
+    });
+    // Full-width siblings belong outside the indented native content column.
+    resolved.retain(|child| {
+        child
+            .entry
+            .as_ref()
+            .is_none_or(|entry| !matches!(entry.meta["position"].as_str(), Some("beforeMessage" | "afterMessage")))
     });
     let total = resolved.iter().filter(|child| child.entry.is_some()).count();
     if total == 0 {

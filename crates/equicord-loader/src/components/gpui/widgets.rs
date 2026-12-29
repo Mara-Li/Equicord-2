@@ -1,7 +1,7 @@
 use core::ffi::c_void;
 use core::mem::transmute;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -218,6 +218,27 @@ static OVERLAY_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_overlay
 static SCROLL: AtomicUsize = AtomicUsize::new(0);
 // Independent per-id Rc<RefCell<Point<Pixels>>> scroll handles for scrollable modal panes.
 static SCROLL_BOXES: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
+// Scroll boxes whose width a caller asked for: the offset cell that marks each one, and its last laid-out width.
+static MEASURED: [(AtomicUsize, AtomicU32); 4] = [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 4];
+
+/// Records the width of a measured scroll box. The Div prepaint hook calls it with each Div's Interactivity and bounds.
+pub(super) unsafe fn note_prepaint(interactivity: *const u8, bounds: [f32; 4]) {
+    // Slots fill in order, so an empty first slot means nothing is measured.
+    if MEASURED[0].0.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(&(_, _, _, Some(field), _)) = HOVER.get() else {
+        return;
+    };
+    // SAFETY: the caller passes a live Interactivity, which holds its scroll offset cell at `field`.
+    let cell = unsafe { interactivity.add(field).cast::<usize>().read_unaligned() };
+    if let Some((_, width)) = MEASURED
+        .iter()
+        .find(|(marker, _)| cell != 0 && marker.load(Ordering::Relaxed) == cell)
+    {
+        width.store(bounds[2].to_bits(), Ordering::Relaxed);
+    }
+}
 // The EntityId of the view that rendered the last open select.
 static VIEW: AtomicU64 = AtomicU64::new(0);
 // The EntityId of the view that rendered `UserPanels` (bottom-left account bar).
@@ -1299,7 +1320,7 @@ impl Gpui {
 
     /// Attach a native GPUI vertical scroll container with an independent per-`id` scroll offset
     /// (powered by GPUI's `Interactivity::scroll_offset` + `overflow: [Hidden, Scroll]`).
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     pub(crate) fn tracks_scroll_offsets(&self) -> bool {
         matches!(HOVER.get(), Some((_, _, _, Some(_), _))) && OVERLAY.get().is_some()
     }
@@ -1341,7 +1362,7 @@ impl Gpui {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn menu_scroll_offset(&self, key: &'static str) -> f32 {
         self.menu_offset(key, |offset| *offset / zoom()).unwrap_or(0.0)
     }
@@ -1413,6 +1434,26 @@ impl Gpui {
             }
         }
         content
+    }
+
+    /// The width the scroll box `id` was last laid out at, once the Div prepaint hook has seen it. The first call starts
+    /// measuring and returns None, as do builds without that hook.
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    pub(crate) fn scroll_box_width(&self, id: &'static str) -> Option<f32> {
+        let cell = *SCROLL_BOXES.lock().unwrap_or_else(|e| e.into_inner()).get(id)?;
+        if let Some((_, width)) = MEASURED
+            .iter()
+            .find(|(marker, _)| marker.load(Ordering::Relaxed) == cell)
+        {
+            let width = f32::from_bits(width.load(Ordering::Relaxed)) / zoom();
+            return (width > 0.0).then_some(width);
+        }
+        let _ = MEASURED.iter().find(|(marker, _)| {
+            marker
+                .compare_exchange(0, cell, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        });
+        None
     }
 
     /// Reset all modal `scroll_box` vertical offsets back to the top (called when opening a new modal).

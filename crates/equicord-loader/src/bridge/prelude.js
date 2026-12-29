@@ -667,7 +667,7 @@
             restartNeeded: !!def.restartNeeded,
             hidden: typeof def.hidden !== "function" && !!def.hidden,
             // The settings page asks the plugin about these, see settingStates and checkSetting.
-            checked: typeof def.hidden === "function" || !!def.disabled || !!def.isValid || !!def.placeholder || !!def.multiline || def.componentProps?.type === "password"
+            checked: !!def.section || typeof def.hidden === "function" || !!def.disabled || !!def.isValid || !!def.placeholder || !!def.multiline || def.componentProps?.type === "password"
                 || def.min !== undefined || def.max !== undefined,
         }));
         host.defineSettings(JSON.stringify(settings));
@@ -2717,6 +2717,9 @@
             getAll() {
                 return JSON.parse(host.userSettingsOp("getAll", "{}")).value ?? {};
             },
+            nativeLabels(request) {
+                return JSON.parse(host.userSettingsOp("nativeLabels", JSON.stringify(request))) ?? {};
+            },
             getProto() {
                 return JSON.parse(host.userSettingsOp("getProto", "{}")).value ?? null;
             },
@@ -3367,7 +3370,13 @@
                 const [hidden, disabled] = [def.hidden, def.disabled].map(flag => typeof flag === "function"
                     ? !!guard(`hidden or disabled ${key}`, () => flag.call(plugin.settings))
                     : !!flag);
-                states[key] = { hidden, disabled, placeholder: def.placeholder, multiline: def.multiline, password: def.componentProps?.type === "password" || undefined };
+                const state = states[key] = { hidden, disabled, section: def.section, placeholder: def.placeholder, multiline: def.multiline, password: def.componentProps?.type === "password" || undefined };
+                // Bundled metadata predates READY. Resolve localized getters with the current account.
+                if (Object.getOwnPropertyDescriptor(def, "displayName")?.get) state.label = def.displayName;
+                if (Object.getOwnPropertyDescriptor(def, "description")?.get) state.description = def.description;
+                if (def.options?.some(option => Object.getOwnPropertyDescriptor(option, "label")?.get)) {
+                    state.choiceLabels = def.options.map(option => option.label);
+                }
             }
             return JSON.stringify(states);
         },

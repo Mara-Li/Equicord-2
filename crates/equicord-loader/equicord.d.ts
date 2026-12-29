@@ -79,6 +79,8 @@ declare namespace Equicord {
         description?: string;
         /** Shown in place of the key, which is otherwise split at its capitals. */
         displayName?: string;
+        /** Start a titled group of consecutive plugin settings. */
+        section?: string;
         placeholder?: string;
         restartNeeded?: boolean;
         /** A function is asked again each time the settings are drawn. */
@@ -862,6 +864,7 @@ declare namespace Equicord {
         requestSpeechVoices?(): void;
         openExternal?(url: string): void;
         spawnMpv?(url: string): boolean;
+        messageLoggerFiles?(account: string, operation: "buffer" | "forget-buffer" | "preview" | "save" | "clear" | "open" | "logs" | "choose-media" | "choose-logs" | "reveal" | "usage", url?: string, limit?: number): boolean;
         downloadToDownloads?(url: string, filename?: string): boolean;
         downloadAttachments?(messageId: string, files: { name: string; urls: string[] }[]): boolean;
         randomHex?(bytes: number): string;
@@ -1252,7 +1255,7 @@ declare namespace Equicord {
 
     interface MessageAccessoryRegistry extends UiSlotRegistry {
         refresh(messageId?: string): void;
-        addMessageAccessory(id: string, render: MessageAccessoryFactory, position?: number, onAction?: UiSlotMeta["onAction"]): void;
+        addMessageAccessory(id: string, render: MessageAccessoryFactory, position?: number | "beforeMessage" | "afterMessage", onAction?: UiSlotMeta["onAction"]): void;
         removeMessageAccessory(id: string): void;
     }
 
@@ -1870,6 +1873,8 @@ declare const equicord: {
         getProto(): string | null;
         update(patch: Record<string, any>): Promise<Equicord.Response>;
         definitions(): { group: string; name: string; }[];
+        /** Plain Phoenix labels by asset domain and en-GB source text. Missing keys require a fallback. */
+        nativeLabels(request: Record<string, readonly string[]>): Record<string, string>;
         getSetting<T = any>(group: string, name: string): T;
         updateSetting<T = any>(group: string, name: string, value: T | ((old: T) => T)): Promise<void>;
         onChange(handler: (data: Record<string, any>, event: string) => void): () => void;

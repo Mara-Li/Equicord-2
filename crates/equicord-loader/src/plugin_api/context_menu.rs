@@ -1027,11 +1027,11 @@ unsafe fn read_shared_string(at: *const u8) -> Option<String> {
     std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
-unsafe fn read_slice_labels(ptr: *const u8, len: usize) -> Vec<String> {
+unsafe fn read_slice_strings(ptr: *const u8, len: usize, field: usize) -> Vec<String> {
     if ptr.is_null() || len == 0 || len > 128 {
         return Vec::new();
     }
-    let mut labels = Vec::with_capacity(len.min(64));
+    let mut values = Vec::with_capacity(len.min(64));
     for i in 0..len.min(64) {
         let entry = unsafe { ptr.add(i * ENTRY_STRIDE.load(Ordering::Relaxed)) };
         let disc = unsafe { entry.cast::<u64>().read_unaligned() };
@@ -1041,13 +1041,13 @@ unsafe fn read_slice_labels(ptr: *const u8, len: usize) -> Vec<String> {
             _ => None,
         };
         if let Some(off) = item_offset {
-            let label_ptr = unsafe { entry.add(off + ITEM_LABEL_OFFSET) };
-            if let Some(label) = unsafe { read_shared_string(label_ptr) } {
-                labels.push(label);
+            let value_ptr = unsafe { entry.add(off + field) };
+            if let Some(value) = unsafe { read_shared_string(value_ptr) } {
+                values.push(value);
             }
         }
     }
-    labels
+    values
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1522,23 +1522,28 @@ fn anchor_labels(val: &serde_json::Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-// Exact native buttons removed by Original Equicord's MessageLogger on deleted messages
-// (`buttonsToRemove` + first reaction section + Phoenix-only Share Link).
-const DELETED_MSG_BUTTONS_TO_REMOVE: &[&str] = &[
-    "Add Reaction",
-    "Edit Message",
-    "Reply",
-    "Forward",
-    "Create Thread",
-    "Pin Message",
-    "Unpin Message",
-    "Delete Message",
-    "Mark Unread",
-    "Apps",
-    "Bookmark Message",
-    "Create Reminder",
-    "Share Link",
+// Phoenix exposes these stable action IDs even when the visible labels change.
+const DELETED_MESSAGE_ACTIONS: &[&str] = &[
+    "add-reaction",
+    "edit",
+    "reply",
+    "forward",
+    "thread",
+    "pin",
+    "unpin",
+    "delete",
+    "mark-unread",
+    "apps",
+    "bookmark",
+    "reminder",
+    "share-link",
 ];
+
+fn is_message_menu(ids: &[String]) -> bool {
+    let has = |id: &str| ids.iter().any(|item| item == id);
+    (has("reply") && has("forward"))
+        || (has("copy-link") && (has("add-reaction") || has("mark-unread") || has("tts") || has("copy-text")))
+}
 
 fn harvest_native_styles(entries: &[MenuEntry]) {
     let need_clock = HARVESTED_CLOCK_ICON.load(Ordering::Relaxed) == 0xffff;
@@ -1611,7 +1616,7 @@ fn harvest_native_styles(entries: &[MenuEntry]) {
 /// Remove entries matching `remove_labels` (and optionally `disc == 5` custom header bars such as
 /// the 4 quick-reaction emoji buttons) from our borrowed slice copy, then collapse leading,
 /// trailing, and duplicate consecutive separators (`disc == 4`).
-fn strip_menu_entries(entries: &mut Vec<MenuEntry>, remove_labels: &[&str], strip_custom: bool) {
+fn strip_menu_entries(entries: &mut Vec<MenuEntry>, remove_ids: &[&str], strip_custom: bool) {
     let mut filtered: Vec<(MenuEntry, bool)> = Vec::with_capacity(entries.len());
     for entry in entries.drain(..) {
         let ptr = entry.0.as_ptr();
@@ -1625,8 +1630,9 @@ fn strip_menu_entries(entries: &mut Vec<MenuEntry>, remove_labels: &[&str], stri
             _ => None,
         };
         if let Some(off) = off
-            && let Some(label) = unsafe { read_shared_string(ptr.add(off + ITEM_LABEL_OFFSET)) }
-            && remove_labels.iter().any(|r| label.eq_ignore_ascii_case(r))
+            && !remove_ids.is_empty()
+            && let Some(id) = unsafe { read_shared_string(ptr.add(off + ITEM_ID_OFFSET)) }
+            && (remove_ids.contains(&id.as_str()) || id.starts_with("quick-"))
         {
             continue;
         }
@@ -1690,10 +1696,11 @@ fn transform_menu_slice(
             }
         }
         // SAFETY: `(entries_ptr, entries_len)` is Phoenix's live `&[MenuEntry]`.
-        let labels = unsafe { read_slice_labels(entries_ptr, entries_len) };
+        let ids = unsafe { read_slice_strings(entries_ptr, entries_len, ITEM_ID_OFFSET) };
+        let labels = unsafe { read_slice_strings(entries_ptr, entries_len, ITEM_LABEL_OFFSET) };
         let mut ctx = search.unwrap_or_else(extensions::live_context);
         let callbacks = ROLE_CALLBACKS.get().map_or(&[][..], Vec::as_slice);
-        let classified = if search.is_some() {
+        let classified = if search.is_some() || is_message_menu(&ids) {
             Some("message")
         } else {
             classify_menu(&labels)
@@ -1766,7 +1773,7 @@ fn transform_menu_slice(
         harvest_native_styles(&buf);
 
         if is_deleted_message {
-            strip_menu_entries(&mut buf, DELETED_MSG_BUTTONS_TO_REMOVE, true);
+            strip_menu_entries(&mut buf, DELETED_MESSAGE_ACTIONS, true);
         }
         let details = MenuDetails {
             search_result: search.is_some(),

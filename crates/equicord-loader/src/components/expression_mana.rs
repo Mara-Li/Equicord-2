@@ -51,7 +51,9 @@ fn locate(image: &Image) -> Result<Routes, String> {
             // to its outer container and returns that container.
             let tabs = code(image, nav)?;
             let terminator = tabs.iter().rposition(|ins| ins.mnemonic() == Mnemonic::Ret);
-            let Some((tabs, append)) = terminator.and_then(|at| tabs[..at].iter().rev().find_map(super::call)) else {
+            let Some((tabs, append)) =
+                terminator.and_then(|at| tabs[..at].iter().rev().find_map(|ins| super::call(image, ins)))
+            else {
                 continue;
             };
             if !appends_child(image, append) {

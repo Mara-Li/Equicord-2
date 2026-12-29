@@ -665,6 +665,18 @@ unsafe extern "C-unwind" fn prepaint(
 ) -> *mut u8 {
     // SAFETY: the locator checks this call in Drawable<Div>::prepaint.
     let original = unsafe { PREPAINT.original() };
+    if let Some(sites) = SURFACE_STYLE.get()
+        && !div.is_null()
+        && !bounds.is_null()
+    {
+        // SAFETY: the native call borrows the Div and its rendered bounds for this phase.
+        unsafe {
+            let interactivity = div.add(sites.div_field).cast::<*const u8>().read_unaligned();
+            if !interactivity.is_null() {
+                super::widgets::note_prepaint(interactivity, bounds.read_unaligned());
+            }
+        }
+    }
     let _scope = SURFACE_STYLE.get().and_then(|sites| {
         if div.is_null() || !surface_css::needs_ancestry() {
             return None;
@@ -781,6 +793,13 @@ unsafe extern "C-unwind" fn resolve_style(
                     ..Default::default()
                 };
                 surface_refs::render_providers(name);
+                if let Some(id) = name.strip_prefix("message-content-").and_then(|id| id.parse().ok())
+                    && let Some(deleted) = crate::api::state::reply_body_highlight(id)
+                    && let Some(color) =
+                        crate::components::theme_engine::reply_body_color(app as *const c_void, deleted)
+                {
+                    style::apply(out, &sites.style, "color", style::Value::Color(color));
+                }
                 surface_css::apply_native(out, &sites.style, window, app, inter as usize, name, key, state);
                 if name == "channel-header" {
                     header_cache::apply_motion(out, &sites.style, window);

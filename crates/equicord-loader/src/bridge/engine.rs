@@ -477,10 +477,11 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
         })?,
     )?;
     host.set("natives", Function::new(ctx.clone(), host::natives)?)?;
+    let owner = name.to_owned();
     host.set(
         "callNative",
-        Function::new(ctx.clone(), |name: String, args: String| {
-            host::call_native(&name, &args)
+        Function::new(ctx.clone(), move |name: String, args: String| {
+            host::call_native(&owner, &name, &args)
         })?,
     )?;
     Ok(host)

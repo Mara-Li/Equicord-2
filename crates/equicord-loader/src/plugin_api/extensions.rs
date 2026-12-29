@@ -331,7 +331,7 @@ pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> 
         entry.meta = patch;
     }
     drop(reg);
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     if slot == "gif_picker" {
         crate::components::gif_picker::redraw();
     }

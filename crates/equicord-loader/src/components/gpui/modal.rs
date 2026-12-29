@@ -3683,7 +3683,7 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
         .map_err(|_| "text inputs already prepared".to_owned())
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn prepare_picker_inputs(image: &Image) -> Result<(), String> {
     if INPUTS.get().is_some() {
         return Ok(());

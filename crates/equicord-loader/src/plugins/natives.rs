@@ -722,6 +722,7 @@ try {
     register("openExternal", open_external);
     register("spawnMpv", spawn_mpv);
     register("downloadToDownloads", download_to_downloads);
+    register("messageLoggerFiles", super::message_logger::request);
     register("downloadAttachments", super::download_all_attachments::download);
     register("showItemInFolder", show_item_in_folder);
     register("copyToClipboard", copy_to_clipboard);

@@ -950,11 +950,55 @@ fn rebuild_theme(orig: *const ManaTheme, orig_is_light: bool) -> *mut ManaTheme 
     unsafe { leak_once(&LEAKED_THEMES, custom_mana) as *const ManaTheme }.cast_mut()
 }
 
+const DANGER_TEXT_TOKENS: [&str; 3] = ["text-danger", "status-danger", "text-feedback-critical"];
+
+pub(super) unsafe fn reply_body_color(app: *const c_void, deleted: bool) -> Option<[f32; 4]> {
+    // SAFETY: the style resolver borrows the app for the duration of the callback.
+    if !deleted {
+        return unsafe { active_token(app, "text-default") };
+    }
+    DANGER_TEXT_TOKENS
+        .iter()
+        .find_map(|name| unsafe { active_token(app, name) }.filter(|color| color[3] > 0.0))
+        .or(Some(super::plugin_modal::RED))
+}
+
 fn build_deleted_text_palette(src_palette: &[u8], layout: ThemeLayout, is_light: bool) -> Vec<u64> {
     let mut out = alloc_words(layout.palette_size);
     let out_bytes = words_bytes_mut(&mut out, layout.palette_size);
     out_bytes.copy_from_slice(src_palette);
 
+    // Phoenix builds without a token table still need the legacy palette.
+    let Some(names) = TOKEN_NAMES.get().filter(|names| !names.is_empty()) else {
+        tint_unnamed_palette(src_palette, out_bytes, layout, is_light);
+        return out;
+    };
+
+    // Prefer the active palette, including any user theme overrides.
+    let danger = DANGER_TEXT_TOKENS.iter().find_map(|name| {
+        let index = names.binary_search_by(|key| key.as_str().cmp(name)).ok()?;
+        if index >= layout.color_count() {
+            return None;
+        }
+        let rgba = read_u32_at(src_palette, index * 4);
+        (rgba & 255 != 0).then_some(rgba)
+    });
+    let danger_text = danger.unwrap_or_else(|| {
+        let [h, s, l, _] = super::plugin_modal::RED;
+        hsl_to_rgba_u32(h * 360.0, s, l, 255)
+    });
+    // The same row also paints dividers, timestamps and the hover toolbar.
+    if let Ok(index) = names.binary_search_by(|key| key.as_str().cmp("text-default"))
+        && index < layout.color_count()
+    {
+        let off = index * 4;
+        let alpha = read_u32_at(src_palette, off) as u8;
+        write_u32_at(out_bytes, off, (danger_text & !255) | u32::from(alpha));
+    }
+    out
+}
+
+fn tint_unnamed_palette(src_palette: &[u8], out_bytes: &mut [u8], layout: ThemeLayout, is_light: bool) {
     // Exact colors from Original Equicord's `deleteStyleText.css`:
     // --text-default / --text-muted / --interactive-icon-default: #f04747
     // --text-strong / --embed-title / --text-link: #be3535
@@ -995,11 +1039,9 @@ fn build_deleted_text_palette(src_palette: &[u8], layout: ThemeLayout, is_light:
             }
         }
     }
-    out
 }
 
-/// Returns a cached leaked `&'static Palette` with neutral text/muted/link tokens remapped
-/// to Original Equicord's `#f04747` / `#be3535` danger red for deleted messages.
+/// Cache a copy with only the default message text token changed when available.
 pub fn deleted_text_palette(src: *const Palette, is_light: bool) -> *const Palette {
     static CACHE: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
     if src.is_null() {

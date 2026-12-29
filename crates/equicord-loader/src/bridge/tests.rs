@@ -16318,6 +16318,43 @@ fn tenor_command_interleaves_providers_and_only_inserts_in_the_original_channel(
 }
 
 #[test]
+fn gif_provider_removes_a_favorite_without_a_preview() {
+    let mut rig = Rig::new();
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name GifProviderSwitcher\n"))
+        .unwrap();
+    settings_model::set("plugins.GifProviderSwitcher.enabled", true);
+    rig.load(
+        "GifProviderSwitcher",
+        &[
+            "const saved = {favoriteGifs:{gifs:{\"https://example.org/a.gif\":{src:\"\"}}}};\n((equicord) => {\n",
+            code,
+            r#"
+        })({...equicord, stores: {...equicord.stores,
+            frecency: () => saved,
+            loadFrecency: async () => saved,
+            setFavoriteGif: async item => equicord.storage.set("change", [item.url, item.favorite])
+        }});"#,
+        ]
+        .concat(),
+    );
+    let mut event =
+        json!({"slot":"gif_picker","owner":"GifProviderSwitcher","id":"gif-provider-search","action":"favorites"});
+    rig.after("equicord:extension-action", &event.to_string());
+    rig.pump();
+    event["action"] = json!("star");
+    event["value"] = json!("favorite:https://example.org/a.gif");
+    rig.after("equicord:extension-action", &event.to_string());
+    rig.pump();
+    assert_eq!(
+        rig.storage("GifProviderSwitcher")["change"],
+        json!(["https://example.org/a.gif", false])
+    );
+    rig.disable("GifProviderSwitcher");
+}
+
+#[test]
 fn gif_provider_picks_follow_gif_paste_and_shift_in_the_active_channel() {
     let mut rig = Rig::new();
     let rest = rig.record_rest();
@@ -20937,7 +20974,7 @@ fn batch16_mle_dragify_xsoverlay_music_controls_and_final_desktop_parity() {
         "CustomSounds",
         "Dragify",
         "GifMaker",
-        "MessageLoggerEnhanced",
+        "MessageLogger",
         "MiddleClickTweaks",
         "MoreStickers",
         "MusicControls",
@@ -20963,13 +21000,13 @@ fn batch16_mle_dragify_xsoverlay_music_controls_and_final_desktop_parity() {
         ("BetterImageEditor", "transfer"),
         ("BetterImageEditor", "clearLibrary"),
         ("CustomSounds", "overrides"),
-        ("MessageLoggerEnhanced", "imageCacheDir"),
-        ("MessageLoggerEnhanced", "logsDir"),
-        ("MessageLoggerEnhanced", "importLogs"),
-        ("MessageLoggerEnhanced", "exportLogs"),
-        ("MessageLoggerEnhanced", "openLogs"),
-        ("MessageLoggerEnhanced", "openImageCacheFolder"),
-        ("MessageLoggerEnhanced", "clearLogs"),
+        ("MessageLogger", "imageCacheDir"),
+        ("MessageLogger", "logsDir"),
+        ("MessageLogger", "importLogs"),
+        ("MessageLogger", "exportLogs"),
+        ("MessageLogger", "openLogs"),
+        ("MessageLogger", "openImageCacheFolder"),
+        ("MessageLogger", "clearLogs"),
         ("MoreStickers", "packs"),
         ("MusicControls", "purgeLyricsCache"),
         ("MusicControls", "spotifySectionTitle"),
@@ -21008,42 +21045,41 @@ fn batch16_mle_dragify_xsoverlay_music_controls_and_final_desktop_parity() {
     }
     settings_model::set("plugins.BetterBackreading.addChatbarButton", false);
 
-    // MessageLoggerEnhanced logs edited + deleted messages
     crate::plugin_api::notifications::clear_log();
-    rig.after(
+    rig.before(
         "MESSAGE_CREATE",
         r#"{"id":"m1","channel_id":"dm1","author":{"id":"200","username":"alice","bot":false},"content":"before","embeds":[{"thumbnail":{}}]}"#,
     );
-    rig.after(
+    rig.before(
         "MESSAGE_UPDATE",
         r#"{"id":"m1","channel_id":"dm1","content":"-# note (edited)\nafter"}"#,
     );
-    rig.after(
+    rig.before(
         "MESSAGE_UPDATE",
         r#"{"id":"m1","channel_id":"dm1","embeds":[{"video":{}}]}"#,
     );
-    rig.after("MESSAGE_DELETE", r#"{"id":"m1","channel_id":"dm1"}"#);
+    rig.before("MESSAGE_DELETE", r#"{"id":"m1","channel_id":"dm1"}"#);
     rig.after("CALL_UPDATE", r#"{"channel_id":"dm1","ringing":["100"]}"#);
 
-    let mle_logs = rig.storage("MessageLoggerEnhanced")["loggedMessages"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert_eq!(mle_logs.len(), 2, "expected edit + delete entries: {mle_logs:?}");
-    assert_eq!(mle_logs[0]["kind"], "edited");
-    assert_eq!(mle_logs[0]["hasEmbedImage"], true);
-    assert_eq!(mle_logs[1]["hasEmbedVideo"], true);
-    assert!(mle_logs[1]["hasEmbedImage"].is_null());
-    assert_eq!(mle_logs[0]["content"], "before -> -# note (edited)\nafter");
-    assert_eq!(mle_logs[1]["content"], "-# note (edited)\nafter");
-    assert_eq!(mle_logs[1]["kind"], "deleted");
+    rig.engine.fire_all_timers();
+    let logs = rig.storage("MessageLogger")["history-100"].as_array().unwrap().clone();
+    assert_eq!(logs.len(), 2, "expected edit + delete entries: {logs:?}");
+    assert_eq!(logs[0]["kind"], "edited");
+    assert_eq!(logs[0]["hasEmbedImage"], true);
+    assert_eq!(logs[1]["hasEmbedVideo"], true);
+    assert!(logs[1]["hasEmbedImage"].is_null());
+    assert_eq!(logs[0]["content"], "before -> -# note (edited)\nafter");
+    assert_eq!(logs[1]["content"], "-# note (edited)\nafter");
+    assert_eq!(logs[1]["kind"], "deleted");
     let remove = r#"{"owner":"MessageLogger","target":"message","id":"ml-remove-history","messageId":"m1"}"#;
     rig.after("equicord:context-menu-click", remove);
-    assert_eq!(rig.storage("MessageLoggerEnhanced")["loggedMessages"], json!(mle_logs));
-    settings_model::set("plugins.MessageLoggerEnhanced.permanentlyRemoveLogByDefault", true);
+    rig.engine.fire_all_timers();
+    assert_eq!(rig.storage("MessageLogger")["history-100"], json!(logs));
+    settings_model::set("plugins.MessageLogger.permanentlyRemoveLogByDefault", true);
     rig.after("equicord:context-menu-click", remove);
-    assert_eq!(rig.storage("MessageLoggerEnhanced")["loggedMessages"], json!([]));
-    settings_model::set("plugins.MessageLoggerEnhanced.permanentlyRemoveLogByDefault", false);
+    rig.engine.fire_all_timers();
+    assert_eq!(rig.storage("MessageLogger")["history-100"], json!([]));
+    settings_model::set("plugins.MessageLogger.permanentlyRemoveLogByDefault", false);
 
     crate::plugin_api::notifications::clear_log();
     crate::api::state::reset();

@@ -571,7 +571,12 @@ extern "C" fn eq_header_bar_post(out: *mut [u64; 4], ch_tag: u64, ch_id: u64, cx
     if ch_tag == 1 {
         crate::plugin_api::extensions::record_active_channel(ch_id);
     }
-    crate::plugin_api::chat_buttons::MAIN_CHANNEL.store(if ch_tag == 1 { ch_id } else { 0 }, Ordering::Relaxed);
+    // Cached sidebar opens on Windows may skip both open_channel and a history fetch.
+    let channel = if ch_tag == 1 { ch_id } else { 0 };
+    let previous = crate::plugin_api::chat_buttons::MAIN_CHANNEL.swap(channel, Ordering::Relaxed);
+    if previous != channel && crate::plugin_api::extensions::is_snowflake(channel) {
+        crate::bridge::dispatch_event("equicord:channel-mounted", json!({ "channelId": channel.to_string() }));
+    }
     if out.is_null() || !gpui::is_ready() {
         return;
     }

@@ -10,7 +10,7 @@ use crate::components::gpui::{self, Div, Gpui};
 use crate::patches::open_channel;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::hook::{Hook, replace_direct_call};
-use crate::utils::image::{Branch, Callees, Image};
+use crate::utils::image::{Branch, Callees, Image, Slots};
 
 static UPLOAD_BTN_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
@@ -65,6 +65,33 @@ pub fn locate_better_upload_button(image: &Image) -> Result<usize, String> {
             "ChatPane::on_attach_click not unique ({} matches)",
             matches.len()
         )),
+    }
+}
+
+// ChatPane::on_attach_click closes the open picker before it opens the menu: it ends with a tail jump to the
+// pickers.rs function that takes the pane and its Context.
+pub(crate) fn locate_close_pickers(image: &Image) -> Result<usize, String> {
+    if image.arm64 {
+        return Err("close pickers is only located on x86_64".to_owned());
+    }
+    let attach = locate_better_upload_button(image)?;
+    let (start, end) = image.function_bounds(attach).ok_or("on_attach_click bounds missing")?;
+    let pickers: Vec<usize> = image
+        .functions_in_file(b"chat/actions/pickers.rs")
+        .iter()
+        .map(|&(at, _)| at)
+        .collect();
+    let mut targets: Vec<usize> = x86_code(image, start, end)
+        .iter()
+        .filter(|ins| ins.mnemonic() == Mnemonic::Jmp)
+        .filter_map(|ins| image.branch_target(ins, Slots::InCode))
+        .filter(|target| pickers.contains(target))
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    match targets[..] {
+        [target] => Ok(target),
+        _ => Err(format!("close pickers not unique ({} matches)", targets.len())),
     }
 }
 
@@ -250,6 +277,9 @@ mod tests {
             let at = |address: usize| Address(address - image.base);
             let mut pins = Pins::open(&image, "better_upload_button");
             pins.pin("on_attach_click", locate_better_upload_button(&image).ok().map(at));
+            if !image.arm64 {
+                pins.pin("close_pickers", locate_close_pickers(&image).ok().map(at));
+            }
         }
     }
 }

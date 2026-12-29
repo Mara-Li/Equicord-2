@@ -199,6 +199,9 @@ pub(super) fn fits(shared: &Shared, owner: &str, full_key: &str, raw_key: &str, 
 }
 
 fn storage_path(name: &str) -> PathBuf {
+    if name == "MessageLogger" {
+        return plugins::message_logger::archive();
+    }
     home().join("plugins-data").join(format!("{name}.json"))
 }
 
@@ -329,13 +332,24 @@ pub(super) fn clear_timer(shared: &Shared, owner: &str, id: u32) {
 }
 
 pub(super) fn read_storage(owner: &str) -> Option<String> {
-    std::fs::read_to_string(storage_path(owner)).ok()
+    match std::fs::read_to_string(storage_path(owner)) {
+        Ok(data) => Some(data),
+        Err(err) if owner == "MessageLogger" && err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::read_to_string(storage_path("MessageLoggerEnhanced")).ok()
+        }
+        Err(_) => None,
+    }
 }
 
 pub(super) fn write_storage(owner: &str, json: &str) {
+    let _guard = (owner == "MessageLogger").then(|| {
+        plugins::message_logger::ARCHIVE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    });
     let path = storage_path(owner);
     let tmp = path.with_extension("json.tmp");
-    let written = std::fs::create_dir_all(home().join("plugins-data"))
+    let written = std::fs::create_dir_all(path.parent().expect("plugin storage has a parent"))
         .and_then(|()| std::fs::write(&tmp, json))
         .and_then(|()| std::fs::rename(&tmp, &path));
     if let Err(err) = written {
@@ -1068,6 +1082,7 @@ pub(super) fn user_settings_op(op: &str, payload: &str) -> String {
         }
         "getAll" => json!({ "value": crate::plugin_api::user_settings::get_all() }),
         "getProto" => json!({ "value": crate::plugin_api::user_settings::get_proto() }),
+        "nativeLabels" => crate::plugin_api::localization::native_labels(&payload),
         "definitions" => json!({ "value": crate::plugin_api::user_settings::definitions() }),
         "getSetting" => json!({
             "value": crate::plugin_api::user_settings::get_setting(
@@ -1264,7 +1279,10 @@ pub(super) fn natives() -> Vec<&'static str> {
     plugins::natives::names()
 }
 
-pub(super) fn call_native(name: &str, args: &str) -> String {
+pub(super) fn call_native(owner: &str, name: &str, args: &str) -> String {
+    if name == "messageLoggerFiles" && owner != "MessageLogger" {
+        return json!({"error": "Only MessageLogger can manage its archive"}).to_string();
+    }
     let args = serde_json::from_str(args).unwrap_or_default();
     match plugins::natives::call(name, &args) {
         Ok(value) => json!({ "value": value }),
@@ -1343,6 +1361,9 @@ pub(super) fn release_owner(shared: &Shared, name: &str) {
 }
 
 pub(super) fn clear_registries(name: &str) {
+    if name == "MessageLogger" {
+        plugins::message_logger::cancel_pending();
+    }
     crate::components::settings::set_tab(name, false);
     crate::plugin_api::commands::clear_owner(name);
     crate::plugin_api::badges::clear_owner(name);
@@ -1545,7 +1566,7 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
         "host.localSocketOp" => Value::String(local_socket_op(owner, str_arg(0), str_arg(1))),
         "host.modalOp" => Value::String(modal_op(owner, str_arg(0), str_arg(1))),
         "host.natives" => json!(natives()),
-        "host.callNative" => Value::String(call_native(str_arg(0), str_arg(1))),
+        "host.callNative" => Value::String(call_native(owner, str_arg(0), str_arg(1))),
         _ => return Err(format!("unknown host method: {method}")),
     })
 }

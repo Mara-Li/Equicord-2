@@ -11,6 +11,7 @@ pub mod frecency;
 pub mod header_bar;
 pub mod images;
 pub mod local_activity;
+pub(crate) mod localization;
 pub mod member_list_decorators;
 pub(crate) mod message_accessories;
 pub(crate) mod content_warning;

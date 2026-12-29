@@ -35,6 +35,7 @@ const MAX_HYDRATED_GUILDS: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffSegment {
+    pub bold: bool,
     pub kind: String, // "unchanged" | "added" | "removed"
     pub text: String,
 }
@@ -62,6 +63,9 @@ pub struct MessageRowOverride {
     pub embed_url: Option<String>,
     pub deleted: bool,
     pub delete_style: String,
+    pub reply_preview_deleted: Option<bool>,
+    pub compact_history: bool,
+    pub collapsed_label: Option<String>,
     pub highlight_hidden: bool,
     pub collapsed: bool,
     pub collapsed_expanded: bool,
@@ -73,6 +77,15 @@ pub struct MessageRowOverride {
 }
 
 impl MessageRowOverride {
+    fn deleted_text(&self) -> bool {
+        self.deleted && !self.highlight_hidden && self.delete_style != "overlay"
+    }
+
+    // Phoenix paints the preview with the row palette. The message body has its own element.
+    pub fn deleted_row_text(&self) -> bool {
+        self.reply_preview_deleted.unwrap_or_else(|| self.deleted_text()) && self.delete_style != "overlay"
+    }
+
     fn is_empty(&self) -> bool {
         !self.hidden
             && !self.keyword_collapsed
@@ -83,6 +96,7 @@ impl MessageRowOverride {
             && self.embed_description.is_none()
             && self.embed_url.is_none()
             && !self.deleted
+            && self.reply_preview_deleted != Some(true)
             && !self.highlight_hidden
             && !self.collapsed
             && !self.collapsed_expanded
@@ -2037,7 +2051,16 @@ pub fn hydrate_channel_async(channel_id: u64) {
             json!({ "method": "GET", "path": format!("/channels/{channel_id}/messages?limit=50") }).to_string();
         crate::api::rest::send(&req_msgs, move |res| {
             let reason = match res {
-                Ok(resp) if (200..300).contains(&resp.status) => return record_message_page(&resp.text),
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    record_message_page(&resp.text);
+                    if crate::plugin_api::extensions::live_context().channel_id == channel_id {
+                        crate::bridge::dispatch_event(
+                            "equicord:channel-hydrated",
+                            json!({ "channelId": channel_id.to_string() }),
+                        );
+                    }
+                    return;
+                }
                 Ok(resp) => format!("status {}", resp.status),
                 Err(err) => err,
             };
@@ -2074,6 +2097,14 @@ pub fn message_override(message_id: u64) -> Option<MessageRowOverride> {
         .read()
         .ok()
         .and_then(|g| g.as_ref().and_then(|c| c.map.get(&message_id).cloned()))
+}
+
+/// Override just the body when its text color differs from the reply preview.
+pub fn reply_body_highlight(message_id: u64) -> Option<bool> {
+    let guard = MESSAGE_OVERRIDES.read().ok()?;
+    let row = guard.as_ref()?.map.get(&message_id)?;
+    let body = row.deleted_text();
+    (body != row.deleted_row_text()).then_some(body)
 }
 
 fn historical_message_fields(channel_id: &str, message_id: &str, cached: bool) -> Option<Arc<Map<String, Value>>> {
@@ -2218,6 +2249,7 @@ fn parse_edit_lines(val: &Value) -> Vec<EditHistoryLine> {
                     .unwrap_or("unchanged")
                     .to_owned();
                 segments.push(DiffSegment {
+                    bold: seg["bold"].as_bool().unwrap_or(false),
                     kind,
                     text: text.to_owned(),
                 });
@@ -2375,6 +2407,9 @@ fn apply_rendered_message_patch(mid: u64, patch: &Value, native: bool, historica
     }
     if patch.get("__equicordClearMessageLogger").and_then(Value::as_bool) == Some(true) {
         entry.deleted = false;
+        entry.reply_preview_deleted = None;
+        entry.compact_history = false;
+        entry.collapsed_label = None;
         entry.highlight_hidden = false;
         entry.collapsed = false;
         entry.collapsed_expanded = false;
@@ -2387,6 +2422,18 @@ fn apply_rendered_message_patch(mid: u64, patch: &Value, native: bool, historica
     if let Some(ml) = patch.get("__equicordMessageLogger").and_then(Value::as_object) {
         if let Some(v) = ml.get("deleted").and_then(Value::as_bool) {
             entry.deleted = v;
+            touched = true;
+        }
+        if let Some(compact) = ml.get("compact").and_then(Value::as_bool) {
+            entry.compact_history = compact;
+            touched = true;
+        }
+        if let Some(label) = ml.get("collapsedLabel") {
+            entry.collapsed_label = label.as_str().map(str::to_owned);
+            touched = true;
+        }
+        if let Some(v) = ml.get("replyPreviewDeleted") {
+            entry.reply_preview_deleted = v.as_bool();
             touched = true;
         }
         if let Some(v) = ml.get("deleteStyle").and_then(Value::as_str) {
