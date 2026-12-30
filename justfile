@@ -90,10 +90,25 @@ inject *args:
 build-inject *args: build
     target\release\equicord-inject.exe --install {{ args }}
 
-# Same as build-inject, with a fast build (Windows)
+# Same as build-inject, with a fast build. Closes Discord Phoenix if it is open, then opens it again (Windows)
 [windows]
 fast-inject: fast userplugins
-    target\fast\equicord-inject.exe --install
+    @$open = @(Get-Process Discord -ErrorAction SilentlyContinue | Where-Object Path -Match '\\phoenix-[\d.]+\\Discord\.exe$'); \
+    if ($open) { \
+        $builds = Split-Path (Split-Path $open[0].Path); \
+        Write-Host 'Closing Discord'; \
+        $open | Stop-Process -Force -ErrorAction SilentlyContinue; \
+        $open | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue; \
+        Start-Sleep -Milliseconds 500 \
+    }; \
+    target\fast\equicord-inject.exe --install; \
+    $code = $LASTEXITCODE; \
+    if ($open) { \
+        $exe = Get-Item (Join-Path $builds 'phoenix-*\Discord.exe') | Sort-Object { [version]($_.Directory.Name -replace '^phoenix-') } | Select-Object -Last 1; \
+        Write-Host 'Opening Discord'; \
+        Start-Process $exe.FullName -WorkingDirectory $exe.DirectoryName \
+    }; \
+    exit $code
 
 # Remove the installed loader (Windows)
 [windows]
