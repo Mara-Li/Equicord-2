@@ -94,10 +94,6 @@ const channels = new Map<string, Known>();
 // The servers whose channels Discord sent in full since the start.
 const complete = new Set<string>();
 const waiting = new Set<string>();
-// The original names the channel settings show, where the loader can change them. Plain Equicord cannot.
-const told = new Map<string, string>();
-let untold: Record<string, string | null> = {};
-let telling = false;
 let sendTimer: ReturnType<typeof setTimeout> | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -125,27 +121,6 @@ function saveSoon() {
     saveTimer ??= setTimeout(save, 1000);
 }
 
-/** Has the settings page of a channel show its original name, or with null the one Phoenix has. */
-function tellSettings(id: string, name: string | null) {
-    if (!equicord.native.setChannelSettingsNames || (told.get(id) ?? null) === name) return;
-    if (name === null) told.delete(id);
-    else told.set(id, name);
-    untold[id] = name;
-    if (telling) return;
-    telling = true;
-    void Promise.resolve().then(() => {
-        const names = untold;
-        untold = {};
-        telling = false;
-        equicord.native.setChannelSettingsNames?.(names);
-    });
-}
-
-function keep(id: string, known: Known) {
-    channels.set(id, known);
-    tellSettings(id, known.name === known.shown ? null : known.name);
-}
-
 function isNamed(ch: any): boolean {
     return typeof ch?.id === "string" && typeof ch.name === "string" && ch.name !== "" && ch.type !== GROUP_DM;
 }
@@ -157,7 +132,7 @@ function polish(ch: any, guildId: string | undefined, config: Config): boolean {
     const type = Number(ch.type) || 0;
     const shown = cleanName(id, name, type, guildId, config);
     const old = channels.get(id);
-    keep(id, { name, type, guildId, shown, data: ch });
+    channels.set(id, { name, type, guildId, shown, data: ch });
     if (old ? old.name !== name || old.shown !== shown : shown !== name) saveSoon();
     if (shown === name) return false;
     ch.name = shown;
@@ -178,9 +153,7 @@ function polishSent(ch: any) {
 }
 
 function forget({ id }: { id: string; }) {
-    if (!channels.delete(id)) return;
-    tellSettings(id, null);
-    saveSoon();
+    if (channels.delete(id)) saveSoon();
 }
 
 /** Keeps the noted channel current, so that sending it to Phoenix again does not bring back old values. */
@@ -256,7 +229,7 @@ async function complement(guildId: string) {
             const old = channels.get(ch.id);
             // Phoenix still shows the name from the last start, unless the channel was renamed since.
             const shown = old?.name === ch.name ? old!.shown : ch.name;
-            keep(ch.id, { name: ch.name, type: Number(ch.type) || 0, guildId, shown, data: ch });
+            channels.set(ch.id, { name: ch.name, type: Number(ch.type) || 0, guildId, shown, data: ch });
         }
         queue(guildId, getConfig());
         sendTimer ??= setTimeout(sendWaiting, 0);
@@ -302,7 +275,7 @@ definePlugin({
     async start() {
         const saved = await DataStore.get<Record<string, Known>>(NAMES_KEY);
         for (const [id, known] of Object.entries(saved ?? {})) {
-            if (!channels.has(id)) keep(id, known);
+            if (!channels.has(id)) channels.set(id, known);
         }
         const open = openServer();
         if (open) void complement(open);
@@ -324,14 +297,11 @@ definePlugin({
             }
         }
         save();
-        for (const id of [...told.keys()]) tellSettings(id, null);
         channels.clear();
         complete.clear();
     },
 
     onBeforeRestRequest({ method, url, body }) {
-        // The settings page started from the original name, so a changed one was typed in.
-        if (equicord.native.setChannelSettingsNames) return;
         const id = method === "PATCH" ? /\/channels\/(\d+)(?:\?|$)/.exec(url)?.[1] : undefined;
         const known = id && channels.get(id);
         if (!known || known.shown === known.name || body?.name === known.name) return;
@@ -361,6 +331,11 @@ definePlugin({
     },
 
     gatewayBefore: {
+        // Equicord asks which name the settings page of a channel shows, on Windows only.
+        "equicord:channel-settings-name"({ channelId, name }: { channelId: string; name: string; }) {
+            const known = channels.get(channelId);
+            if (known && known.name !== known.shown && name === known.shown) return { channelId, name: known.name };
+        },
         READY(data: any) {
             for (const [id, known] of channels) {
                 if (known.shown === known.name) channels.delete(id);
