@@ -69,6 +69,17 @@ pub fn ingest(event: &str, data: &Value) {
     }
 }
 
+pub fn fill_proto(result: Result<String, String>) -> Result<bool, String> {
+    let mut guard = STATE.write().map_err(|_| "User settings are unavailable")?;
+    let state = guard.get_or_insert_with(UserSettingsState::default);
+    if state.proto.as_ref().is_some_and(|proto| !proto.is_empty()) {
+        return Ok(false);
+    }
+    state.proto = Some(result?);
+    state.folder_colors.take();
+    Ok(true)
+}
+
 pub fn apply_local_patch(patch: &Value) {
     if let Some(obj) = patch.as_object() {
         with_mut(|s| {

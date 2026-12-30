@@ -8,7 +8,7 @@ import { getContextMessage, getRestMessage } from "../viewRaw/messageContext";
 
 const STORE_KEY = "HideMedia_HiddenIds";
 const LEGACY_STORE_KEY = "HideAttachments_HiddenIds";
-const MEDIA_FIELDS = ["attachments", "embeds", "sticker_items", "components"] as const;
+const MEDIA_FIELDS = ["attachments", "embeds", "sticker_items", "stickers", "components"] as const;
 
 const hiddenIds = new Set<string>();
 const snapshots = new Map<string, { channelId: string; media: Record<string, unknown>; }>();

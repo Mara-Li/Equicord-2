@@ -142,7 +142,7 @@ unsafe fn enter(props: *const u8, slot: usize) {
         let owner = props.add(IS_OWNER[slot].load(Ordering::Relaxed)).read();
         (if some == 0 { 0 } else { guild }, user.read_unaligned(), owner != 0)
     };
-    super::decor::enter(user);
+    super::decor::enter(guild, user);
     member_list_decorators::rows::enter(member_list_decorators::Row::Member { guild, user, owner });
 }
 

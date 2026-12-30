@@ -68,7 +68,13 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
             continue;
         };
         let label = item["label"].as_str().unwrap_or(item_id);
-        let mark = item["checked"].as_bool().map_or(MenuMark::None, MenuMark::Checkbox);
+        let mark = item["checked"].as_bool().map_or_else(
+            || MenuMark::Action {
+                icon: g.valid_icon(item),
+                danger: item["danger"].as_bool() == Some(true),
+            },
+            MenuMark::Checkbox,
+        );
         let row = if item["disabled"].as_bool() == Some(true) {
             rows.push(None);
             g.disabled_menu_row(label, mark)

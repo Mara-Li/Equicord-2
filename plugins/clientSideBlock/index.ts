@@ -1,6 +1,6 @@
 import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, RelationshipStore } from "@api/Stores";
+import { ChannelStore, MessageStore, RelationshipStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { historyFilter } from "@utils/historyFilter";
 import definePlugin, { OptionType } from "@utils/types";
@@ -126,28 +126,22 @@ function resolveGuildId(data: Record<string, any> | undefined): string | undefin
     return undefined;
 }
 
+function filterUsers(container: any, key: string | number, guildId?: string): boolean {
+    const rows = container?.[key];
+    if (!Array.isArray(rows)) return false;
+    const visible = rows.filter(row => !isLocallyBlocked(row?.user?.id ?? row?.user_id, guildId));
+    if (visible.length === rows.length) return false;
+    container[key] = visible;
+    return true;
+}
+
 function filterGuildPayload(g: Record<string, any>): boolean {
     if (!g || typeof g !== "object") return false;
-    const guildId = typeof g.id === "string" ? g.id : undefined;
+    const guildId = g.guild_id ?? g.id;
     if (isGuildDisabled(guildId)) return false;
 
-    let changed = false;
-
-    if (Array.isArray(g.members)) {
-        const filtered = g.members.filter((m: any) => !isLocallyBlocked(m?.user?.id ?? m?.user_id, guildId));
-        if (filtered.length !== g.members.length) {
-            g.members = filtered;
-            changed = true;
-        }
-    }
-
-    if (Array.isArray(g.presences)) {
-        const filtered = g.presences.filter((p: any) => !isLocallyBlocked(p?.user?.id, guildId));
-        if (filtered.length !== g.presences.length) {
-            g.presences = filtered;
-            changed = true;
-        }
-    }
+    let changed = filterUsers(g, "members", guildId);
+    if (filterUsers(g, "presences", guildId)) changed = true;
 
     if (settings.store.hideVc && Array.isArray(g.voice_states)) {
         const blockedVcIds = new Set<string>();
@@ -171,6 +165,27 @@ function filterGuildPayload(g: Record<string, any>): boolean {
         }
     }
 
+    return changed;
+}
+
+function filterReady(data: Record<string, any>): boolean {
+    let changed = filterUsers(data, "presences");
+    if (filterUsers(data.merged_presences, "friends")) changed = true;
+    for (const key of ["private_channels", "lazy_private_channels"]) {
+        if (!Array.isArray(data[key])) continue;
+        const visible = data[key].filter((ch: any) => !blockedDm(ch));
+        if (visible.length === data[key].length) continue;
+        data[key] = visible;
+        changed = true;
+    }
+    if (Array.isArray(data.guilds)) {
+        for (const [index, guild] of data.guilds.entries()) {
+            if (!guild?.id || isGuildDisabled(guild.id)) continue;
+            if (filterGuildPayload(guild)) changed = true;
+            if (filterUsers(data.merged_members, index, guild.id)) changed = true;
+            if (filterUsers(data.merged_presences?.guilds, index, guild.id)) changed = true;
+        }
+    }
     return changed;
 }
 
@@ -207,6 +222,14 @@ function filterMemberListItems(items: any[], guildId?: string): { items: any[]; 
 
 const hiddenText = "↓ Replying to blocked message";
 
+function referencedMessage(message: Record<string, any>) {
+    if (message.referenced_message !== undefined) return message.referenced_message;
+    const ref = message.message_reference;
+    if (message.type !== 19 || ref?.type === 1 || typeof ref?.message_id !== "string") return;
+    const channelId = ref.channel_id ?? message.channel_id;
+    if (typeof channelId === "string") return MessageStore.getMessage(channelId, ref.message_id);
+}
+
 function hiddenReply({ id, channel_id, guild_id, author, timestamp }: Record<string, any>) {
     return { id, channel_id, guild_id, author, timestamp, type: 0, content: hiddenText, attachments: [], embeds: [] };
 }
@@ -217,13 +240,13 @@ function handleMessageEvent(msg: Record<string, any>) {
     if (shouldHideMessageFrom(msg?.author?.id, guildId)) {
         return false;
     }
-    const refAuthorId = msg?.referenced_message?.author?.id;
-    if (refAuthorId && isLocallyBlocked(refAuthorId, guildId)) {
+    const reply = referencedMessage(msg);
+    if (reply && isLocallyBlocked(reply.author?.id, guildId)) {
         if (settings.store.blockedReplyDisplay === "hideReply") {
             delete msg.referenced_message;
             delete msg.message_reference;
         } else {
-            msg.referenced_message = hiddenReply(msg.referenced_message);
+            msg.referenced_message = hiddenReply(reply);
         }
         return msg;
     }
@@ -278,7 +301,7 @@ definePlugin({
     renderMessageAccessory({ message, channelId, messageId }) {
         const guildId = resolveGuildId(message);
         if (shouldHideMessageFrom(message.author?.id, guildId)) return { type: "hide_message" };
-        const reply = message.referenced_message;
+        const reply = referencedMessage(message);
         if (!reply || !isLocallyBlocked(reply.author?.id, guildId)) return;
         if (settings.store.blockedReplyDisplay === "hideReply") {
             updateMessage(channelId, messageId, { referenced_message: null, message_reference: null });
@@ -306,34 +329,13 @@ definePlugin({
                     changed = true;
                 }
             }
-            if (Array.isArray(data.presences)) {
-                const filteredPres = data.presences.filter((p: any) => !isLocallyBlocked(p?.user?.id ?? p?.user_id));
-                if (filteredPres.length !== data.presences.length) {
-                    data.presences = filteredPres;
-                    changed = true;
-                }
-            }
-            if (Array.isArray(data.private_channels)) {
-                const filtered = data.private_channels.filter((ch: any) => !blockedDm(ch));
-                if (filtered.length !== data.private_channels.length) {
-                    data.private_channels = filtered;
-                    changed = true;
-                }
-            }
-            if (Array.isArray(data.guilds)) {
-                for (const g of data.guilds) {
-                    if (filterGuildPayload(g)) changed = true;
-                }
-            }
-            if (changed) return data;
+            if (filterReady(data) || changed) return data;
         },
         READY_SUPPLEMENTAL(data: Record<string, any>) {
-            const friends = data?.merged_presences?.friends;
-            if (!Array.isArray(friends)) return;
-            const visible = friends.filter(p => !isLocallyBlocked(p?.user?.id ?? p?.user_id));
-            if (visible.length === friends.length) return;
-            data.merged_presences.friends = visible;
-            return data;
+            if (data && filterReady(data)) return data;
+        },
+        GUILD_MEMBERS_CHUNK(data: Record<string, any>) {
+            if (filterGuildPayload(data)) return data;
         },
         GUILD_CREATE(g: Record<string, any>) {
             if (filterGuildPayload(g)) return g;

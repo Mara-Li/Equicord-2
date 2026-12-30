@@ -35,6 +35,18 @@ function showDevices() {
     }
 
     const names = current.sessions.map(session => current.saved[session.id_hash].name);
+    function markViewed(saveNames: boolean) {
+        if (!current || account?.id !== current.id || current.id !== UserStore.getCurrentUser()?.id) return;
+        const { saved } = account;
+        current.sessions.forEach(({ id_hash }, i) => {
+            const entry = saved[id_hash];
+            if (!entry) return;
+            if (saveNames) entry.name = names[i].trim();
+            entry.isNew = false;
+        });
+        void DataStore.set("BetterSessions_savedSessions_" + current.id, saved);
+    }
+
     const modal = openModal({
         title: "Devices",
         body: {
@@ -42,6 +54,7 @@ function showDevices() {
             maxHeight: 420,
             children: current.sessions.map(({ id_hash, client_info, approx_last_used_time }, index) => {
                 const device = [client_info.os, client_info.platform].filter(Boolean).join(" · ");
+                const title = names[index] ? names[index] + "*" : device;
                 const time = approx_last_used_time && new Date(approx_last_used_time);
                 const lastUsed = time && Number.isFinite(time.getTime()) ? time.toLocaleString() : "";
                 const mobile = /Android|iOS|Mobile/i.test(device);
@@ -57,7 +70,7 @@ function showDevices() {
                             type: "row", align: "center", gap: 6,
                             children: [
                                 { type: "icon", icon: `icons/${icon}.svg`, size: 20, color: colors[client_info.os], tooltip: client_info.platform },
-                                { type: "text", text: current.saved[id_hash].isNew ? device + " · NEW" : device, weight: 600 },
+                                { type: "text", text: current.saved[id_hash].isNew ? title + " · NEW" : title, weight: 600, tooltip: names[index] ? device : undefined },
                             ],
                         },
                         { type: "text", color: "muted", text: [client_info.location, lastUsed].filter(Boolean).join(" · "), tooltip: lastUsed || undefined },
@@ -67,17 +80,14 @@ function showDevices() {
             }),
         },
         footer: [{ label: "Save", action: "save", variant: "primary" }],
+        onClose() {
+            markViewed(false);
+        },
         onAction(action, value) {
             if (action.startsWith("name-")) {
                 names[Number(action.slice(5))] = value ?? "";
             } else if (action === "save") {
-                if (account?.id === current.id && current.id === UserStore.getCurrentUser()?.id) {
-                    const { saved } = account;
-                    current.sessions.forEach(({ id_hash }, i) => {
-                        if (saved[id_hash]) saved[id_hash] = { name: names[i].trim(), isNew: false };
-                    });
-                    void DataStore.set("BetterSessions_savedSessions_" + current.id, saved);
-                }
+                markViewed(true);
                 modal.close();
             }
         },

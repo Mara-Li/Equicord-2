@@ -112,13 +112,10 @@ fn spotify_volume_script(volume_percent: f64) -> Vec<u16> {
             "(()=>{{",
             "if(!location.href.startsWith(\"https://open.spotify.com/embed/\"))return;",
             "globalThis._eqSpotifyVolume={volume:.4};",
-            "document.querySelectorAll(\"audio,video\").forEach(e=>{{try{{e.volume=globalThis._eqSpotifyVolume;}}catch{{}}}});",
             "if(globalThis._eqSpotifyPatched)return;",
             "globalThis._eqSpotifyPatched=true;",
-            "const mp=HTMLMediaElement.prototype.play;",
-            "HTMLMediaElement.prototype.play=function(){{this.volume=globalThis._eqSpotifyVolume;return mp.apply(this,arguments);}};",
-            "const ap=Audio.prototype.play;",
-            "if(ap!==mp){{Audio.prototype.play=function(){{this.volume=globalThis._eqSpotifyVolume;return ap.apply(this,arguments);}};}}",
+            "const play=Audio.prototype.play;",
+            "Audio.prototype.play=function(){{this.volume=globalThis._eqSpotifyVolume;return play.apply(this,arguments);}};",
             "}})();"
         ),
         volume = volume
@@ -256,11 +253,45 @@ mod tests {
 
         let mid = String::from_utf16_lossy(spotify_volume_script(10.0).split_last().unwrap().1);
         assert!(mid.contains("_eqSpotifyVolume=0.1000"));
-        assert!(mid.contains("HTMLMediaElement.prototype.play"));
         assert!(mid.contains("Audio.prototype.play"));
 
         let high = String::from_utf16_lossy(spotify_volume_script(250.0).split_last().unwrap().1);
         assert!(high.contains("_eqSpotifyVolume=1.0000"));
+    }
+
+    #[test]
+    #[cfg(feature = "quickjs")]
+    fn spotify_embed_volume_applies_only_to_audio_when_play_starts() {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            let script = |volume| String::from_utf16(spotify_volume_script(volume).split_last().unwrap().1).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                const location = { href: "https://open.spotify.com/track/test" };
+                class HTMLMediaElement {
+                    volume = 1;
+                    play(value) { return this.volume * value; }
+                }
+                class Audio extends HTMLMediaElement {}
+                const audio = new Audio();
+                const video = new HTMLMediaElement();
+                "#,
+            )
+            .unwrap();
+            ctx.eval::<(), _>(script(10.0)).unwrap();
+            assert_eq!(ctx.eval::<f64, _>("audio.play(2)").unwrap(), 2.0);
+            ctx.eval::<(), _>("location.href = 'https://open.spotify.com/embed/track/test';")
+                .unwrap();
+            ctx.eval::<(), _>(script(25.0)).unwrap();
+            assert_eq!(ctx.eval::<f64, _>("audio.volume").unwrap(), 1.0);
+            assert_eq!(ctx.eval::<f64, _>("audio.play(2)").unwrap(), 0.5);
+            ctx.eval::<(), _>("const wrapped = Audio.prototype.play;").unwrap();
+            ctx.eval::<(), _>(script(75.0)).unwrap();
+            assert!(ctx.eval::<bool, _>("wrapped === Audio.prototype.play").unwrap());
+            assert_eq!(ctx.eval::<f64, _>("audio.play(2)").unwrap(), 1.5);
+            assert_eq!(ctx.eval::<f64, _>("video.play(2)").unwrap(), 2.0);
+        });
     }
 
     #[test]

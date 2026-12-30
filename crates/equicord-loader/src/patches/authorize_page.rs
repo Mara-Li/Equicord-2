@@ -6,7 +6,7 @@ use super::locate::{functions_referencing, x86_entry};
 use crate::components::settings::tabs::cloud;
 use crate::plugin_api::notifications;
 use crate::utils::flow::{self, Holder, Value};
-use crate::utils::hook::Hook;
+use crate::utils::hook::{Hook, replace_direct_call};
 use crate::utils::image::{Image, Slots};
 use crate::utils::ops::{Op, Target};
 
@@ -86,10 +86,13 @@ fn locate(image: &Image) -> Result<Found, String> {
     })
 }
 
-extern "C-unwind" fn open_url_detour(url: *const u8, len: usize, app: *mut c_void) {
+extern "C-unwind" fn open_url_detour<const DOWNLOAD: bool>(url: *const u8, len: usize, app: *mut c_void) {
     // SAFETY: Phoenix passes the &str it is about to open.
     let link = std::str::from_utf8(unsafe { std::slice::from_raw_parts(url, len) }).ok();
-    if link.is_some_and(cloud::take_redirect) {
+    if DOWNLOAD && link.is_some_and(super::direct_file_download::save) {
+        return;
+    }
+    if link.is_some_and(cloud::take_redirect) || link.is_some_and(super::open_in_app::open_short_link) {
         return;
     }
     // SAFETY: set before the entry is patched.
@@ -118,11 +121,30 @@ pub fn install(image: &Image) -> String {
         Err(err) => return format!("authorize_page: {err}"),
     };
     // SAFETY: the target starts open_url(&str, &mut App), which returns nothing, and the detour forwards every argument.
-    match unsafe { Hook::install(found.open_url, open_url_detour as *const () as usize, &OPEN_URL_TRAMP) } {
+    match unsafe {
+        Hook::install(
+            found.open_url,
+            open_url_detour::<false> as *const () as usize,
+            &OPEN_URL_TRAMP,
+        )
+    } {
         Ok(hook) => {
             std::mem::forget(hook);
             OPEN_LINK.store(found.open_link, Ordering::Release);
-            format!("authorize_page: hooked at {:#x}", found.open_url - image.base)
+            let download = super::direct_file_download::locate(image, found.open_url).and_then(|site| {
+                replace_direct_call(
+                    image,
+                    site,
+                    found.open_url,
+                    open_url_detour::<true> as *const () as usize,
+                    || Ok(()),
+                )
+            });
+            let status = format!("authorize_page: hooked at {:#x}", found.open_url - image.base);
+            match download {
+                Ok(()) => format!("{status}, DirectFileDownload preview hooked"),
+                Err(err) => format!("{status}, DirectFileDownload: {err}"),
+            }
         }
         Err(err) => format!("authorize_page: hook failed: {err}"),
     }
@@ -140,6 +162,9 @@ mod tests {
             let mut pins = crate::utils::pins::Pins::open(&image, "authorize_page");
             pins.address("open_link", found.open_link);
             pins.address("open_url", found.open_url);
+            let download = crate::patches::direct_file_download::locate(&image, found.open_url)
+                .unwrap_or_else(|err| panic!("{variable}: {err}"));
+            pins.address("preview_download", download);
         }
     }
 }

@@ -93,7 +93,7 @@ definePlugin({
         const legacy = !saved ? await DataStore.get<string[]>(LEGACY_WORDS_KEY) : undefined;
         if (!started || generation !== token) return;
         const source = Array.isArray(saved) ? saved : Array.isArray(legacy) ? legacy : [];
-        const loaded = source.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        const loaded = source.filter((x): x is string => typeof x === "string" && x.length > 0);
         for (const word of loaded) {
             if (!flaggedWords.some(w => w === word)) {
                 flaggedWords.push(word);

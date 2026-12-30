@@ -16,6 +16,7 @@ pub(crate) mod message_logger;
 pub mod natives;
 pub mod notrack;
 pub mod settings;
+mod voice_message_transcriber;
 
 use std::sync::RwLock;
 
@@ -42,6 +43,7 @@ pub struct Plugin {
     pub description: &'static str,
     pub authors: &'static [Dev],
     pub tags: &'static [&'static str],
+    pub search_terms: &'static [&'static str],
     pub restart_needed: bool,
     pub required: bool,
     pub vencord: bool,
@@ -60,6 +62,7 @@ impl Plugin {
         description: "",
         authors: &[],
         tags: &[],
+        search_terms: &[],
         restart_needed: false,
         required: false,
         vencord: false,

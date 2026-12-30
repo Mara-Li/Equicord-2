@@ -292,10 +292,12 @@ fn takes(message: *const [usize; 2]) -> bool {
         return true;
     }
     if let Some((guild, role)) = ours(&ROLE_DOT) {
-        crate::bridge::dispatch_event(
-            "equicord:role-dot-click",
-            json!({ "guildId": guild.to_string(), "roleId": role.to_string() }),
-        );
+        let payload = if guild == 0 {
+            json!({ "color": format!("#{role:06x}") })
+        } else {
+            json!({ "guildId": guild.to_string(), "roleId": role.to_string() })
+        };
+        crate::bridge::dispatch_event("equicord:role-dot-click", payload);
         return true;
     }
     let Some((click, len)) = ours(&DECORATION) else {
@@ -627,7 +629,7 @@ pub fn install(image: &Image) -> String {
     // SAFETY: each detour takes the arguments its target reads and calls it through the trampoline.
     match unsafe { Hook::install_all(&hooks) } {
         Ok(()) => {
-            if let Err(err) = super::better_role_dot::install(image, targets.pill) {
+            if let Err(err) = super::better_role_dot::install(image, targets.pill, targets.row) {
                 crate::log(&format!("BetterRoleDot: {err}"));
             }
             format!(

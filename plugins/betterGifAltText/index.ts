@@ -34,7 +34,7 @@ function gifPatch(msg: Record<string, any>) {
             const isGif = att.content_type ? att.content_type === "image/gif"
                 : /\.gif(?:$|[?#])/i.test(att.filename || att.url || att.proxy_url || "");
             if (!isGif) continue;
-            const description = altFromUrl(att.url || att.proxy_url || att.filename);
+            const description = altFromUrl(att.url) ?? altFromUrl(att.filename) ?? altFromUrl(att.proxy_url);
             if (!description) continue;
             patch.attachments ??= [...msg.attachments];
             patch.attachments[index] = { ...att, description };
@@ -43,10 +43,15 @@ function gifPatch(msg: Record<string, any>) {
     if (Array.isArray(msg?.embeds)) {
         for (const [index, emb] of msg.embeds.entries()) {
             if (!emb || (emb.title && emb.title !== "GIF")) continue;
-            const isGif = emb.type === "gifv"
-                || (emb.type === "image" && /\.gif(?:$|[?#])/i.test(emb.image?.url || emb.url || ""));
-            if (!isGif) continue;
-            const title = altFromUrl(emb.url || emb.video?.url || emb.image?.url || emb.thumbnail?.url);
+            if (emb.type !== "gifv" && emb.type !== "image") continue;
+            const sources = emb.type === "gifv"
+                ? [emb.url, emb.video?.url, emb.video?.proxy_url, emb.image?.url, emb.image?.proxy_url, emb.thumbnail?.url, emb.thumbnail?.proxy_url]
+                : [emb.image?.url, emb.image?.proxy_url, emb.url].filter(url => /\.gif(?:$|[?#])/i.test(url));
+            let title: string | null = null;
+            for (const source of sources) {
+                title = altFromUrl(source);
+                if (title) break;
+            }
             if (!title) continue;
             patch.embeds ??= [...msg.embeds];
             patch.embeds[index] = { ...emb, title };

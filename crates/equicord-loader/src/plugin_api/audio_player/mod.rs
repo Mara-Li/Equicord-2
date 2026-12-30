@@ -56,6 +56,7 @@ pub enum Op {
     Mute(bool),
     Stop,
     State { request: u32 },
+    Samples { request: u32, count: usize },
     Delete,
     Clear,
 }
@@ -109,6 +110,10 @@ impl Op {
             "stop" => Op::Stop,
             "state" => Op::State {
                 request: value.as_u64()? as u32,
+            },
+            "samples" => Op::Samples {
+                request: value["request"].as_u64()? as u32,
+                count: value["count"].as_u64().unwrap_or(128).clamp(128, 2048) as usize,
             },
             "delete" => Op::Delete,
             _ => return None,
@@ -520,11 +525,15 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
                     os.seek(0.0);
                 }
             }
+            Op::Samples { request, count } => {
+                let time = os.as_ref().map_or(player.start, |os| os.time());
+                let samples = player.samples.as_ref().and_then(|samples| samples.at(time, count));
+                (self.emit)(&key.0, request, "state", json!({ "samples": samples }));
+            }
             Op::State { request } => {
                 let time = os.as_ref().map_or(player.start, |os| os.time());
                 let state = json!({
                     "time": time,
-                    "samples": player.samples.as_ref().and_then(|samples| samples.at(time)),
                     "duration": os.as_ref().map(|os| os.duration()),
                     "paused": !player.playing,
                     "muted": player.muted,
@@ -612,6 +621,19 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_requests_keep_the_default_and_bound_larger_frames() {
+        for (count, expected) in [(None, 128), (Some(1), 128), (Some(512), 512), (Some(4096), 2048)] {
+            assert_eq!(
+                Op::read("samples", &json!({"request": 7, "count": count})),
+                Some(Op::Samples {
+                    request: 7,
+                    count: expected
+                })
+            );
+        }
+    }
 
     fn silence() -> Sound {
         Sound {

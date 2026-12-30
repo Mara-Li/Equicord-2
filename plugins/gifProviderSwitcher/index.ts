@@ -2,7 +2,7 @@ import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption }
 import { addGifPickerButton, updateGifPickerButton } from "@api/GifPicker";
 import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migrateSettingsFromPlugin, Settings } from "@api/Settings";
 import { FrecencyStore, SelectedChannelStore } from "@api/Stores";
 import * as Storage from "@api/Storage";
 import { getLegacyUserSetting } from "@api/UserSettings";
@@ -100,7 +100,7 @@ function getGiphyLang(): string {
 }
 
 function selectedProviders(): Provider[] {
-    const saved = Storage.get<Provider | Provider[]>("provider", ["tenor"]);
+    const saved = Storage.get<Provider | Provider[]>("provider", Settings.plugins.GifProviderSwitcher?.provider ?? ["tenor"]);
     const configured = Array.isArray(saved) ? saved : [saved];
     const valid = new Set<string>(providerOptions.map(o => o.value));
     const ordered: Provider[] = [];
@@ -458,6 +458,13 @@ async function loadPicker(request: number): Promise<void> {
     }
 
     const limit = pickerTrending ? 50 : 100;
+    if (term) {
+        void fetchSuggestions(term, primary).then(items => {
+            if (!active || request !== pickerRequest) return;
+            pickerSuggestions = items;
+            publishPicker();
+        });
+    }
     const settled = await Promise.allSettled(chosen.map(provider => searchProvider(provider, term, limit)));
     if (!active || request !== pickerRequest) return;
     for (const [index, page] of settled.entries()) {
@@ -471,13 +478,6 @@ async function loadPicker(request: number): Promise<void> {
         pickerMode = settled.some(page => page.reason instanceof KlipyRateLimited) ? "rate-limited" : "error";
     }
     publishPicker();
-
-    if (term && pickerItems.length) {
-        const items = await fetchSuggestions(term, primary);
-        if (!active || request !== pickerRequest) return;
-        pickerSuggestions = items;
-        publishPicker();
-    }
 }
 
 async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
@@ -603,6 +603,8 @@ const settings = definePluginSettings({
         },
     },
 });
+
+migrateSettingsFromPlugin("GifProviderSwitcher", "TenorGifSearch", "enabled", "provider");
 
 definePlugin({
     name: "GifProviderSwitcher",

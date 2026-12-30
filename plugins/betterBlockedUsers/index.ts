@@ -63,7 +63,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "BetterBlockedUsers",
-    description: "Search blocked users, open profiles and copy names.",
+    description: "Search blocked users and copy names. On Windows x64, open their full profiles without the extra prompt.",
     tags: ["Appearance", "Shortcuts"],
     authors: [EquicordDevs.TheArmagan],
     settings,

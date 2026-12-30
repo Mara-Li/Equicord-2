@@ -105,7 +105,8 @@ function onKeyDown(event: KeyboardEvent) {
     let filtered: number[] = [];
     function render(): Equicord.UiNode {
         const search = query.toLowerCase();
-        filtered = choices.flatMap((label, index) => label.toLowerCase().includes(search) ? [index] : []);
+        filtered = choices.flatMap((label, index) => label.toLowerCase().includes(search) ? [index] : [])
+            .sort((a, b) => choices[a].localeCompare(choices[b]));
         const start = Math.max(0, selected - 19);
         return {
             type: "stack", gap: 6, children: [
@@ -154,7 +155,7 @@ function onKeyDown(event: KeyboardEvent) {
             servers = guilds.map(guild => guild.id);
             choices = guilds.map(guild => guild.name);
         } else if (label === "Toggle Plugin") {
-            choices = Object.keys(plugins).filter(name => !plugins[name].required).sort();
+            choices = Object.keys(plugins).filter(name => !plugins[name].required);
         } else if (label === "Open in Browser" || label === "Quick Fetch") {
             prompt = label === "Quick Fetch" ? "Enter URL to fetch (GET only)" : "Enter a URL";
             choices = [];
@@ -198,7 +199,9 @@ function onKeyDown(event: KeyboardEvent) {
     }
     navigate = key => {
         if (key === "Enter") return void choose(filtered[selected]);
-        selected = Math.max(0, Math.min(filtered.length - 1, selected + (key === "ArrowDown" ? 1 : -1)));
+        if (!filtered.length) return;
+        const next = selected + (key === "ArrowDown" ? 1 : -1);
+        selected = filtered.length <= 20 ? (next + filtered.length) % filtered.length : Math.max(0, Math.min(filtered.length - 1, next));
         modal?.update({ body: render() });
     };
 }

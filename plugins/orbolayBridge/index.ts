@@ -71,10 +71,8 @@ function sendSoundboardUpdate(): void {
     sendOrbolay({ cmd: "SOUNDBOARD_UPDATE", sounds });
 }
 
-function hydrateChannelMembers(channelId: string | null, states?: Record<string, any>[]): void {
-    if (!channelId) return;
-    const list = states ?? VoiceStateStore.getVoiceStatesForChannel(channelId);
-    for (const s of list) {
+function hydrateChannelMembers(channelId: string, states: Record<string, any>[]): void {
+    for (const s of states) {
         const uid = s?.user_id ?? s?.userId;
         if (uid) userChannels.set(String(uid), channelId);
     }
@@ -167,17 +165,28 @@ async function stateToPayload(guildId: string | null, state: Record<string, any>
     };
 }
 
-function hydrateSelfVoice() {
+async function syncVoiceChannel() {
+    const socket = ws;
+    const previous = currentChannelId;
     const me = UserStore.getCurrentUser()?.id;
-    if (!me) return;
-    const vs = VoiceStateStore.getVoiceStateForUser(String(me));
-    if (!vs) return;
-    currentGuildId = vs.guild_id ? String(vs.guild_id) : null;
-    currentChannelId = vs.channel_id ? String(vs.channel_id) : null;
-    selfMute = Boolean(vs.self_mute);
-    selfDeaf = Boolean(vs.self_deaf);
-    userChannels.set(String(me), currentChannelId);
-    if (currentChannelId) hydrateChannelMembers(currentChannelId);
+    const vs = me ? VoiceStateStore.getVoiceStateForUser(String(me)) : null;
+    currentGuildId = vs?.guild_id ? String(vs.guild_id) : null;
+    currentChannelId = vs?.channel_id ? String(vs.channel_id) : null;
+    selfMute = Boolean(vs?.self_mute);
+    selfDeaf = Boolean(vs?.self_deaf);
+    if (me) userChannels.set(String(me), currentChannelId);
+    if (!currentChannelId) {
+        if (previous) sendOrbolay({ cmd: "CHANNEL_LEFT" });
+        return;
+    }
+    const channel = currentChannelId;
+    const states = VoiceStateStore.getVoiceStatesForChannel(channel);
+    hydrateChannelMembers(channel, states);
+    if (!socket || !wsOpen) return;
+    const members = await Promise.all(states.map(s => stateToPayload(currentGuildId, s)));
+    if (ws !== socket || currentChannelId !== channel) return;
+    sendOrbolay({ cmd: "CHANNEL_JOINED", states: members });
+    sendSoundboardUpdate();
 }
 
 function scheduleReconnect() {
@@ -240,16 +249,7 @@ function connectWebsocket() {
                 sendOrbolay({ cmd: "STREAMER_MODE", enabled: StreamerModeStore.enabled });
                 showToast?.("Connected to Orbolay server", "success");
 
-                hydrateSelfVoice();
-                if (currentChannelId) {
-                    const states = VoiceStateStore.getVoiceStatesForChannel(currentChannelId);
-                    hydrateChannelMembers(currentChannelId, states);
-                    const channel = currentChannelId;
-                    const members = await Promise.all(states.map(s => stateToPayload(currentGuildId, s)));
-                    if (ws !== socket || currentChannelId !== channel) return;
-                    sendOrbolay({ cmd: "CHANNEL_JOINED", states: members });
-                    sendSoundboardUpdate();
-                }
+                await syncVoiceChannel();
             },
             onMessage(raw) {
                 if (stopped || ws !== socket) return;
@@ -294,7 +294,6 @@ definePlugin({
             clearTimeout(retryTimer);
             retryTimer = null;
         }
-        hydrateSelfVoice();
         connectWebsocket();
     },
 
@@ -335,20 +334,22 @@ definePlugin({
                     }
                 }
             }
-            hydrateSelfVoice();
             const userId = UserStore.getCurrentUser()?.id;
             if (userId) sendOrbolay({ cmd: "REGISTER_CONFIG", userId: String(userId) });
+            return syncVoiceChannel();
         },
         GUILD_CREATE(g: Record<string, any>) {
             if (typeof g?.id === "string" && Array.isArray(g.soundboard_sounds)) {
                 recordGuildSounds(g.id, g.soundboard_sounds);
             }
             if (Array.isArray(g?.voice_states)) {
+                const me = UserStore.getCurrentUser()?.id;
                 for (const vs of g.voice_states) {
                     if (vs?.user_id) {
                         userChannels.set(String(vs.user_id), vs.channel_id ? String(vs.channel_id) : null);
                     }
                 }
+                if (me && userChannels.get(me) && userChannels.get(me) !== currentChannelId) return syncVoiceChannel();
             }
         },
         GUILD_DELETE(g: { id?: string }) {
@@ -461,6 +462,7 @@ definePlugin({
         async MESSAGE_CREATE(data: Record<string, any>) {
             if (!voiceChatEnabled || !currentChannelId || !data?.channel_id || !data?.guild_id) return;
             if (StreamerModeStore.enabled) return;
+            const socket = ws;
             const channelId = String(data.channel_id);
             if (channelId !== currentChannelId) return;
 
@@ -470,6 +472,7 @@ definePlugin({
             const rel = RelationshipStore.getRelationship(String(author.id));
             const blocked = rel?.type === 2 || Boolean(rel?.user_ignored);
             const nick = await customNameFor(guildId, String(author.id)) || resolveUsername(guildId, String(author.id)) || null;
+            if (ws !== socket || !voiceChatEnabled || currentChannelId !== channelId || StreamerModeStore.enabled) return;
 
             sendOrbolay({
                 cmd: "VOICE_CHANNEL_MESSAGE",

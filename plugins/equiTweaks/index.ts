@@ -3,8 +3,9 @@ import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/Co
 import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { PresenceStore, UserStore } from "@api/Stores";
+import { PresenceStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
+import { addSurfacePropsProvider } from "@api/SurfaceClasses";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { showAlert } from "@utils/modal";
 import { openExternal, showToast } from "@utils/native";
@@ -35,7 +36,24 @@ const STANDING_CONFIG: Record<number, StandingMeta> = {
 let standing = STANDING_CONFIG[100];
 let soundpackToClassic: Record<string, string> | null = null;
 let removeStyle: (() => void) | undefined;
+let removeGifPicker: (() => void) | undefined;
+let typingTimer: number | undefined;
+let typingChannel: string | null = null;
 const ownButtonLookup = new Map<string, OwnActivityButton>();
+
+function stopGifTyping() {
+    if (typingTimer !== undefined) clearInterval(typingTimer);
+    typingTimer = undefined;
+    typingChannel = null;
+}
+
+function sendGifTyping() {
+    if (!typingChannel || typingChannel !== SelectedChannelStore.getChannelId() || !settings.store.gifPickerTyping) {
+        stopGifTyping();
+        return;
+    }
+    void RestAPI.post({ url: `/channels/${typingChannel}/typing` }).catch(() => {});
+}
 
 function textProcessing(text: string): string {
     return text.replace(/(^|\n)(\s*)([*+-])\s+/g, "$1$2\\$3 ");
@@ -288,6 +306,19 @@ const settings = definePluginSettings({
     },
 });
 
+function hideOnboarding(guild: Record<string, any>) {
+    if (!settings.store.noOnboarding || !guild) return;
+    let changed = false;
+    for (const features of [guild.features, guild.properties?.features]) {
+        if (!Array.isArray(features)) continue;
+        const index = features.indexOf("ONBOARDING");
+        if (index < 0) continue;
+        features.splice(index, 1);
+        changed = true;
+    }
+    if (changed) return guild;
+}
+
 definePlugin({
     name: "EquiTweaks",
     description: "A collection of small tweaks and fixes for Discord.",
@@ -341,11 +372,27 @@ definePlugin({
 
     start() {
         updateStyles();
+        if (settings.store.gifPickerTyping) {
+            const picker: Equicord.SurfaceProvidedProps = {
+                ref(element) {
+                    stopGifTyping();
+                    if (!element) return;
+                    typingChannel = SelectedChannelStore.getChannelId();
+                    if (!typingChannel) return;
+                    typingTimer = setInterval(sendGifTyping, 8000);
+                    sendGifTyping();
+                },
+            };
+            removeGifPicker = addSurfacePropsProvider("gifPicker", () => picker);
+        }
         soundpackToClassic = null;
         if (settings.store.accountStandingButton) void fetchStandingMeta().then(cfg => standing = cfg);
     },
 
     stop() {
+        removeGifPicker?.();
+        removeGifPicker = undefined;
+        stopGifTyping();
         removeStyle?.();
         removeStyle = undefined;
         soundpackToClassic = null;
@@ -360,6 +407,9 @@ definePlugin({
     },
 
     gateway: {
+        "equicord:channel-select"({ channelId }: { channelId: string; }) {
+            if (typingChannel && channelId !== typingChannel) stopGifTyping();
+        },
         async "equicord:extension-click"({ owner, slot, action }: Equicord.UiClickEvent) {
             if (owner !== "EquiTweaks" || slot !== "profile_section" || !action) return;
             const btn = ownButtonLookup.get(action);
@@ -380,17 +430,13 @@ definePlugin({
             if (!settings.store.noOnboarding || !Array.isArray(data?.guilds)) return;
             let changed = false;
             const meId = data.user?.id;
-            for (const g of data.guilds) {
-                if (g?.properties?.features && Array.isArray(g.properties.features)) {
-                    const idx = g.properties.features.indexOf("ONBOARDING");
-                    if (idx >= 0) {
-                        g.properties.features.splice(idx, 1);
-                        changed = true;
-                    }
-                }
-                if (Array.isArray(g?.members) && meId) {
-                    const self = g.members.find((m: any) => m?.user?.id === meId);
-                    if (self && ((Number(self.flags ?? 0) & 2) === 0)) {
+            for (const [index, guild] of data.guilds.entries()) {
+                if (hideOnboarding(guild)) changed = true;
+                if (!meId) continue;
+                for (const members of [guild?.members, data.merged_members?.[index]]) {
+                    if (!Array.isArray(members)) continue;
+                    const self = members.find(member => (member?.user?.id ?? member?.user_id) === meId);
+                    if (self && !(Number(self.flags) & 2)) {
                         self.flags = Number(self.flags ?? 0) | 2;
                         changed = true;
                     }
@@ -398,26 +444,8 @@ definePlugin({
             }
             if (changed) return data;
         },
-        GUILD_CREATE(data: Record<string, any>) {
-            if (!settings.store.noOnboarding || !data || typeof data !== "object") return;
-            if (Array.isArray(data.features)) {
-                const idx = data.features.indexOf("ONBOARDING");
-                if (idx >= 0) {
-                    data.features.splice(idx, 1);
-                    return data;
-                }
-            }
-        },
-        GUILD_UPDATE(data: Record<string, any>) {
-            if (!settings.store.noOnboarding || !data || typeof data !== "object") return;
-            if (Array.isArray(data.features)) {
-                const idx = data.features.indexOf("ONBOARDING");
-                if (idx >= 0) {
-                    data.features.splice(idx, 1);
-                    return data;
-                }
-            }
-        },
+        GUILD_CREATE: hideOnboarding,
+        GUILD_UPDATE: hideOnboarding,
     },
 
     commands: [

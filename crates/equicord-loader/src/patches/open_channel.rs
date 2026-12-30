@@ -340,8 +340,13 @@ extern "C-unwind" fn select_detour(context: usize, channel: u64, a: usize, b: us
     {
         let mode = settings_model::value("plugins.BetterBackreading.channelOpenScrollMode");
         let minutes = settings_model::value("plugins.BetterBackreading.maximumLastReadAge")
-            .and_then(|v| v.as_str()?.parse::<u64>().ok())
-            .filter(|m| *m <= 5_256_000)
+            .and_then(|v| match v.as_str().map(str::trim) {
+                Some("") => Some(0.0),
+                Some(text) => text.parse::<f64>().ok(),
+                None => v.as_f64(),
+            })
+            .filter(|m| m.is_finite())
+            .map(|m| m.round().clamp(0.0, 5_256_000.0) as u64)
             .unwrap_or(10080);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

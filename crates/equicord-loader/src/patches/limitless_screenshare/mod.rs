@@ -8,6 +8,9 @@ use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image, Slots};
 use crate::utils::ops::{Op, Target};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod presets;
+
 static SCREENSHARE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 pub fn locate_limitless_screenshare(image: &Image) -> Result<usize, String> {

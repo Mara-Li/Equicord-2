@@ -148,7 +148,7 @@ function openPicker() {
     let suggestions: Tile[] = [];
     const { compactMode } = settings.store;
     const side = compactMode ? 34 : 40;
-    const cols = 6;
+    const cols = Math.max(1, Math.min(6, Math.floor(settings.store.columns) || 1));
     const button = (action: string, label: string, disabled = false, primary = false): Equicord.UiNode =>
         ({ type: "button", id: action, label, action, disabled, variant: primary ? "primary" : "secondary" });
     function move(from: number, to: number) {
@@ -193,6 +193,12 @@ function openPicker() {
                 const tag = /^<a?:(\w+):(\d+)>$/.exec(input);
                 const id = /^\d{17,22}$/.test(input) ? input : undefined;
                 offer(tile(tag ? tag[1] + ":" + tag[2] : input));
+                if (!tag && !id) {
+                    for (const emoji of equicord.native.searchEmoji?.(q) ?? []) {
+                        if (suggestions.length >= 18) break;
+                        offer(tile(emoji));
+                    }
+                }
                 outer: for (const guild of GuildStore.getGuilds()) {
                     for (const emoji of guild.emojis ?? []) {
                         if (suggestions.length >= 18) break outer;

@@ -1,4 +1,4 @@
-import { NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { addContextMenuItem, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
 import { GuildStore } from "@api/Stores";
 import { getLegacyUserSetting, getUserSettingLazy } from "@api/UserSettings";
@@ -33,6 +33,12 @@ const NOTIFICATION_LABELS: Record<number, string> = {
 };
 
 const guildSettings = new Map<string, GuildNotifState>();
+const removeItems: (() => void)[] = [];
+const muteActions = [
+    { id: "vc-folderNotifications-muteFolder", label: "Mute Folder", muted: true },
+    { id: "vc-folderNotifications-unmuteFolder", label: "Unmute Folder", muted: false },
+];
+let generation = 0;
 
 function getState(guildId: string): GuildNotifState {
     return guildSettings.get(guildId) ?? {
@@ -55,18 +61,19 @@ function ingestEntry(entry: Record<string, any> | undefined): void {
     });
 }
 
-function findFolderForGuild(guildId: string): { id: string; name: string; guildIds: string[]; } | null {
+function findFolder({ guildId, folderId }: { guildId?: string; folderId?: string; }) {
     const proto = getUserSettingLazy<FolderEntry[]>("guildFolders", "folders").getSetting();
     const folders = proto?.length ? proto : getLegacyUserSetting<FolderEntry[]>("guild_folders", []);
     if (!Array.isArray(folders)) return null;
     for (const folder of folders) {
         const ids = (folder?.guildIds ?? folder?.guild_ids ?? []).map(String);
-        if (!ids.includes(guildId)) continue;
         const rawId = typeof folder?.id === "object" ? folder.id?.value : folder?.id;
-        if (rawId == null || String(rawId) === "0") continue;
+        if (rawId == null || !/^-?\d+$/.test(String(rawId))) continue;
+        const id = BigInt.asUintN(64, BigInt(rawId)).toString();
+        if (id === "0" || (folderId ? id !== folderId : !guildId || !ids.includes(guildId))) continue;
         const rawName = typeof folder?.name === "object" ? folder.name?.value : folder?.name;
         return {
-            id: String(rawId),
+            id,
             name: typeof rawName === "string" && rawName.trim() ? rawName.trim() : "1 folder",
             guildIds: ids,
         };
@@ -74,28 +81,45 @@ function findFolderForGuild(guildId: string): { id: string; name: string; guildI
     return null;
 }
 
-async function patchGuilds(guildIds: string[], patch: Record<string, any>, label: string): Promise<void> {
+async function patchGuilds(session: number, guildIds: string[], patch: Partial<GuildNotifState>, folderName: string): Promise<void> {
     let changed = 0;
-    for (const guildId of guildIds) {
+    for (const guildId of new Set(guildIds)) {
+        if (session !== generation) return;
+        const current = getState(guildId);
+        if (Object.entries(patch).every(([key, value]) => current[key as keyof GuildNotifState] === value)) continue;
         try {
             await RestAPI.patch({ url: `/users/@me/guilds/${guildId}/settings`, body: patch });
+            if (session !== generation) return;
             ingestEntry({ guild_id: guildId, ...patch });
             changed++;
         } catch {
-            // Continue updating remaining guilds in the folder.
+            if (session !== generation) return;
         }
     }
-    showToast?.(`${label} (${changed} ${changed === 1 ? "server" : "servers"}).`, changed > 0 ? "success" : "info");
+    const label = patch.muted == null ? "Updated notification settings for" : patch.muted ? "Muted" : "Unmuted";
+    showToast?.(`${label} ${changed} servers in ${folderName}`, changed > 0 ? "success" : "info");
+}
+
+function muteRow(folder: ReturnType<typeof findFolder>, muted: boolean) {
+    if (!folder?.guildIds.some(id => getState(id).muted !== muted)) return null;
+    const session = generation;
+    const folderId = folder.id;
+    return {
+        onClick(event: Equicord.UiClickEvent) {
+            if (session !== generation || (event.target === "folder-context" && event.folderId !== folderId)) return;
+            const current = findFolder({ folderId });
+            if (current) void patchGuilds(session, current.guildIds, { muted }, current.name);
+        },
+    };
 }
 
 const notificationSettingsContext: NavContextMenuPatchCallback = (children, { guildId }) => {
     if (!guildId) return;
-    const folder = findFolderForGuild(guildId);
+    const folder = findFolder({ guildId });
     if (!folder || folder.guildIds.length === 0) return;
 
+    const session = generation;
     const states = folder.guildIds.map(id => ({ id, state: getState(id) }));
-    const unmutedIds = states.filter(s => !s.state.muted).map(s => s.id);
-    const mutedIds = states.filter(s => s.state.muted).map(s => s.id);
 
     const first = states[0].state;
     const notifSetting = states.every(s => s.state.message_notifications === first.message_notifications)
@@ -109,28 +133,14 @@ const notificationSettingsContext: NavContextMenuPatchCallback = (children, { gu
         : false;
 
     const group: Equicord.ContextMenuRow[] = [];
-    if (unmutedIds.length > 0) {
-        group.push({
-            id: "vc-folderNotifications-muteFolder",
-            label: "Mute Folder",
-            onClick() {
-                void patchGuilds(unmutedIds, { muted: true }, `Muted ${folder.name}`);
-            },
-        });
-    }
-    if (mutedIds.length > 0) {
-        group.push({
-            id: "vc-folderNotifications-unmuteFolder",
-            label: "Unmute Folder",
-            onClick() {
-                void patchGuilds(mutedIds, { muted: false }, `Unmuted ${folder.name}`);
-            },
-        });
+    for (const { id, label, muted } of muteActions) {
+        const row = muteRow(folder, muted);
+        if (row) group.push({ id, label, ...row });
     }
 
     const changeNotif = (target: UserNotificationSetting) => {
         const targets = states.filter(s => s.state.message_notifications !== target).map(s => s.id);
-        void patchGuilds(targets, { message_notifications: target }, `Updated notifications for ${folder.name}`);
+        void patchGuilds(session, targets, { message_notifications: target }, folder.name);
     };
 
     const toggleSuppression = (kind: "everyone" | "role") => {
@@ -141,7 +151,7 @@ const notificationSettingsContext: NavContextMenuPatchCallback = (children, { gu
         const body = kind === "everyone"
             ? { suppress_everyone: !current }
             : { suppress_roles: !current };
-        void patchGuilds(targets, body, `Updated suppression for ${folder.name}`);
+        void patchGuilds(session, targets, body, folder.name);
     };
 
     group.push({
@@ -200,10 +210,18 @@ definePlugin({
 
     start() {
         GuildStore.getGuildSettings().forEach(ingestEntry);
+        for (const { id, label, muted } of muteActions) {
+            removeItems.push(addContextMenuItem("folder-context", {
+                id,
+                label,
+                render: ({ folderId }) => folderId ? muteRow(findFolder({ folderId }), muted) : null,
+            }));
+        }
     },
 
     gateway: {
         READY(data: Record<string, any>) {
+            generation++;
             guildSettings.clear();
             const settings = data?.user_guild_settings;
             const entries = Array.isArray(settings) ? settings : settings?.entries;
@@ -217,6 +235,8 @@ definePlugin({
     },
 
     stop() {
+        generation++;
+        for (const remove of removeItems.splice(0)) remove();
         guildSettings.clear();
     },
 });

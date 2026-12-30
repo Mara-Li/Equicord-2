@@ -254,7 +254,7 @@ impl OffsetStack {
         })
     }
 
-    unsafe fn enter(&self, window: usize, offset: [f32; 2]) -> Option<Scope> {
+    pub(super) unsafe fn enter(&self, window: usize, offset: [f32; 2]) -> Option<Scope> {
         if window == 0 || offset == [0.0, 0.0] {
             return None;
         }

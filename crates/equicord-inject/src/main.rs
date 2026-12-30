@@ -334,7 +334,11 @@ enum Installed {
 impl std::fmt::Display for Installed {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Installed::Patched { from, to } => write!(f, "DependentLoadFlags {:#06x} -> {:#06x}", from.0, to.0),
+            Installed::Patched { from, to } => write!(
+                f,
+                "DependentLoadFlags {:#06x} -> {:#06x}. If Discord reports a corrupt installation, close it and run --uninstall for this build.",
+                from.0, to.0
+            ),
             Installed::AlreadyAllowsAppDir => write!(f, "DependentLoadFlags already allows the app dir"),
         }
     }
@@ -911,7 +915,7 @@ mod tests {
         assert_eq!(
             installed,
             [
-                "DependentLoadFlags 0x0800 -> 0x0a00",
+                "DependentLoadFlags 0x0800 -> 0x0a00. If Discord reports a corrupt installation, close it and run --uninstall for this build.",
                 "DependentLoadFlags already allows the app dir",
             ]
         );

@@ -3,6 +3,7 @@ import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 import { getApplicationId } from "./activity";
 
+const hasClipExperiments = equicord.native.hasClipExperiments?.() === true;
 const settings = definePluginSettings({
     richPresenceTagging: {
         type: OptionType.SELECT,
@@ -12,6 +13,34 @@ const settings = definePluginSettings({
             { label: "Only when beginning or end of activity name matches", value: "whenMatched", default: true },
             { label: "Never", value: "never" },
         ],
+    },
+    forceAutoClips: {
+        hidden: !hasClipExperiments,
+        type: OptionType.BOOLEAN,
+        description: "Force enable automatic clips.",
+        default: true,
+        restartNeeded: true,
+    },
+    forceAutoMontage: {
+        hidden: !hasClipExperiments,
+        type: OptionType.BOOLEAN,
+        description: "Force enable automatic clip montages.",
+        default: false,
+        restartNeeded: true,
+    },
+    forceDistributedClips: {
+        hidden: !hasClipExperiments,
+        type: OptionType.BOOLEAN,
+        description: "Force enable linking POV clips from other voice channel members.",
+        default: false,
+        restartNeeded: true,
+    },
+    forceMediaComments: {
+        hidden: !hasClipExperiments,
+        type: OptionType.BOOLEAN,
+        description: "Force enable timestamped comments on clips.",
+        default: false,
+        restartNeeded: true,
     },
 });
 

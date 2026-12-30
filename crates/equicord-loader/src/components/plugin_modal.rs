@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,7 +19,7 @@ use super::gpui::{
 };
 
 const MODAL_PLACE_PREFIX: &str = "modal\x1f";
-const MOST_PLACES: usize = 256;
+const MOST_PLACES: usize = 1024;
 const CLOSE_ACTION: &str = "__eq_close__";
 const CONFIRM_ACTION: &str = "__eq_confirm__";
 const CLOSE_PLACE: &str = "modal\x1fclose";
@@ -132,23 +133,36 @@ impl Drop for Preview {
 }
 
 fn prepare_previews(node: &mut Value, previews: &mut Vec<Arc<Preview>>, depth: usize) {
-    if depth >= MAX_NODE_DEPTH || previews.len() >= 8 {
+    if depth >= MAX_NODE_DEPTH {
         return;
     }
-    if node["type"] == "image"
-        && let Some(data) = node["src"]
-            .as_str()
-            .and_then(|src| src.strip_prefix("data:image/png;base64,"))
-        && data.len() <= 512 * 1024
+    let preview = match node["type"].as_str() {
+        Some("image") => Some(("src", "data:image/png;base64,", ".png", 512 * 1024, 8)),
+        Some("button") => Some(("image", "data:image/webp;base64,", ".webp", 160 * 1024, 100)),
+        _ => None,
+    };
+    if let Some((field, prefix, extension, limit, count)) = preview
+        && let Some(data) = node[field].as_str()
+        && let Some(data) = data.strip_prefix(prefix)
+        && data.len() <= limit
+        && previews.iter().filter(|asset| asset.0.ends_with(extension)).count() < count
     {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let bytes = crate::bridge::b64_decode(data);
-        let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
-        if let Ok((1..=512, 1..=512)) = reader.into_dimensions() {
+        let input = std::io::Cursor::new(&bytes);
+        let valid = if extension == ".webp" {
+            use image::ImageDecoder;
+            image::codecs::webp::WebPDecoder::new(input)
+                .is_ok_and(|decoder| !decoder.has_animation() && matches!(decoder.dimensions(), (1..=160, 1..=160)))
+        } else {
+            let reader = image::ImageReader::with_format(input, image::ImageFormat::Png);
+            matches!(reader.into_dimensions(), Ok((1..=512, 1..=512)))
+        };
+        if valid {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = format!("equicord/modal/{id}.png");
+            let path = format!("equicord/modal/{id}{extension}");
             super::artwork::add(path.clone(), bytes);
-            node["src"] = Value::String(path.clone());
+            node[field] = Value::String(path.clone());
             previews.push(Arc::new(Preview(path)));
         }
     }
@@ -469,6 +483,14 @@ pub fn open_custom(id: u64, owner: String, title: String, size: Option<&str>, bo
 
 #[cfg(test)]
 pub(crate) static OPENED: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+pub(super) fn timestamp_text(text: &str) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_timestamp_tags(text, now, super::settings::tabs::equicord::local_time)
+}
 
 fn format_timestamp_tags(text: &str, now: u64, local: fn(u64) -> [u16; 5]) -> String {
     let mut out = String::with_capacity(text.len());
@@ -934,11 +956,16 @@ pub(crate) fn render_avatar(g: &Gpui, node: &Value) -> Div {
         let avatar = g.style(g.rounded_image_with_radius(asset, px, px * 0.5), |style| {
             style.flex_shrink(0.0)
         });
-        let Some((decoration, _)) = node["decorationSrc"]
-            .as_str()
-            .filter(|url| url.starts_with("https://"))
-            .and_then(crate::plugin_api::notifications::loaded_image)
-        else {
+        let Some(src) = node["decorationSrc"].as_str() else {
+            return avatar;
+        };
+        let decoration = if src.starts_with("equicord/preview/") && super::artwork::has_runtime(src) {
+            src
+        } else if src.starts_with("https://")
+            && let Some((asset, _)) = crate::plugin_api::notifications::loaded_image(src)
+        {
+            asset
+        } else {
             return avatar;
         };
         let size = px * 1.2;
@@ -948,10 +975,15 @@ pub(crate) fn render_avatar(g: &Gpui, node: &Value) -> Div {
             style.put(style.layout.justify_content, CENTER);
             style.flex_shrink(0.0);
         });
-        let overlay = g.style(g.image(decoration, size), |style| {
-            style.put(style.layout.position, 1u8);
-            style.px::<4>(style.layout.inset, 0.0);
-        });
+        let mut hasher = DefaultHasher::new();
+        (uid, decoration).hash(&mut hasher);
+        let overlay = g.style(
+            g.animated_cover_image(decoration, size, 0.0, hasher.finish()),
+            |style| {
+                style.put(style.layout.position, 1u8);
+                style.px::<4>(style.layout.inset, 0.0);
+            },
+        );
         return g.child(g.child(frame, avatar), overlay);
     }
     let mana_size: u8 = if px <= 18.0 {
@@ -1018,6 +1050,11 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             stack = modal_box(g, stack, node);
             for child in node["children"].as_array().into_iter().flatten() {
                 stack = g.child(stack, render_node(g, child, depth + 1));
+            }
+            if let Some(tooltip) = node["tooltip"].as_str().filter(|s| !s.is_empty())
+                && let Some(id) = place(PlaceKind::Info, tooltip)
+            {
+                stack = g.child(stack, g.cover_button(id, tooltip, 0, |_| {}));
             }
             if node["dragGrid"] == true {
                 stack = g.attach_image_pointer(stack, false, |kind, x, y| {
@@ -1328,7 +1365,8 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
         "icon" => {
             if let Some(icon_path) = g.valid_icon(node) {
                 let size = node["size"].as_f64().unwrap_or(16.0) as f32;
-                let color = parse_color(node["color"].as_str(), MUTED);
+                let raw = node["color"].as_str();
+                let color = node_text_color(g, raw, parse_color(raw, MUTED));
                 g.hover_icon(icon_path, size, color, color)
             } else {
                 g.div()
@@ -1341,7 +1379,6 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let width = node["width"].as_f64().filter(|&w| w > 0.0).map(|w| w as f32);
             let height = node["height"].as_f64().filter(|&h| h > 0.0).map(|h| h as f32);
             if node["animated"] == true && src.starts_with("https://") {
-                use std::hash::{DefaultHasher, Hash, Hasher};
                 let Some(asset) = (if node["video"] == true {
                     super::expression_picker::video_preview(src)
                 } else {
@@ -1409,15 +1446,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             block
         }
         "markdown" => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let text = format_timestamp_tags(
-                node["text"].as_str().unwrap_or_default(),
-                now,
-                super::settings::tabs::equicord::local_time,
-            );
+            let text = timestamp_text(node["text"].as_str().unwrap_or_default());
             let size = node["size"].as_f64().unwrap_or(14.0) as f32;
             let weight = node["weight"].as_f64().unwrap_or(0.0) as f32;
             let raw = node["color"].as_str();
@@ -1538,10 +1567,14 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 return g.slot_glyph_button_owned(place, action, tooltip, glyph, 32.0, 4.0, bg, on_modal_button);
             }
             let image = glyph.or_else(|| g.button_image(node, 28.0)).or_else(|| {
-                let url = node["image"]
-                    .as_str()
-                    .filter(|url| !disabled && url.starts_with("https://"))?;
+                let url = node["image"].as_str().filter(|_| !disabled)?;
                 let size = node["imageSize"].as_f64().unwrap_or(28.0).clamp(12.0, 128.0) as f32;
+                if url.starts_with("equicord/modal/") && url.ends_with(".webp") && super::artwork::has_runtime(url) {
+                    return Some((g.raster_image(url, size, 4.0), size));
+                }
+                if !url.starts_with("https://") {
+                    return None;
+                }
                 let (asset, _) = crate::plugin_api::notifications::loaded_image(url)?;
                 Some((g.raster_image(asset, size, 4.0), size))
             });
@@ -1654,6 +1687,25 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_previews_release_button_thumbnails_and_reject_oversize_images() {
+        for (width, expected) in [(160, 100), (161, 0)] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(width, 80)
+                .write_to(&mut bytes, image::ImageFormat::WebP)
+                .unwrap();
+            let image = format!("data:image/webp;base64,{}", crate::bridge::b64_encode(bytes.get_ref()));
+            let mut body = json!({"type":"row","children":vec![json!({"type":"button","image":image}); 101]});
+            let mut previews = Vec::new();
+            prepare_previews(&mut body, &mut previews, 0);
+            assert_eq!(previews.len(), expected);
+            let path = body["children"][0]["image"].as_str().unwrap();
+            assert_eq!(crate::components::artwork::has_runtime(path), expected > 0);
+            drop(previews);
+            assert!(!crate::components::artwork::has_runtime(path));
+        }
+    }
 
     #[test]
     fn modal_previews_only_register_small_pngs() {

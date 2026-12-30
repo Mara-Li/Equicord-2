@@ -12,9 +12,8 @@ const CUSTOM_EMOJI_RE = /(?<!\\)<(a?):([a-zA-Z0-9_]+):(\d+)>/g;
 const FAKE_NITRO_EMOJI_RE = /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/emojis\/(\d+)\.(png|webp|gif)(?:[?#]|$)/;
 const FAKE_NITRO_STICKER_RE = /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/stickers\/(\d+)\.(?:png|webp|gif)(?:[?#]|$)/;
 const FAKE_NITRO_GIF_STICKER_RE = /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/attachments\/\d+\/\d+\/(\d+)\.gif(?:[?#]|$)/;
-const HYPERLINK_RE = /\[.+?\]\((https?:\/\/.+?)\)/;
-const HYPERLINK_ONLY_RE = new RegExp(`^${HYPERLINK_RE.source}$`);
-const TOKEN_OR_LINK_RE = /\[[^\]]+\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/\S+)/g;
+const HYPERLINK_ONLY_RE = /^\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)$/;
+const TOKEN_OR_LINK_RE = /\x60{3}[\s\S]*?(?:\x60{3}|$)|\x60{2}[^\n]*?\x60{2}|\x60[^\x60\n]*\x60|\|\|[\s\S]*?(?:\|\||$)|<https?:\/\/[^\s>]+>|\[[^\]\n]+\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s<>\x60|]*[^\s<>\x60|.,!?;:)])/g;
 
 interface CachedStickerInfo {
     name: string;
@@ -27,7 +26,6 @@ interface CachedStickerInfo {
 interface CachedEmojiInfo {
     id: string;
     name: string;
-    animated: boolean;
     available: boolean;
     guildId: string;
 }
@@ -40,7 +38,7 @@ const guildEmojis = new Map<string, Map<string, CachedEmojiInfo>>();
 const emojiById = new Map<string, CachedEmojiInfo>();
 const channelToGuild = new Map<string, string>();
 const stickerInfo = new Map<string, CachedStickerInfo>();
-const transformed = new Set<string>();
+const transformed = new Map<string, Set<string>>();
 
 const settings = definePluginSettings({
     enableEmojiBypass: {
@@ -180,16 +178,14 @@ function transformIncomingMessage(msg: Record<string, any>): boolean {
     if (!settings.store.transformEmojis && !settings.store.transformStickers) return false;
 
     let changed = false;
-    const strippedEmbedUrls = new Set<string>();
+    const strippedEmbedUrls = transformed.get(msg.id) ?? new Set<string>();
     const fakeStickers: { id: string; name: string; format_type: number; }[] = [];
 
-    // Upstream: GIF attachments uploaded as animated FakeNitro stickers (/attachments/.../<stickerId>.gif)
     if (settings.store.transformStickers && Array.isArray(msg.attachments) && msg.attachments.length > 0) {
         const keptAttachments: any[] = [];
         for (const att of msg.attachments) {
             const url = typeof att?.url === "string" ? att.url : "";
-            const isGif = att?.content_type === "image/gif" || url.includes(".gif");
-            const gifMatch = isGif ? url.match(FAKE_NITRO_GIF_STICKER_RE) : null;
+            const gifMatch = att?.content_type === "image/gif" ? url.match(FAKE_NITRO_GIF_STICKER_RE) : null;
             const knownSticker = gifMatch ? stickerInfo.get(gifMatch[1]) : undefined;
             if (knownSticker && gifMatch) {
                 fakeStickers.push({
@@ -215,9 +211,7 @@ function transformIncomingMessage(msg: Record<string, any>): boolean {
     const nextContent = allowContentTransform
         ? content.replace(TOKEN_OR_LINK_RE, (full, mdUrl: string | undefined, rawUrl: string | undefined, offset: number) => {
             const target = mdUrl ?? rawUrl ?? "";
-            if (!target) return full;
-            // Suppressed links wrapped in <...> stay untouched
-            if (offset > 0 && content[offset - 1] === "<") return full;
+            if (!target || content[offset - 1] === "\\") return full;
 
             if (settings.store.transformStickers) {
                 const stickerMatch = target.match(FAKE_NITRO_STICKER_RE);
@@ -228,7 +222,7 @@ function transformIncomingMessage(msg: Record<string, any>): boolean {
                     fakeStickers.push({
                         id,
                         name: parsedName,
-                        format_type: info?.format_type ?? (target.includes(".gif") ? 4 : 1),
+                        format_type: 1,
                     });
                     strippedEmbedUrls.add(target);
                     changed = true;
@@ -258,7 +252,7 @@ function transformIncomingMessage(msg: Record<string, any>): boolean {
                     const cached = emojiById.get(id);
                     const label = cached?.name ?? params?.get("name") ?? "";
                     const name = /^\w{1,32}$/.test(label) ? label : "FakeNitroEmoji";
-                    const isAnimated = ext === "gif" || params?.get("animated") === "true" || Boolean(cached?.animated);
+                    const isAnimated = ext === "gif" || params?.get("animated") === "true";
                     strippedEmbedUrls.add(target);
                     changed = true;
                     return `<${isAnimated ? "a" : ""}:${name}:${id}>`;
@@ -269,9 +263,7 @@ function transformIncomingMessage(msg: Record<string, any>): boolean {
         })
         : content;
 
-    if (!changed) return false;
-
-    if (allowContentTransform) {
+    if (changed && allowContentTransform) {
         msg.content = nextContent.trim();
     }
 
@@ -287,17 +279,22 @@ function transformIncomingMessage(msg: Record<string, any>): boolean {
     }
 
     if (strippedEmbedUrls.size > 0 && Array.isArray(msg.embeds) && msg.embeds.length > 0) {
-        msg.embeds = msg.embeds.filter((embed: any) => {
+        const kept = msg.embeds.filter((embed: any) => {
             if (embed?.type !== "image") return true;
             const url = embed.url ?? embed.image?.url;
             if (!url) return true;
             return !strippedEmbedUrls.has(url);
         });
+        if (kept.length !== msg.embeds.length) {
+            msg.embeds = kept;
+            changed = true;
+        }
     }
 
+    if (!changed) return false;
     if (msg.id) {
-        transformed.add(msg.id);
-        if (transformed.size > 2000) transformed.delete(transformed.values().next().value!);
+        transformed.set(msg.id, strippedEmbedUrls);
+        if (transformed.size > 2000) transformed.delete(transformed.keys().next().value!);
     }
     return true;
 }
@@ -313,7 +310,6 @@ function recordGuildEmojis(guildId: string, emojis: any[]): void {
         const info: CachedEmojiInfo = {
             id: e.id,
             name: String(e.name ?? "emoji"),
-            animated: Boolean(e.animated),
             available: e.available !== false,
             guildId,
         };
@@ -324,6 +320,9 @@ function recordGuildEmojis(guildId: string, emojis: any[]): void {
 }
 
 function recordGuildStickers(guildId: string, stickers: any[]): void {
+    for (const [id, sticker] of stickerInfo) {
+        if (sticker.guild_id === guildId) stickerInfo.delete(id);
+    }
     for (const s of stickers) {
         if (typeof s?.id !== "string") continue;
         stickerInfo.set(s.id, {

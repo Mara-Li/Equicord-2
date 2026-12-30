@@ -76,6 +76,10 @@ All three take the folder of a Phoenix install that is somewhere else.
 just inject C:\path\to\discord-phoenix
 ```
 
+On Windows, `just inject` can change the signed Discord executable. [Issue #230](https://github.com/Equicord/Equicord-2/issues/230) reports a "Discord installation is corrupt" warning and repeated DiscordSystemHelper signature failures when registering elevated keybinds.
+
+If this happens, close Phoenix and run `just uninject` for the affected build. If the warning persists when starting Discord normally, reinstall that channel from Discord. Use `just launch` on a clean install to leave the executable and future updates unchanged.
+
 Linux
 
 ```shell

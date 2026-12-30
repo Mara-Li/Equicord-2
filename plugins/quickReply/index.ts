@@ -1,7 +1,7 @@
 import { addKeyListener, type KeyboardEvent, removeKeyListener } from "@api/Keyboard";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, Settings } from "@api/Settings";
-import { ChannelStore, MessageStore, PermissionStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, MessageStore, PermissionStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import { getDebugInfo, showToast } from "@utils/native";
@@ -82,7 +82,11 @@ function onKeyDown(event: KeyboardEvent) {
         const prefs = Settings.plugins.NoReplyMention;
         const users = String(prefs.userList ?? "").split(/[\s,]+/);
         const roles = String(prefs.roleList ?? "").split(/[\s,]+/);
-        const listed = users.includes(next.author.id) || Boolean(next.member?.roles?.some((id: string) => roles.includes(id)));
+        const member = channel.guild_id && roles.some(Boolean) && GuildStore.getGuild(channel.guild_id)?.members?.find(
+            (m: any) => (m.user?.id ?? m.user_id) === next.author.id
+        );
+        const assigned = member?.roles ?? next.member?.roles;
+        const listed = users.includes(next.author.id) || Boolean(channel.guild_id && assigned?.some((id: string) => roles.includes(id)));
         mention = (prefs.shouldPingListed ?? true) === listed;
     }
     const title = edit ? "Edit Message" : `Reply to ${next.author.global_name || next.author.username || next.author.id}`;
@@ -170,6 +174,9 @@ definePlugin({
         READY: close,
         MESSAGE_DELETE({ id }: { id: string }) {
             if (id === target?.id) close();
+        },
+        MESSAGE_DELETE_BULK({ ids }: { ids: string[] }) {
+            if (target && ids?.includes(target.id)) close();
         },
     },
 });

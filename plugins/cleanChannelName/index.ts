@@ -32,7 +32,7 @@ function getIgnored(): Set<string> {
     return out;
 }
 
-const lastDecoratedPayloads = new Map<string, { payload: any; cleaned: string; }>();
+const lastDecoratedPayloads = new Map<string, { payload: any; cleaned: string; editorRestored?: boolean; }>();
 let applied = new Set<string>();
 
 function applyIgnored() {
@@ -78,14 +78,23 @@ function computeClean(name: string, type: number): string {
     return cleaned || name;
 }
 
-function cleanChannel(ch: any, ignored: Set<string>, guildId?: string): boolean {
-    if (!ch || typeof ch.id !== "string" || typeof ch.name !== "string" || !ch.name) return false;
-    const cleaned = computeClean(ch.name, Number(ch.type) || 0);
+function cleanChannel(ch: any, ignored: Set<string>, guildId?: string, update = false): boolean {
+    if (!ch || typeof ch.id !== "string") return false;
+    const previous = update && lastDecoratedPayloads.get(ch.id);
+    if (previous) {
+        const metadata = previous.payload.thread_metadata;
+        previous.payload = { ...previous.payload, ...ch };
+        if (metadata && ch.thread_metadata) previous.payload.thread_metadata = { ...metadata, ...ch.thread_metadata };
+    }
+    if (typeof ch.name !== "string" || !ch.name) return false;
+    const payload = previous ? previous.payload : { ...ch };
+    if (guildId && !payload.guild_id) payload.guild_id = guildId;
+    const cleaned = computeClean(ch.name, Number(payload.type) || 0);
     if (cleaned === ch.name) {
         lastDecoratedPayloads.delete(ch.id);
         return false;
     }
-    lastDecoratedPayloads.set(ch.id, { payload: guildId && !ch.guild_id ? { ...ch, guild_id: guildId } : { ...ch }, cleaned });
+    lastDecoratedPayloads.set(ch.id, { payload, cleaned });
     if (ignored.has(ch.id)) return false;
     ch.name = cleaned;
     return true;
@@ -136,10 +145,16 @@ definePlugin({
         const id = /^\/channels\/(\d+)(?:\?|$)/.exec(req.url)?.[1];
         if (!id || getIgnored().has(id)) return;
         const channel = lastDecoratedPayloads.get(id);
-        if (channel && req.body.name === channel.cleaned) req.body.name = channel.payload.name;
+        if (channel && !channel.editorRestored && req.body.name === channel.cleaned) req.body.name = channel.payload.name;
     },
 
     gatewayBefore: {
+        "equicord:channel-settings-name"({ channelId, name }: { channelId: string; name: string; }) {
+            const channel = lastDecoratedPayloads.get(channelId);
+            if (!channel || channel.cleaned !== name || getIgnored().has(channelId)) return;
+            channel.editorRestored = false;
+            return { channelId, name: channel.payload.name };
+        },
         READY(data: any) {
             lastDecoratedPayloads.clear();
             const ignored = getIgnored();
@@ -158,13 +173,13 @@ definePlugin({
             if (cleanChannel(data, getIgnored())) return data;
         },
         CHANNEL_UPDATE(data: any) {
-            if (cleanChannel(data, getIgnored())) return data;
+            if (cleanChannel(data, getIgnored(), data.guild_id, true)) return data;
         },
         THREAD_CREATE(data: any) {
             if (cleanChannel(data, getIgnored())) return data;
         },
         THREAD_UPDATE(data: any) {
-            if (cleanChannel(data, getIgnored())) return data;
+            if (cleanChannel(data, getIgnored(), data.guild_id, true)) return data;
         },
         THREAD_LIST_SYNC(data: any) {
             const guildId = typeof data?.guild_id === "string" ? data.guild_id : undefined;
@@ -173,6 +188,16 @@ definePlugin({
     },
 
     gateway: {
+        "equicord:channel-settings-name"({ channelId, name }: { channelId: string; name: string; }) {
+            const channel = lastDecoratedPayloads.get(channelId);
+            if (channel && channel.payload.name === name) channel.editorRestored = true;
+        },
+        GUILD_DELETE({ id, unavailable }) {
+            if (!id || unavailable) return;
+            for (const [channelId, { payload }] of lastDecoratedPayloads) {
+                if (payload.guild_id === id) lastDecoratedPayloads.delete(channelId);
+            }
+        },
         CHANNEL_DELETE: forget,
         THREAD_DELETE: forget,
     },

@@ -1,4 +1,3 @@
-import type { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
 import { PresenceStore, UserStore } from "@api/Stores";
 import { addSurfacePropsProvider } from "@api/SurfaceClasses";
@@ -8,10 +7,18 @@ import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 function isLink(url: unknown): url is string {
-    return typeof url === "string" && /^https?:\/\//i.test(url) && URL.canParse(url);
+    if (typeof url !== "string" || !/^https?:\/\//i.test(url) || !URL.canParse(url)) return false;
+    const parsed = new URL(url);
+    return !parsed.username && !parsed.password;
 }
 
 let removeProvider: (() => void) | undefined;
+
+function activitiesFor(userId: string): Record<string, any>[] {
+    const activities = PresenceStore.getPresence(userId)?.activities
+        ?? (userId === UserStore.getCurrentUser()?.id ? PresenceStore.getStatus()?.activities : undefined);
+    return Array.isArray(activities) ? activities : [];
+}
 
 function activityButtons(userId: string, activity: Record<string, any>) {
     const urls = Array.isArray(activity.metadata?.button_urls) ? activity.metadata.button_urls : [];
@@ -25,14 +32,20 @@ function activityButtons(userId: string, activity: Record<string, any>) {
         const name = typeof button === "string" ? button : button?.label;
         if (!isLink(cached) && (!path || !name)) return null;
         return {
-            label: [activity.name, name || cached].filter(Boolean).join(" · "),
+            label: [activity.name, name || "Button " + (index + 1)].filter(Boolean).join(" · "),
             async onClick() {
+                const current = () => activitiesFor(userId).some(entry =>
+                    entry && entry.id === activity.id && entry.session_id === activity.session_id
+                    && entry.application_id === activity.application_id && entry.name === activity.name
+                    && JSON.stringify(entry.buttons?.[index]) === JSON.stringify(button)
+                    && entry.metadata?.button_urls?.[index] === urls[index]);
+                if (!removeProvider || !current()) return;
                 let url = cached;
                 if (!isLink(url) && path) {
                     const result = await RestAPI.get<{ button_urls?: string[]; }>({ url: path }).catch(() => null);
-                    url = result?.body?.button_urls?.[index];
+                    if (!removeProvider || !current()) return;
+                    url = result?.ok === false ? undefined : result?.body?.button_urls?.[index];
                 }
-                if (!removeProvider) return;
                 if (isLink(url) && copyToClipboard?.(url)) showToast?.("Copied URL", "success");
                 else showToast?.("Could not copy URL", "danger");
             },
@@ -43,11 +56,8 @@ function activityButtons(userId: string, activity: Record<string, any>) {
 function addStatusUrls(children: Equicord.ContextMenuChildren, { userId, applicationId, activityId }: Equicord.ContextMenuContext) {
     if (!userId && activityId) userId = PresenceStore.getPresenceByActivity(activityId)?.user_id;
     if (!userId) return;
-    const activities = PresenceStore.getPresence(userId)?.activities
-        ?? (userId === UserStore.getCurrentUser()?.id ? PresenceStore.getStatus()?.activities : undefined);
-    if (!Array.isArray(activities)) return;
     const links: Equicord.ContextMenuChildItem[] = [];
-    for (const activity of activities) {
+    for (const activity of activitiesFor(userId)) {
         if (!activity) continue;
         if (activityId && activity.id !== activityId) continue;
         if (applicationId && activity.application_id !== applicationId) continue;
@@ -63,55 +73,6 @@ function addStatusUrls(children: Equicord.ContextMenuChildren, { userId, applica
     }]);
 }
 
-interface Activity {
-    name?: string;
-    buttons?: (string | { label?: string; url?: string; })[];
-    metadata?: { button_urls?: string[]; };
-}
-
-function activityLinks(userId: string) {
-    const activities: Activity[] = PresenceStore.getPresence(userId)?.activities ?? [];
-    const links: { id: string; label: string; url: string; }[] = [];
-    for (const [index, activity] of activities.entries()) {
-        if (!Array.isArray(activity.buttons)) continue;
-        for (const [position, button] of activity.buttons.entries()) {
-            const title = typeof button === "string" ? button : button?.label;
-            const url = activity.metadata?.button_urls?.[position] ?? (typeof button === "object" && button?.url);
-            if (!title || typeof url !== "string" || !/^https?:\/\//i.test(url)) continue;
-            try {
-                const parsed = new URL(url);
-                if (parsed.username || parsed.password) continue;
-            } catch {
-                continue;
-            }
-            const label = activity.name ? activity.name + " · " + title : title;
-            links.push({ id: "activity-link-" + index + "-" + position, label, url });
-        }
-    }
-    return links;
-}
-
-const patch: NavContextMenuPatchCallback = (children, { userId }) => {
-    if (!userId) return;
-    const links = activityLinks(userId);
-    if (!links.length) return;
-    children.push({
-        id: "copy-status-urls",
-        label: "Copy Activity Link",
-        children: links.map(({ id, label, url }) => ({
-            id, label,
-            onClick() {
-                if (!activityLinks(userId).some(link => link.id === id && link.url === url)) {
-                    showToast?.("Activity changed. Reopen the menu.", "warning");
-                    return;
-                }
-                const copied = copyToClipboard?.(url);
-                showToast?.(copied ? "Copied URL" : "Could not copy URL", copied ? "success" : "danger");
-            },
-        })),
-    });
-};
-
 definePlugin({
     name: "CopyStatusUrls",
     description: "Right-click an activity button or use the user menu to copy its URL",
@@ -119,7 +80,7 @@ definePlugin({
     authors: [Devs.sadan],
 
     contextMenus: {
-        "user-profile-actions": patch,
+        "user-profile-actions": addStatusUrls,
         "user-context": addStatusUrls,
         "activity-context": addStatusUrls,
     },

@@ -2118,7 +2118,7 @@ impl Image {
         }
     }
 
-    fn is_location(&self, at: usize, file: &[u8], col: Option<u32>) -> bool {
+    pub(crate) fn is_location(&self, at: usize, file: &[u8], col: Option<u32>) -> bool {
         let int = |addr: usize| {
             self.read(addr, 8)
                 .map(|bytes| usize::from_le_bytes(bytes.try_into().unwrap()))

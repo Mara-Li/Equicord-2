@@ -1,7 +1,6 @@
-import { addServerListElement } from "@api/ServerList";
+import { addServerListElement, updateServerListElement } from "@api/ServerList";
 import { ChannelStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { openChannel } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const typing = new Map<string, { channel: string; timer: number; }>();
@@ -23,7 +22,7 @@ function clear() {
 
 definePlugin({
     name: "HomeTyping",
-    description: "Shows a typing indicator under Home when someone is typing in your direct messages.",
+    description: "Shows typing dots over Home when someone is typing in your direct messages.",
     tags: ["Chat"],
     authors: [Devs.Samwich],
     gateway: {
@@ -37,14 +36,23 @@ definePlugin({
             const previous = typing.get(key);
             if (previous) clearTimeout(previous.timer);
             typing.set(key, { channel: channel_id, timer: setTimeout(() => finish(key), 10000) });
-            removeIndicator ??= addServerListElement("home-typing", {
-                position: "above", priority: 100, label: "•••", showLabel: true,
-                tooltip: "Someone is typing in your direct messages",
-                onClick() {
-                    const first = typing.values().next().value;
-                    if (first) openChannel?.(first.channel);
-                },
-            });
+            if (removeIndicator) return;
+            let phase = 0;
+            function dots(): Equicord.UiNode {
+                return {
+                    type: "row", gap: 3, align: "center", justify: "center",
+                    children: [0, 1, 2].map(i => ({ type: "dot", size: 6, color: i === phase ? "#ffffff" : "#afb6ff" })),
+                };
+            }
+            const remove = addServerListElement("home-typing", { position: "home", node: dots() });
+            const timer = setInterval(() => {
+                phase = (phase + 1) % 3;
+                updateServerListElement("home-typing", { node: dots() });
+            }, 250);
+            removeIndicator = () => {
+                clearInterval(timer);
+                remove();
+            };
         },
         MESSAGE_CREATE({ channel_id, author }) {
             if (author?.id) finish(channel_id + ":" + author.id);

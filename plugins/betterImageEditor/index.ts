@@ -1,6 +1,6 @@
 import * as DataStore from "@api/DataStore";
 import { pickFiles, pickJson, saveBytes, saveJson } from "@api/Files";
-import { canvas, decode, encodeGif, encodePng } from "@api/Images";
+import { canvas, decode, encodeGif, encodePng, thumbnail } from "@api/Images";
 import { definePluginSettings } from "@api/Settings";
 import { EquicordDevs } from "@utils/constants";
 import { confirmAction, openModal } from "@utils/modal";
@@ -151,12 +151,6 @@ function decodeDataUrlInfo(dataUrl: string): { mime: string; bytes: Uint8Array; 
     }
 }
 
-function signatureForDataUrl(dataUrl: string): { mime: string; sig: string; } | null {
-    const info = decodeDataUrlInfo(dataUrl);
-    if (!info) return null;
-    return { mime: info.mime, sig: `${info.bytes.length}:${sha256Hex(info.bytes)}` };
-}
-
 function byRecency(entries: Entry[]): Entry[] {
     return [...entries].sort((a, b) => (b.used ?? b.added) - (a.used ?? a.added));
 }
@@ -202,30 +196,32 @@ function recordApplied(kind: Kind, id: string | null): Promise<void> {
     });
 }
 
-function addDataUrl(dataUrl: string, kind: Kind, group: Group, limit: number, nameHint?: string): Promise<Entry | null> {
+function addDataUrl(url: string, kind: Kind, group: Group, limit: number, nameHint?: string, sourceId?: string): Promise<Entry | null> {
     return queued(async () => {
-        const sigInfo = signatureForDataUrl(dataUrl);
-        if (!sigInfo) return null;
-        const { mime, sig } = sigInfo;
+        const info = decodeDataUrlInfo(url);
+        if (!info) return null;
+        const { mime, bytes } = info;
+        const sig = `${bytes.length}:${sha256Hex(bytes)}`;
         const stored = await readIndex();
         const sameShelf = (entry: Entry) => entry.kind === kind && entry.group === group;
 
         const known = stored.find(entry => sameShelf(entry) && entry.sig === sig);
-        if (known) {
-            known.used = Date.now();
-            await writeIndex(byRecency(stored));
-            return known;
-        }
+        if (known) return known;
 
+        const from = sourceId ? stored.find(item => item.id === sourceId)?.sig : undefined;
+        const replaced = new Set(from ? stored.filter(item => sameShelf(item) && item.from === from && !item.pinned) : []);
         const id = makeId();
         const ext = EXTENSIONS[mime] ?? "png";
-        const name = nameHint || `${kind.toLowerCase()}-${new Date().toISOString().slice(0, 10)}.${ext}`;
-        await libraryStore.setMany([[fileKey(id), dataUrl], [thumbKey(id), dataUrl]]);
+        const name = group === "cropped"
+            ? `${(nameHint ?? "picture").replace(/\.[^.]+$/, "")} (cropped).${ext}`
+            : nameHint || `${kind.toLowerCase()}-${new Date().toISOString().slice(0, 10)}.${ext}`;
+        const thumb = dataUrl(await thumbnail(bytes, 160), "image/webp");
+        await libraryStore.setMany([[fileKey(id), url], [thumbKey(id), thumb]]);
 
-        const entry: Entry = { id, name, type: mime, kind, group, sig, added: Date.now() };
-        const { kept, dropped } = trim([entry, ...stored], limit);
+        const entry: Entry = { id, name, type: mime, kind, group, sig, added: Date.now(), from };
+        const { kept, dropped } = trim([entry, ...stored.filter(other => !replaced.has(other))], limit);
         await writeIndex(kept);
-        await forgetBlobs(dropped.map(other => other.id));
+        await forgetBlobs([...dropped, ...replaced].map(other => other.id));
         return entry;
     });
 }
@@ -348,10 +344,10 @@ async function importLibrary(): Promise<void> {
     }
 }
 
-function handleCapturedImage(dataUrl: string, kind: Kind, trackApplied: boolean): void {
+function handleCapturedImage(dataUrl: string, kind: Kind, trackApplied: boolean, source?: Entry): void {
     if (!settings.store.saveCropped) return;
     const run = () => {
-        void addDataUrl(dataUrl, kind, "cropped", settings.store.librarySize)
+        void addDataUrl(dataUrl, kind, "cropped", settings.store.librarySize, source?.name, source?.id)
             .then(entry => {
                 if (entry && trackApplied) {
                     return recordApplied(kind, entry.id);
@@ -380,7 +376,32 @@ function dataUrl(bytes: Uint8Array, mime: string) {
 }
 
 async function openShelf(kind: Kind) {
-    let entries = (await readIndex()).filter(entry => entry.kind === kind);
+    function readShelf(group: Group) {
+        return queued(async () => {
+            const entries = (await readIndex())
+                .filter(item => item.kind === kind && item.group === group)
+                .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || (b.used ?? b.added) - (a.used ?? a.added));
+            const worn = (await libraryStore.get<(string | null)[]>(historyKey(kind)))?.[0];
+            const thumbs = new Map<string, string>();
+            for (const { id, type } of entries) {
+                let thumb = await libraryStore.get<string>(thumbKey(id));
+                if (!isDataUrl(thumb)) continue;
+                if (!thumb.startsWith("data:image/webp;base64,") || (type === "image/webp" && thumb === await libraryStore.get(fileKey(id)))) {
+                    const info = decodeDataUrlInfo(thumb);
+                    if (!info) continue;
+                    const preview = await thumbnail(info.bytes, 160).catch(() => null);
+                    if (!preview) continue;
+                    thumb = dataUrl(preview, "image/webp");
+                    await libraryStore.set(thumbKey(id), thumb);
+                }
+                if (thumb.length <= 160 * 1024) thumbs.set(id, thumb);
+            }
+            return { entries, thumbs, worn, group };
+        });
+    }
+    let current = await readShelf("original");
+    let search = "";
+    let removing: string | undefined;
     let entry: Entry | undefined;
     let frames: Equicord.ImageFrame[] = [];
     let zoom = 100, x = 0, y = 0;
@@ -391,15 +412,34 @@ async function openShelf(kind: Kind) {
     const ratio = kind.includes("BANNER") ? 2.5 : 1;
 
     function shelf(): Equicord.UiNode {
-        return {
-            type: "stack", gap: 6,
-            children: [
-                { type: "button", id: "pick", action: "pick", label: "Add Original" },
-                ...entries.map(({ name, id, group }): Equicord.UiNode => ({
-                    type: "button", id, action: "edit:" + id, label: name + (group === "original" ? " (Original)" : " (Cropped)"),
-                })),
+        const { entries: items, thumbs, worn, group } = current;
+        const query = search.trim().toLowerCase();
+        const shown = items.filter(item => item.name.toLowerCase().includes(query));
+        const children: Equicord.UiNode[] = [{
+            type: "row", gap: 6, wrap: true, children: [
+                { type: "button", id: "original", action: "original", label: "Originals", variant: group === "original" ? "primary" : "secondary" },
+                { type: "button", id: "cropped", action: "cropped", label: "Cropped " + kindName(kind), variant: group === "cropped" ? "primary" : "secondary" },
+                { type: "button", id: "pick", action: "pick", label: "Add Original", variant: "secondary" },
             ],
-        };
+        }];
+        if (items.length > 12 || search) {
+            children.push({ type: "input", id: "search", action: "search", value: search, placeholder: "Search saved pictures" });
+        }
+        children.push({ type: "text", color: "muted", text: query ? `${shown.length} of ${items.length}` : `${items.length} kept` });
+        for (const { id, name, pinned } of shown) {
+            const confirm = removing === id;
+            children.push({
+                type: "row", gap: 6, wrap: true, children: [
+                    {
+                        type: "button", id, action: "edit:" + id, label: name, image: thumbs.get(id), imageSize: 64, variant: "secondary",
+                        tooltip: id === worn ? name + "\nYou are wearing this" : name,
+                    },
+                    { type: "button", id: "pin:" + id, action: confirm ? "cancel" : "pin:" + id, label: confirm ? "Cancel" : pinned ? "Unpin" : "Pin", size: "small", variant: "secondary" },
+                    { type: "button", id: "remove:" + id, action: (confirm ? "delete:" : "remove:") + id, label: confirm ? "Confirm removal" : "Remove", size: "small", variant: confirm ? "danger" : "secondary" },
+                ],
+            });
+        }
+        return { type: "scroll", id: "saved-" + group, maxHeight: 420, gap: 6, children };
     }
 
     function crop(image: Equicord.ImageFrame, width: number) {
@@ -448,17 +488,61 @@ async function openShelf(kind: Kind) {
             if (saving) return;
             clearTimeout(previewTimer);
             try {
+                if (action === "original" || action === "cropped" || action === "search" || action === "cancel") {
+                    const ticket = ++revision;
+                    removing = undefined;
+                    if (action === "search") search = String(value ?? "");
+                    if (action === "original" || action === "cropped") {
+                        const next = await readShelf(action);
+                        if (ticket !== revision) return;
+                        current = next;
+                        search = "";
+                    }
+                    modal.update({ body: shelf() });
+                    return;
+                }
+                if (action.startsWith("pin:") || action.startsWith("remove:") || action.startsWith("delete:")) {
+                    const [operation, id] = action.split(":");
+                    if (!current.entries.some(item => item.id === id)) return;
+                    const ticket = ++revision;
+                    if (operation === "remove") {
+                        removing = id;
+                    } else {
+                        if (operation === "delete" && removing !== id) return;
+                        removing = undefined;
+                        await queued(async () => {
+                            const stored = await readIndex();
+                            const item = stored.find(other => other.kind === kind && other.id === id);
+                            if (!item) return;
+                            if (operation === "pin") {
+                                item.pinned = !item.pinned;
+                                await writeIndex(stored);
+                            } else {
+                                await writeIndex(stored.filter(other => other !== item));
+                                await forgetBlobs([id]);
+                            }
+                        });
+                        const next = await readShelf(current.group);
+                        if (ticket !== revision) return;
+                        current = next;
+                    }
+                    if (ticket === revision) modal.update({ body: shelf() });
+                    return;
+                }
                 if (action === "back") {
-                    revision++;
+                    const ticket = ++revision;
+                    const next = await readShelf(entry?.group ?? current.group);
+                    if (ticket !== revision) return;
                     frames = [];
                     entry = undefined;
-                    entries = (await readIndex()).filter(item => item.kind === kind);
+                    current = next;
                     modal.update({ body: shelf(), footer: [] });
                     return;
                 }
                 if (action === "pick" || action.startsWith("edit:")) {
+                    removing = undefined;
                     const ticket = ++revision;
-                    let selected = entries.find(item => item.id === action.slice(5));
+                    let selected = current.entries.find(item => item.id === action.slice(5));
                     let bytes: Uint8Array | undefined;
                     let name = "", mime = "";
                     if (action === "pick") {
@@ -478,6 +562,18 @@ async function openShelf(kind: Kind) {
                     if (!decoded.length || ticket !== revision) return;
                     if (mime) selected = await addDataUrl(dataUrl(bytes, mime), kind, "original", settings.store.librarySize, name) ?? undefined;
                     if (!selected || ticket !== revision) return;
+                    if (action.startsWith("edit:")) {
+                        const id = selected.id;
+                        await queued(async () => {
+                            const stored = await readIndex();
+                            const picked = stored.find(item => item.id === id);
+                            if (!picked) return;
+                            picked.used = Date.now();
+                            await writeIndex(byRecency(stored));
+                        });
+                        if (ticket !== revision) return;
+                    }
+                    if (action === "pick") search = "";
                     entry = selected;
                     frames = decoded;
                     const saved = settings.store.rememberCrop ? entry.crop : undefined;
@@ -514,7 +610,7 @@ async function openShelf(kind: Kind) {
                             await writeIndex(stored);
                         });
                         modal.close();
-                        handleCapturedImage(dataUrl(bytes, animated ? "image/gif" : "image/png"), kind, false);
+                        if (entry.group === "original") handleCapturedImage(dataUrl(bytes, animated ? "image/gif" : "image/png"), kind, false, entry);
                     } finally {
                         saving = false;
                     }

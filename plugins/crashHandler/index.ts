@@ -1,3 +1,4 @@
+import { del } from "@api/DataStore";
 import { showNotification } from "@api/Notifications";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
@@ -29,6 +30,9 @@ definePlugin({
     settings,
 
     gateway: {
+        "equicord:ui-crash"() {
+            void del("KeepCurrentChannel_previousData");
+        },
         "equicord:modal-failed"({ owner }: { owner: string; }) {
             if (!settings.store.attemptToPreventCrashes || recovering.has(owner)) return;
             recovering.add(owner);
@@ -36,6 +40,7 @@ definePlugin({
             const home = settings.store.attemptToNavigateToHome && openExternal;
             showNotification({
                 title: owner,
+                noPersist: true,
                 body: "The dialog closed because an action failed." + (home ? " Click to open Discord Home." : ""),
                 onClick: home ? () => home("discord://-/channels/@me") : undefined,
             });

@@ -394,9 +394,8 @@ fn folder_tile(
             drag.is_some_and(|(_, to)| to == index),
         )
     };
-    g.attach_right_click_owned(item, &index.to_string(), |key, _| {
-        GESTURE.with_borrow_mut(|state| state.menu = key.parse().ok());
-        super::expression_picker::refresh_folders();
+    g.attach_right_click_owned(item, &format!("manage-{action}"), |id, _| {
+        super::expression_picker::collection_action(id);
     })
 }
 
@@ -872,6 +871,11 @@ fn content(g: &Gpui, data: &Value, viewport_height: f32) -> Div {
         }
     };
     panel = g.child(panel, body);
+    if !matches!(mode, "home" | "results")
+        && let Some(suggestions) = suggestion_row(g, data)
+    {
+        panel = g.child(panel, suggestions);
+    }
     if open {
         let menu = g.style(provider_menu(g, &chosen), |s| {
             s.put(s.layout.position, 1u8);

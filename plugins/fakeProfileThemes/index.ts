@@ -80,18 +80,36 @@ const settings = definePluginSettings({
     },
 });
 
-let primaryColor = 0x5865f2;
-let accentColor = 0xeb459e;
+let primaryColor = 0;
+let accentColor = 0;
 let loadedSelf = false;
+let pickerRevision = 0;
 
-function loadSelfColorsFromCache(): void {
-    if (loadedSelf) return;
+async function loadSelfColors(refresh: boolean): Promise<void> {
+    if (loadedSelf && !refresh) return;
     const me = UserStore.getCurrentUser();
     if (!me?.id) return;
-    const cached = resolveCachedProfile(me.id);
-    if (cached?.themeColors) {
-        [primaryColor, accentColor] = cached.themeColors;
-        loadedSelf = true;
+    loadedSelf = true;
+    const cached = refresh ? null : resolveCachedProfile(me.id);
+    if (cached) {
+        if (cached.themeColors) [primaryColor, accentColor] = cached.themeColors;
+        return;
+    }
+    const revision = ++pickerRevision;
+    try {
+        const res = await RestAPI.get<Record<string, any>>({ url: `/users/${me.id}/profile` });
+        if (revision !== pickerRevision || UserStore.getCurrentUser()?.id !== me.id) return;
+        const entry = profileTheme(res.body);
+        profileCache.set(me.id, entry);
+        if (!entry.themeColors) {
+            if (refresh) showToast?.("No 3y3 theme colors found in your bio.", "info");
+            return;
+        }
+        [primaryColor, accentColor] = entry.themeColors;
+        equicord.refreshSettingsTab();
+        if (refresh) showToast?.("Loaded 3y3 colors from your bio.", "success");
+    } catch {
+        if (refresh && revision === pickerRevision) showToast?.("Could not load your profile.", "critical");
     }
 }
 
@@ -104,7 +122,7 @@ definePlugin({
     settings,
 
     settingsAboutComponent() {
-        loadSelfColorsFromCache();
+        void loadSelfColors(false);
         return {
             type: "stack",
             gap: 8,
@@ -122,8 +140,8 @@ definePlugin({
                     gap: 12,
                     align: "center",
                     children: [
-                        { type: "color", id: "fpt-primary", value: toHex(primaryColor), placeholder: "#5865f2", action: "primary" },
-                        { type: "color", id: "fpt-accent", value: toHex(accentColor), placeholder: "#eb459e", action: "accent" },
+                        { type: "color", id: "fpt-primary", value: toHex(primaryColor), placeholder: "#000000", action: "primary" },
+                        { type: "color", id: "fpt-accent", value: toHex(accentColor), placeholder: "#000000", action: "accent" },
                     ],
                 },
                 {
@@ -152,6 +170,7 @@ definePlugin({
             const parsed = parseHex(value);
             if (parsed !== null) {
                 primaryColor = parsed;
+                pickerRevision++;
                 loadedSelf = true;
                 equicord.refreshSettingsTab();
             }
@@ -159,6 +178,7 @@ definePlugin({
             const parsed = parseHex(value);
             if (parsed !== null) {
                 accentColor = parsed;
+                pickerRevision++;
                 loadedSelf = true;
                 equicord.refreshSettingsTab();
             }
@@ -167,22 +187,7 @@ definePlugin({
                 showToast?.("Copied 3y3 to clipboard!", "success");
             }
         } else if (action === "load") {
-            const me = UserStore.getCurrentUser();
-            if (!me?.id) return;
-            void RestAPI.get<Record<string, any>>({ url: `/users/${me.id}/profile` }).then(res => {
-                if (UserStore.getCurrentUser()?.id !== me.id) return;
-                const entry = profileTheme(res.body);
-                profileCache.set(me.id, entry);
-                const decoded = entry.themeColors;
-                if (!decoded) {
-                    showToast?.("No 3y3 theme colors found in your bio.", "info");
-                    return;
-                }
-                [primaryColor, accentColor] = decoded;
-                loadedSelf = true;
-                equicord.refreshSettingsTab();
-                showToast?.("Loaded 3y3 colors from your bio.", "success");
-            }).catch(() => showToast?.("Could not load your profile.", "critical"));
+            void loadSelfColors(true);
         }
     },
 
@@ -245,10 +250,11 @@ definePlugin({
 
     gatewayBefore: {
         READY(data: Record<string, any>) {
+            pickerRevision++;
             profileCache.clear();
             loadedSelf = false;
-            primaryColor = 0x5865f2;
-            accentColor = 0xeb459e;
+            primaryColor = 0;
+            accentColor = 0;
             let changed = applyDecodedToUser(data?.user);
             if (Array.isArray(data?.users)) {
                 for (const u of data.users) {
@@ -263,7 +269,10 @@ definePlugin({
     },
 
     stop() {
+        pickerRevision++;
         profileCache.clear();
         loadedSelf = false;
+        primaryColor = 0;
+        accentColor = 0;
     },
 });

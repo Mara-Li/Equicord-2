@@ -40,11 +40,8 @@ function openingPosition(): string {
 
 function updateButtonState(): void {
     if (!removeBtn) return;
-    const active = settings.store.channelOpenScrollMode !== "default";
     updateChatBarButton(BUTTON_ID, {
         tooltip: openingPosition(),
-        active,
-        color: active ? "brand" : "default",
     });
 }
 
@@ -58,14 +55,11 @@ function syncButton(): void {
         updateButtonState();
         return;
     }
-    const active = settings.store.channelOpenScrollMode !== "default";
     removeBtn = addChatBarButton(BUTTON_ID, {
         chat: "any",
         icon: "icons/Clock.svg",
         tooltip: openingPosition(),
         label: "Channel Opening Position",
-        active,
-        color: active ? "brand" : "default",
         onClick() {
             openChatBarButtonMenu(BUTTON_ID, () => SCROLL_MODES.map(({ label, value }) => ({
                 id: value, label, checked: settings.store.channelOpenScrollMode === value,
@@ -178,10 +172,15 @@ definePlugin({
 
     onBeforeRestRequest(request) {
         if (settings.store.useDiscordMessageCount || request.method !== "GET") return;
-        if (!/^\/channels\/\d+\/messages\?/.test(request.url)) return;
-        const count = Number(settings.store.messageCount);
-        if (!Number.isInteger(count) || count < 30 || count > 100) return;
-        request.url = request.url.replace(/([?&]limit=)\d+(?=&|$)/, (_, prefix) => prefix + count);
+        const [path, query] = request.url.split("?", 2);
+        if (!/^\/channels\/\d+\/messages$/.test(path)) return;
+        const value = Number(settings.store.messageCount);
+        const count = Number.isFinite(value) ? Math.max(30, Math.min(100, Math.round(value))) : 50;
+        const params = new URLSearchParams(query);
+        const limit = params.get("limit");
+        if (limit !== null && (!/^\d+$/.test(limit) || Number(limit) <= 1)) return;
+        params.set("limit", String(count));
+        request.url = path + "?" + params;
     },
 
     start() {

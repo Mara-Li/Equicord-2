@@ -8,35 +8,11 @@ import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
-let running = false;
 let selfId: string | null = null;
 let currentVoiceChannel: string | null = null;
 let selfDeaf = false;
-let lastFiredChannel: string | null = null;
-let lastFiredAt = 0;
-let disconnectInFlight = false;
-let disconnectTimer: number | null = null;
-
-function playConfiguredExitSound(channelId: string): Promise<void> {
-    const soundId = settings.store.soundId.trim();
-    const guildId = settings.store.soundGuildId.trim();
-    if (!guildId || !soundId || selfDeaf) return Promise.resolve();
-
-    const now = Date.now();
-    if (lastFiredChannel === channelId && now - lastFiredAt < 2000) return Promise.resolve();
-    lastFiredChannel = channelId;
-    lastFiredAt = now;
-
-    return RestAPI.post({
-        url: `/channels/${channelId}/send-soundboard-sound`,
-        body: { sound_id: soundId, source_guild_id: guildId },
-    }).then(
-        () => undefined,
-        () => {
-            showToast?.("Oops! Something went wrong.", "critical");
-        },
-    );
-}
+let serverDeaf = false;
+let disconnect: { sent: boolean; } | undefined;
 
 function previewExitSound(): void {
     const id = settings.store.soundId.trim();
@@ -296,63 +272,47 @@ definePlugin({
     },
 
     start() {
-        running = true;
         const me = UserStore.getCurrentUser();
         if (typeof me?.id === "string") {
             selfId = me.id;
             const vs = VoiceStateStore.getVoiceStateForUser(selfId);
             currentVoiceChannel = typeof vs?.channel_id === "string" ? vs.channel_id : null;
-            selfDeaf = Boolean(vs?.self_deaf || vs?.deaf);
+            selfDeaf = Boolean(vs?.self_deaf);
+            serverDeaf = Boolean(vs?.deaf);
         }
     },
 
     stop() {
-        running = false;
-        if (disconnectTimer !== null) {
-            clearTimeout(disconnectTimer);
-            disconnectTimer = null;
-        }
+        disconnect = undefined;
         selfId = null;
         currentVoiceChannel = null;
         selfDeaf = false;
-        lastFiredChannel = null;
-        lastFiredAt = 0;
-        disconnectInFlight = false;
+        serverDeaf = false;
     },
 
     gatewaySendBefore: {
         VOICE_STATE_UPDATE(data: Record<string, any>) {
-            const leaving = data && data.channel_id == null;
-            if (!leaving) {
+            if (data?.channel_id !== null) {
+                if (data?.channel_id && data.channel_id !== currentVoiceChannel) disconnect = undefined;
                 if (typeof data?.self_deaf === "boolean") selfDeaf = data.self_deaf;
                 return;
             }
-            if (disconnectInFlight) return false;
+            if (disconnect) return disconnect.sent ? undefined : false;
             const soundId = settings.store.soundId.trim();
-            if (!soundId || !settings.store.soundGuildId.trim() || !currentVoiceChannel || selfDeaf || data.self_deaf) {
-                return;
-            }
-            // Hold the op 4 disconnect until the soundboard POST completes (204) while still connected!
-            disconnectInFlight = true;
-            const leavingChannel = currentVoiceChannel;
-            const leavingUser = selfId;
+            const guildId = settings.store.soundGuildId.trim();
+            if (!soundId || !guildId || !currentVoiceChannel || selfDeaf || serverDeaf || data.self_deaf) return;
+            const pending = { sent: false };
+            disconnect = pending;
             const deferredPayload = { ...data };
-            void playConfiguredExitSound(leavingChannel).finally(() => {
-                if (!running) {
-                    disconnectInFlight = false;
-                    return;
-                }
-                if (disconnectTimer !== null) {
-                    clearTimeout(disconnectTimer);
-                }
-                disconnectTimer = setTimeout(() => {
-                    disconnectTimer = null;
-                    disconnectInFlight = false;
-                    if (!running || currentVoiceChannel !== leavingChannel || selfId !== leavingUser) return;
-                    try {
-                        sendGatewayPayload(4, deferredPayload);
-                    } catch {}
-                }, 150);
+            void RestAPI.post({
+                url: `/channels/${currentVoiceChannel}/send-soundboard-sound`,
+                body: { sound_id: soundId, source_guild_id: guildId },
+            }).catch(() => {
+                if (disconnect === pending) showToast?.("Oops! Something went wrong.", "critical");
+            }).finally(() => {
+                if (disconnect !== pending) return;
+                pending.sent = true;
+                sendGatewayPayload(4, deferredPayload);
             });
             return false;
         },
@@ -360,11 +320,13 @@ definePlugin({
 
     gateway: {
         READY(data: { user?: { id?: string; }; }) {
+            disconnect = undefined;
             if (typeof data?.user?.id === "string") {
                 selfId = data.user.id;
                 const vs = VoiceStateStore.getVoiceStateForUser(selfId);
                 currentVoiceChannel = typeof vs?.channel_id === "string" ? vs.channel_id : null;
-                selfDeaf = Boolean(vs?.self_deaf || vs?.deaf);
+                selfDeaf = Boolean(vs?.self_deaf);
+                serverDeaf = Boolean(vs?.deaf);
             }
         },
         VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null; self_deaf?: boolean; deaf?: boolean; }) {
@@ -373,13 +335,11 @@ definePlugin({
                 if (typeof me?.id === "string") selfId = me.id;
             }
             if (!selfId || vs?.user_id !== selfId) return;
-            const prevChannel = currentVoiceChannel;
             const nextChannel = typeof vs.channel_id === "string" ? vs.channel_id : null;
+            if (currentVoiceChannel !== nextChannel) disconnect = undefined;
             currentVoiceChannel = nextChannel;
-            if (prevChannel && !nextChannel && !disconnectInFlight && !vs.self_deaf && !vs.deaf) {
-                void playConfiguredExitSound(prevChannel);
-            }
-            selfDeaf = Boolean(vs.self_deaf || vs.deaf);
+            selfDeaf = Boolean(vs.self_deaf);
+            serverDeaf = Boolean(vs.deaf);
         },
     },
 });

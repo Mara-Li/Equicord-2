@@ -1,9 +1,9 @@
+use std::cell::Cell;
 use std::ffi::c_void;
 #[cfg(target_arch = "x86_64")]
-use std::sync::atomic::{AtomicU8, AtomicU64};
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(target_arch = "x86_64")]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use super::locate::functions_referencing;
 #[cfg(any(test, target_arch = "x86_64"))]
@@ -19,10 +19,6 @@ static PLATFORM_OPEN_URL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static DISPATCH_EVENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
 static OPEN_URL_TRAMP: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
-static LAST_MIDDLE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_arch = "x86_64")]
-static MIDDLE_OUTSIDE_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static HELD_BUTTONS: AtomicU8 = AtomicU8::new(0);
 
@@ -206,28 +202,32 @@ fn entries(image: &Image) -> Result<(usize, OpenUrl), String> {
     Ok((dispatch_event, open_url))
 }
 
-#[cfg(target_arch = "x86_64")]
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+thread_local! {
+    static MIDDLE_DISPATCH: Cell<bool> = const { Cell::new(false) };
+    static LAST_MIDDLE_UP: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub(super) struct MouseDispatch(bool);
+
+impl MouseDispatch {
+    pub(super) fn new(middle: bool, released: bool) -> Self {
+        if middle && released {
+            LAST_MIDDLE_UP.set(Some(Instant::now()));
+        }
+        Self(MIDDLE_DISPATCH.replace(middle))
+    }
+}
+
+impl Drop for MouseDispatch {
+    fn drop(&mut self) {
+        MIDDLE_DISPATCH.set(self.0);
+    }
 }
 
 fn is_media_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    if lower.contains("cdn.discordapp.com/")
-        || lower.contains("media.discordapp.net/")
-        || lower.contains("images-ext-")
-        || lower.contains("tenor.com/")
-        || lower.contains("giphy.com/")
-    {
-        return true;
-    }
-    let path = lower.split(['?', '#']).next().unwrap_or("");
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
     [
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg", ".mp4", ".webm", ".mov", ".m4v", ".mp3",
-        ".ogg", ".wav", ".flac",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg", ".mp4", ".webm", ".mov", ".m4v",
     ]
     .iter()
     .any(|ext| path.ends_with(ext))
@@ -244,57 +244,38 @@ fn blocks_paste(scope: &str, outside_input: bool, elapsed: u64, threshold: u64) 
     elapsed < threshold && (scope == "always" || (scope == "focus" && outside_input))
 }
 
-pub(crate) fn should_block_paste() -> bool {
+pub(crate) fn should_block_editor_paste() -> bool {
     if !settings_model::get_or("plugins.MiddleClickTweaks.enabled", false) {
         return false;
     }
-    #[cfg(target_os = "macos")]
-    let (elapsed, outside) = (crate::patches::macos_appkit::ms_since_middle_click(), false);
-    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
-    let (elapsed, outside) = (
-        now_ms().saturating_sub(LAST_MIDDLE_CLICK_MS.load(Ordering::Acquire)),
-        MIDDLE_OUTSIDE_INPUT.load(Ordering::Relaxed),
-    );
-    #[cfg(not(any(target_arch = "x86_64", target_os = "macos")))]
-    let (elapsed, outside) = (u64::MAX, false);
+    let Some(last) = LAST_MIDDLE_UP.get() else {
+        return false;
+    };
     let scope = settings_model::value("plugins.MiddleClickTweaks.pasteScope");
     blocks_paste(
         scope.as_ref().and_then(|v| v.as_str()).unwrap_or("always"),
-        outside,
-        elapsed,
+        false,
+        last.elapsed().as_millis() as u64,
         paste_threshold(),
     )
 }
 
 fn should_block_url(url_ptr: *const u8, url_len: usize) -> bool {
-    let url = if !url_ptr.is_null() && url_len > 0 && url_len <= 16_384 {
-        std::str::from_utf8(unsafe { std::slice::from_raw_parts(url_ptr, url_len) }).unwrap_or("")
-    } else {
-        ""
+    if !MIDDLE_DISPATCH.get() || !settings_model::get_or("plugins.MiddleClickTweaks.enabled", false) {
+        return false;
+    }
+    if url_ptr.is_null() || url_len == 0 || url_len > 16_384 {
+        return false;
+    }
+    let Ok(url) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(url_ptr, url_len) }) else {
+        return false;
     };
-    if !settings_model::get_or("plugins.MiddleClickTweaks.enabled", false) {
+    if url == "#" {
         return false;
     }
     let scope = settings_model::value("plugins.MiddleClickTweaks.openScope")
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "none".to_owned());
-    if scope == "none" {
-        return false;
-    }
-    let threshold = paste_threshold();
-    #[cfg(target_os = "macos")]
-    if crate::patches::macos_appkit::ms_since_middle_click() > threshold {
-        return false;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if now_ms().saturating_sub(LAST_MIDDLE_CLICK_MS.load(Ordering::Acquire)) > threshold {
-        return false;
-    }
-    #[cfg(not(any(target_os = "macos", target_arch = "x86_64")))]
-    {
-        let _ = threshold;
-        return false;
-    }
     match scope.as_str() {
         "both" => true,
         "media" => is_media_url(url),
@@ -609,22 +590,17 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
         crate::api::gateway::emit("equicord:wheel", &data.to_string());
     }
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: event is the PlatformInput being dispatched. Its kind is a u32 at 0, and a
-    // mouse_down or mouse_up keeps its button at BUTTON.
-    if matches!(kind, MOUSE_DOWN | MOUSE_UP) && unsafe { event.add(BUTTON).read() == MIDDLE } {
-        if kind == MOUSE_DOWN {
-            MIDDLE_OUTSIDE_INPUT.store(text_input_focused() == Some(false), Ordering::Relaxed);
-        }
-        LAST_MIDDLE_CLICK_MS.store(now_ms(), Ordering::Release);
-    }
+    // SAFETY: a mouse_down or mouse_up keeps its button at BUTTON.
+    let mouse_button = matches!(kind, MOUSE_DOWN | MOUSE_UP).then(|| unsafe { event.add(BUTTON).read() });
     #[cfg(target_arch = "x86_64")]
-    if matches!(kind, MOUSE_DOWN | MOUSE_UP) {
+    let _dispatch = MouseDispatch::new(mouse_button == Some(MIDDLE), kind == MOUSE_UP);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(button) = mouse_button {
         use crate::api::gateway::{self, Verdict};
 
         // Phoenix's buttons are back 0, forward 1, left 2, right 3, middle 4, the DOM's left 0, middle 1, right 2,
         // back 3, forward 4.
-        // SAFETY: a mouse_down or mouse_up keeps its button at BUTTON.
-        let button = usize::from(unsafe { event.add(BUTTON).read() }.min(4));
+        let button = usize::from(button.min(4));
         let bit = [8, 16, 1, 2, 4][button];
         if kind == MOUSE_DOWN {
             HELD_BUTTONS.fetch_or(bit, Ordering::AcqRel);
@@ -668,7 +644,13 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
             return crate::components::gpui::release_user_area_drag(window, || original(window, event, cx));
         }
     }
-    original(window, event, cx)
+    let result = original(window, event, cx);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    // SAFETY: dispatch still owns the live Window and App after the event returns.
+    unsafe {
+        super::instant_screenshare::dispatch(window, cx)
+    };
+    result
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -895,6 +877,52 @@ mod tests {
         assert_eq!(numpad_code("7", |key| matches!(key, 0x37 | 0x67)), None);
         assert_eq!(numpad_code("7", |_| false), None);
         assert_eq!(numpad_code("*", |key| key == 0x6a).as_deref(), Some("NumpadMultiply"));
+    }
+
+    #[test]
+    fn middle_click_scopes_url_opens_to_dispatch_and_times_paste_from_release() {
+        let keys = [
+            "plugins.MiddleClickTweaks.enabled",
+            "plugins.MiddleClickTweaks.openScope",
+            "plugins.MiddleClickTweaks.pasteScope",
+            "plugins.MiddleClickTweaks.pasteThreshold",
+        ];
+        let previous = keys.map(settings_model::value);
+        settings_model::set(keys[0], true);
+        settings_model::put(keys[1], serde_json::json!("media"));
+        settings_model::put(keys[2], serde_json::json!("always"));
+        settings_model::put(keys[3], serde_json::json!(60000));
+        let blocked = |url: &str| should_block_url(url.as_ptr(), url.len());
+        let image = "https://cdn.discordapp.com/attachments/1/photo.PNG?size=512";
+        LAST_MIDDLE_UP.set(None);
+        {
+            let _press = MouseDispatch::new(true, false);
+            assert!(!should_block_editor_paste());
+            assert!(blocked(image));
+            assert!(!blocked("https://cdn.discordapp.com/attachments/1/file.txt"));
+            assert!(!blocked("https://example.org/?redirect=cdn.discordapp.com/photo.png"));
+            assert!(!blocked("https://example.org/song.mp3"));
+        }
+        {
+            let _release = MouseDispatch::new(true, true);
+            assert!(should_block_editor_paste());
+            settings_model::put(keys[2], serde_json::json!("focus"));
+            assert!(!should_block_editor_paste());
+            {
+                let _other = MouseDispatch::new(false, true);
+                assert!(!blocked(image));
+            }
+            assert!(blocked(image));
+            settings_model::put(keys[1], serde_json::json!("links"));
+            assert!(blocked("https://example.org"));
+            assert!(!blocked("#"));
+            assert!(!blocked(image));
+        }
+        assert!(!blocked("https://example.org"));
+        LAST_MIDDLE_UP.set(None);
+        for (key, value) in keys.into_iter().zip(previous) {
+            settings_model::write_quiet(key, value);
+        }
     }
 
     #[test]

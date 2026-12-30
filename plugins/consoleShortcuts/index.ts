@@ -13,6 +13,14 @@ function selectedChannel() {
 
 function buildShortcuts(): Record<string, { value?: any; getter?: () => any; }> {
     return {
+        ...Object.fromEntries(Object.entries(Stores).map(([name, value]) => [name, { value }])),
+        preEnable: { value(plugin: string) {
+            if (!plugin || plugin.includes(".") || plugin === "favorites") throw new TypeError("Expected a plugin name");
+            const settings = equicord.Settings.plugins[plugin];
+            if (settings) settings.enabled = true;
+            else equicord.Settings.plugins[plugin] = { enabled: true };
+            return true;
+        } },
         me: { getter: () => UserStore.getCurrentUser() },
         meId: { getter: () => UserStore.getCurrentUser()?.id },
         channelId: { getter: SelectedChannelStore.getChannelId },
@@ -37,6 +45,8 @@ function buildShortcuts(): Record<string, { value?: any; getter?: () => any; }> 
         restart: { value: relaunch },
         RestAPI: { value: equicord.RestAPI },
         Api: { value: equicord },
+        PluginsApi: { value: equicord.PluginManager },
+        plugins: { value: equicord.PluginManager.plugins },
         UI: { value: equicord.ui },
         Gateway: { value: equicord.gateway },
         DataStore: { value: equicord.dataStore },

@@ -15,8 +15,11 @@ let previous: PreviousChannel | undefined;
 let account: string | undefined;
 
 function restore() {
-    if (!pending?.channelId || !ChannelStore.getChannel(pending.channelId)) return;
-    if (openChannel?.(pending.channelId, pending.guildId)) pending = undefined;
+    if (!pending?.channelId) return;
+    const channel = ChannelStore.getChannel(pending.channelId);
+    if (!channel) return;
+    const guildId = channel.guild_id ?? (pending.guildId?.startsWith("@") ? null : pending.guildId);
+    if (openChannel?.(pending.channelId, guildId)) pending = undefined;
 }
 
 function save(data: PreviousChannel) {
@@ -42,7 +45,7 @@ definePlugin({
             restore();
         },
         GUILD_CREATE({ id }) {
-            if (pending?.guildId === id) restore();
+            if (pending?.guildId === id || pending?.guildId === "@favorites") restore();
         },
         CHANNEL_CREATE({ id }) {
             if (pending?.channelId === id) restore();

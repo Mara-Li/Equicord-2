@@ -71,9 +71,12 @@ export function addMentionAccessory(owner: "MentionAvatars" | "RoleColorEverywhe
         const users = Array.isArray(message.mentions) ? message.mentions : [];
         const seen = new Set<string>();
         const children: Equicord.UiNode[] = [];
-        for (const match of text.replace(/\|\|[\s\S]*?(?:\|\||$)|`{3}[\s\S]*?(?:`{3}|$)|`[^`\n]*`/g, "").matchAll(/<@([!&]?)(\d{1,20})>/g)) {
-            const [, kind, id] = match;
-            if (match.input[match.index - 1] === "\\" || seen.has(id)) continue;
+        const names = Settings.plugins.ShowMeYourName;
+        const hideAt = (avatars && Settings.plugins.MentionAvatars?.showAtSymbol === false)
+            || (names?.hideDefaultAtSign && names.mentions !== false && isPluginEnabled("ShowMeYourName"));
+        const tokens = /\\.|\|\|[\s\S]*?(?:\|\||$)|`{3}[\s\S]*?(?:`{3}|$)|``[^\n]*?``|`[^`\n]*`|<@([!&]?)(\d{1,20})>/g;
+        for (const [, kind, id] of text.matchAll(tokens)) {
+            if (!id || seen.has(id)) continue;
             seen.add(id);
             const role = kind === "&";
             const mention = role ? undefined : users.find(user => user?.id === id);
@@ -93,7 +96,7 @@ export function addMentionAccessory(owner: "MentionAvatars" | "RoleColorEverywhe
             const { name, url } = role
                 ? { name: top?.name || id, url: top?.icon && `https://cdn.discordapp.com/role-icons/${id}/${top.icon}.webp?size=24&quality=lossless` }
                 : avatarUrlFor(id, user, guildId);
-            const prefix = !avatars || role || Settings.plugins.MentionAvatars?.showAtSymbol !== false ? "@" : "";
+            const prefix = role || !hideAt ? "@" : "";
             const parts: Equicord.UiNode[] = [];
             if (avatars) {
                 parts.push(url ? { type: "avatar", userId: role ? undefined : id, src: url, name, size: 16 }

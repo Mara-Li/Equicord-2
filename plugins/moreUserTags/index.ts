@@ -181,6 +181,17 @@ definePlugin({
     authors: [Devs.Cyn, Devs.TheSun, Devs.RyanCaoDev, Devs.LordElias, Devs.AutumnVN, EquicordDevs.Hen, EquicordDevs.meowabyte],
     settings,
     start: updateAppTag,
+    gateway: {
+        GUILD_ROLE_CREATE: refreshTags,
+        GUILD_ROLE_UPDATE: refreshTags,
+        GUILD_ROLE_DELETE: refreshTags,
+        GUILD_UPDATE(data) {
+            if (data.owner_id) refreshTags();
+        },
+        CHANNEL_UPDATE(data) {
+            if (data.permission_overwrites) refreshTags();
+        },
+    },
     stop() {
         removeStyle?.();
         removeStyle = undefined;

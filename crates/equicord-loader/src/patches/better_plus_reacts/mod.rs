@@ -4,11 +4,16 @@ use std::sync::OnceLock;
 use crate::plugins::natives;
 use crate::utils::image::Image;
 
-const ENTRY: usize = 48;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod autocomplete;
+
+pub(super) const ENTRY: usize = 48;
 static EMOJI: OnceLock<Emoji> = OnceLock::new();
 
 #[derive(Default)]
 struct Emoji {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    entries: HashMap<usize, String>,
     by_name: HashMap<String, String>,
     by_char: HashMap<String, String>,
 }
@@ -47,15 +52,22 @@ fn text(image: &Image, at: usize) -> Option<&str> {
     std::str::from_utf8(image.read(ptr, len)?).ok()
 }
 
-fn locate(image: &Image) -> Result<(usize, Emoji), String> {
+pub(super) fn table_start(image: &Image) -> Result<usize, String> {
     let mut candidates = image.literal_slice_refs("😀".as_bytes());
     candidates.retain(|&at| text(image, at + ENTRY) == Some("😃") && text(image, at + 2 * ENTRY) == Some("😄"));
     let [start] = candidates[..] else {
         return Err(format!("expected one emoji table, found {}", candidates.len()));
     };
+    Ok(start)
+}
+
+fn locate(image: &Image) -> Result<(usize, Emoji), String> {
+    let start = table_start(image)?;
     let mut table = Emoji::default();
     for at in (start..).step_by(ENTRY).take(8192) {
         let Some(emoji) = text(image, at) else { break };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        table.entries.insert(at, emoji.to_owned());
         let Some(aliases) = image.read_uint(at + 16, 8) else {
             break;
         };
@@ -83,6 +95,13 @@ fn locate(image: &Image) -> Result<(usize, Emoji), String> {
     Err(format!("incomplete emoji table after {} names", table.by_name.len()))
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn unicode(entry: usize) -> Option<(&'static str, &'static str)> {
+    let table = EMOJI.get()?;
+    let emoji = table.entries.get(&entry)?;
+    Some((emoji, table.by_char.get(emoji)?))
+}
+
 pub fn install(image: &Image) -> String {
     let (start, table) = match locate(image) {
         Ok(found) => found,
@@ -90,6 +109,10 @@ pub fn install(image: &Image) -> String {
     };
     let count = table.by_name.len();
     let _ = EMOJI.set(table);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Err(err) = autocomplete::install(image) {
+        crate::log(&format!("BetterPlusReacts: {err}"));
+    }
     natives::register("emojiForShortcode", |args| {
         let emoji = args[0].as_str().and_then(|name| EMOJI.get()?.by_name.get(name));
         Ok(serde_json::json!(emoji))

@@ -74,10 +74,15 @@ function makeTitle(channel: Record<string, any> | undefined, message: Record<str
     const username = getDisplayName(guildId, message.author, message.member);
 
     let title = username;
-    if (message.type === MESSAGE_TYPE_REPLY && message.referenced_message?.author) {
-        const refAuthor = message.referenced_message.author;
-        const replyUsername = getDisplayName(guildId, refAuthor, message.referenced_message.member);
-        title = `${username} replying to ${replyUsername}`;
+    if (message.type === MESSAGE_TYPE_REPLY) {
+        const ref = message.message_reference;
+        const target = message.referenced_message === undefined && ref?.message_id
+            ? MessageStore.getMessage(ref.channel_id ?? message.channel_id, ref.message_id)
+            : message.referenced_message;
+        if (target?.author) {
+            const replyUsername = getDisplayName(guildId, target.author, target.member);
+            title = `${username} replying to ${replyUsername}`;
+        }
     }
 
     if (channel?.type !== CHANNEL_DM && (channel || guildId)) {

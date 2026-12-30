@@ -68,7 +68,12 @@ function recordMessage(msg: Record<string, any>): void {
         recordMember(guildId, userId, msg?.member?.roles);
     }
     const ref = msg?.referenced_message;
-    if (ref) cacheMessage(ref.id, ref.author?.id, ref.guild_id ?? guildId);
+    if (!ref) return;
+    const refGuild = ref.guild_id ?? guildId;
+    const refAuthor = ref.author?.id;
+    cacheMessage(ref.id, refAuthor, refGuild);
+    if (refGuild && refAuthor && !memberRoles.has(`${refGuild}:${refAuthor}`))
+        recordMember(refGuild, refAuthor, ref.member?.roles);
 }
 
 function recordMember(guildId: string, userId: string, roles: unknown): void {
@@ -159,6 +164,13 @@ definePlugin({
         },
         GUILD_MEMBERS_CHUNK(chunk: { guild_id?: string; members?: unknown }) {
             recordGuildMembers(chunk?.guild_id, chunk?.members);
+        },
+        GUILD_ROLE_DELETE({ guild_id, role_id }: { guild_id: string; role_id: string }) {
+            if (!guild_id || !role_id) return;
+            for (const [key, roles] of memberRoles) {
+                if (key.startsWith(guild_id + ":") && roles.includes(role_id))
+                    memberRoles.set(key, roles.filter(id => id !== role_id));
+            }
         },
         GUILD_MEMBER_LIST_UPDATE(update: { guild_id?: string; ops?: any[] }) {
             if (typeof update?.guild_id !== "string" || !Array.isArray(update?.ops)) return;

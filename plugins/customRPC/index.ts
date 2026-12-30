@@ -75,7 +75,7 @@ const ShowCurrentGame = getUserSettingLazy<boolean>("status", "showCurrentGame")
 let startTimestamp = Date.now();
 let loopInterval: number | undefined;
 let loopAnchor = 0;
-let lastInjectedSignature: { name: string; appId: string; type: number } | null = null;
+let lastInjected: Record<string, any> | null = null;
 const fieldErrors: Record<string, string> = {};
 let active = false;
 
@@ -298,25 +298,16 @@ function buildActivity(profile: RpcProfile | undefined): Record<string, any> | n
 }
 
 function isPreviousCustomActivity(a: any): boolean {
-    if (!a || typeof a !== "object") return false;
-    if (a.id === "equicord-custom-rpc") return true;
-    if (!lastInjectedSignature) return false;
-    return (
-        a.name === lastInjectedSignature.name &&
-        a.type === lastInjectedSignature.type &&
-        String(a.application_id ?? "0") === lastInjectedSignature.appId
-    );
+    return a?.id === "equicord-custom-rpc" || (lastInjected !== null && isSameActivity(a, lastInjected));
 }
 
 function pushPresence(disable = !settings.store.enablePresence): void {
     const act = disable ? null : buildActivity(getActiveProfile());
-    if (!act && !lastInjectedSignature) return;
+    if (!act && !lastInjected) return;
     const st = PresenceStore.getStatus();
     const existing = Array.isArray(st?.activities) ? st.activities.filter(a => !isPreviousCustomActivity(a)) : [];
-    lastInjectedSignature = act
-        ? { name: act.name, appId: String(act.application_id ?? "0"), type: act.type }
-        : null;
-    const activities = act ? [...existing, act] : existing;
+    lastInjected = act && !existing.some(a => isSameActivity(a, act)) ? act : null;
+    const activities = lastInjected ? [...existing, lastInjected] : existing;
     try {
         sendGatewayPayload(3, {
             status: st?.status || "online",
@@ -358,13 +349,16 @@ function isSameActivity(a: any, b: Record<string, any>): boolean {
         a.type === b.type &&
         String(a.application_id ?? "0") === String(b.application_id ?? "0") &&
         (a.details ?? undefined) === (b.details ?? undefined) &&
+        (a.details_url ?? undefined) === (b.details_url ?? undefined) &&
         (a.state ?? undefined) === (b.state ?? undefined) &&
+        (a.state_url ?? undefined) === (b.state_url ?? undefined) &&
         (a.url ?? undefined) === (b.url ?? undefined) &&
-        JSON.stringify(a.assets ?? null) === JSON.stringify(b.assets ?? null) &&
+        ["large_image", "large_text", "large_url", "small_image", "small_text", "small_url"]
+            .every(key => (a.assets?.[key] ?? undefined) === (b.assets?.[key] ?? undefined)) &&
         JSON.stringify(a.buttons ?? null) === JSON.stringify(b.buttons ?? null) &&
         JSON.stringify(a.metadata?.button_urls ?? null) === JSON.stringify(b.metadata?.button_urls ?? null) &&
         JSON.stringify(a.party ?? null) === JSON.stringify(b.party ?? null) &&
-        JSON.stringify(a.timestamps ?? null) === JSON.stringify(b.timestamps ?? null)
+        a.timestamps?.start === b.timestamps?.start && a.timestamps?.end === b.timestamps?.end
     );
 }
 
@@ -650,14 +644,26 @@ definePlugin({
     },
 
     toolboxActions() {
-        const actions: Record<string, () => void> = {
-            "Show Custom RPC"() {
-                settings.store.enablePresence = !settings.store.enablePresence;
-                pushPresence();
+        const actions: Equicord.ToolboxActions = {
+            "Show Custom RPC": {
+                checked: settings.store.enablePresence,
+                action() {
+                    settings.store.enablePresence = !settings.store.enablePresence;
+                    pushPresence();
+                },
             },
         };
-        for (const profile of getProfiles()) {
-            actions[profile.label || "Unnamed profile"] = () => selectProfile(profile.id);
+        const profiles = getProfiles();
+        if (profiles.length) {
+            const selected = getActiveProfile();
+            actions["RPC profile"] = {
+                choices: profiles.map(profile => ({
+                    id: profile.id,
+                    label: profile.label || "Unnamed profile",
+                    checked: profile.id === selected?.id,
+                    action: () => selectProfile(profile.id),
+                })),
+            };
         }
         return actions;
     },
@@ -677,10 +683,10 @@ definePlugin({
     stop() {
         active = false;
         stopTimestampLoop();
-        if (lastInjectedSignature) {
+        if (lastInjected) {
             pushPresence(true);
         }
-        lastInjectedSignature = null;
+        lastInjected = null;
         for (const key of Object.keys(fieldErrors)) delete fieldErrors[key];
     },
 
@@ -717,10 +723,10 @@ definePlugin({
             const alreadyExact = list.some(a => isSameActivity(a, act));
             if (!alreadyExact) {
                 list.push(act);
-                d.activities = list;
-                lastInjectedSignature = { name: act.name, appId: String(act.application_id ?? "0"), type: act.type };
-                return d;
+                lastInjected = act;
             }
+            d.activities = list;
+            return d;
         },
     },
 });

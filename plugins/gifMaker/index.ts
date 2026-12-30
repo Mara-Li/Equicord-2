@@ -64,20 +64,22 @@ const settings = definePluginSettings({
 
 const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId, emojiId }) => {
     if (!channelId || !messageId || emojiId) return;
-    const message = MessageStore.getMessage(channelId, messageId);
+    const original = MessageStore.getMessage(channelId, messageId);
+    const message = original?.message_snapshots?.[0]?.message ?? original;
     const attachment = message?.attachments?.find((file: Record<string, string>) =>
         (!attachmentId || file.id === attachmentId) && (file.content_type
             ? /^image\/(png|jpeg|webp|gif)(?:;|$)/i.test(file.content_type)
-            : /\.(png|jpe?g|webp|gif)$/i.test(file.filename)),
+                || /^video\//i.test(file.content_type) && /\.gif(?:[?#]|$)/i.test(file.proxy_url || file.url)
+            : /\.(png|jpe?g|webp|gif)$/i.test(file.filename || (file.url || file.proxy_url || "").split(/[?#]/, 1)[0])),
     );
     let url = attachment?.proxy_url ?? attachment?.url;
     if (!url && !attachmentId) {
-        url = message?.content?.match(/\bhttps:\/\/[^\s<>]+?\.gif(?:[?#][^\s<>]*?)?(?=[.,!?)]*(?:$|[\s>]))/i)?.[0];
+        url = message?.content?.match(/\bhttps:\/\/[^\s<>]+?\.gif(?:[?#][^\s<>]*?)?(?=[.,;:!?)\]}"'»]*(?:$|[\s>]))/i)?.[0];
     }
     if (!url && !attachmentId) {
         for (const embed of message?.embeds ?? []) {
             const image = embed.image ?? embed.thumbnail;
-            url = image?.proxy_url || image?.url;
+            url = /\.gif(?:[?#]|$)/i.test(embed.url) ? embed.url : image?.proxy_url || image?.proxyURL || image?.url;
             if (url) break;
         }
     }
@@ -87,7 +89,11 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
         label: "Make GIF",
         async onClick() {
             try {
-                const response = await fetch(url);
+                const media = new URL(url);
+                if (/(^|\.)discord(app)?\.(com|net|gg)$/i.test(media.hostname)) {
+                    for (const key of ["format", "animated", "width", "height"]) media.searchParams.delete(key);
+                }
+                const response = await fetch(media.href);
                 if (!response.ok) throw new Error("Could not download the image.");
                 const frames = await decode(await response.bytes());
                 const source = frames[0];

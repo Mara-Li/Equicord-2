@@ -64,6 +64,10 @@ const settings = definePluginSettings({
         type: OptionType.CUSTOM,
         default: {} as Record<string, Category[]>,
         description: "",
+        onChange() {
+            refreshMemberListDecorators();
+            if (panelOwner) renderPins();
+        },
     },
 });
 
@@ -167,6 +171,12 @@ function categoryColor(color = DEFAULT_COLOR): string {
     return `#${color.toString(16).padStart(6, "0")}`;
 }
 
+function refreshPinnedChannel({ id }: { id: string }) {
+    if (!id || !isPinned(id)) return;
+    refreshMemberListDecorators();
+    if (panelOwner) renderPins();
+}
+
 function renderPins(): void {
     if (panelOwner !== currentUserId()) panelOwner = "";
     if (!panelOwner) {
@@ -196,7 +206,9 @@ function renderPins(): void {
         const channels = category.channels.flatMap(channelId => {
             const channel = ChannelStore.getChannel(channelId);
             if (channel?.type !== 1 && channel?.type !== 3) return [];
-            const last = String(latest.get(channelId) ?? channel.last_message_id ?? "0").padStart(20, "0");
+            const cached = String(channel.last_message_id ?? "0").padStart(20, "0");
+            const recent = latest.get(channelId) ?? "";
+            const last = recent > cached ? recent : cached;
             return [{ channelId, channel, last }];
         });
         if (settings.store.pinOrder !== PinOrder.Custom) channels.sort((a, b) => b.last.localeCompare(a.last));
@@ -450,13 +462,16 @@ definePlugin({
         },
         MESSAGE_CREATE({ guild_id, channel_id, id }) {
             if (guild_id || !channel_id || !id || !isPinned(channel_id)) return;
-            latest.set(channel_id, id);
+            const next = String(id).padStart(20, "0");
+            if (next <= (latest.get(channel_id) ?? "")) return;
+            latest.set(channel_id, next);
             if (panelOwner && settings.store.pinOrder !== PinOrder.Custom) renderPins();
         },
+        CHANNEL_CREATE: refreshPinnedChannel,
+        CHANNEL_UPDATE: refreshPinnedChannel,
         CHANNEL_DELETE({ id }) {
-            if (!id || !isPinned(id)) return;
             latest.delete(id);
-            if (panelOwner) renderPins();
+            refreshPinnedChannel({ id });
         },
     },
 });

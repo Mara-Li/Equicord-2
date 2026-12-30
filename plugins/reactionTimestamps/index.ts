@@ -14,7 +14,7 @@ interface Reaction {
     type?: number;
 }
 
-const times = new Map<string, { user: Reactor; label: string; at: number; }>();
+const times = new Map<string, { target: string; user: Reactor; label: string; at: number; }>();
 let panel: Equicord.CustomModalHandle | undefined;
 let selected = "";
 
@@ -89,6 +89,7 @@ definePlugin({
             if (times.has(id)) return;
             const user = event.member?.user;
             times.set(id, {
+                target: prefix(event),
                 user: { id: event.user_id, username: user?.username, global_name: user?.global_name, avatar: user?.avatar },
                 label: event.emoji.id ? ":" + event.emoji.name + ":" : event.emoji.name,
                 at: Date.now(),
@@ -106,6 +107,13 @@ definePlugin({
         },
         MESSAGE_DELETE({ channel_id, id }: { channel_id: string; id: string }) {
             clear(channel_id + ":" + id + ":");
+        },
+        MESSAGE_DELETE_BULK({ channel_id, ids }: { channel_id: string; ids: string[] }) {
+            const removed = new Set(ids.map(id => channel_id + ":" + id + ":"));
+            for (const [id, entry] of times) {
+                if (removed.has(entry.target)) times.delete(id);
+            }
+            if (removed.has(selected)) refresh();
         },
     },
     stop: reset,

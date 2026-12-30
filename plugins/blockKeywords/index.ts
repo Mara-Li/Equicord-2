@@ -238,8 +238,5 @@ definePlugin({
         MESSAGE_CREATE(data: Record<string, any>) {
             if (settings.store.ignoreBlockedMessages) return handleMessageEvent(data);
         },
-        MESSAGE_UPDATE(data: Record<string, any>) {
-            if (settings.store.ignoreBlockedMessages) return handleMessageEvent(data);
-        },
     },
 });

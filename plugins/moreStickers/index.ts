@@ -1,6 +1,6 @@
 import { addChatBarButton } from "@api/ChatButtons";
 import * as DataStore from "@api/DataStore";
-import { pickFiles, saveJson } from "@api/Files";
+import { attachImage, pickFiles, saveJson } from "@api/Files";
 import { canvas, decode, encodeGif, encodePng } from "@api/Images";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
@@ -146,13 +146,15 @@ async function refreshStickerPackMetas(): Promise<void> {
     isV1 = stickerPackMetas.length === 0 && (await DataStore.get<StickerPackMeta[]>(PACKS_KEY_OLD) ?? []).length > 0;
 }
 
+function migratePackId(id: string): string {
+    return id.replace(/^Vencord-MoreStickers-Line-Pack-/, "MoreStickers:Line:Pack:")
+        .replace(/^Vencord-MoreStickers-Line-Emoji-Pack-/, "MoreStickers:Line:Emoji-Pack:");
+}
+
 function migrateSticker(oldSticker: Sticker): Sticker {
-    for (const [oldPrefix, newPrefix] of [["Vencord-MoreStickers-Line-Sticker", "MoreStickers:Line:Sticker:"], ["Vencord-MoreStickers-Line-Emoji", "MoreStickers:Line:Emoji:"]]) {
-        if (!oldSticker.id.startsWith(oldPrefix)) continue;
-        const [stickerPackId, stickerId] = oldSticker.id.replace(oldPrefix, "").split("-", 2);
-        return { ...oldSticker, id: newPrefix + stickerPackId + ":" + stickerId };
-    }
-    return { ...oldSticker };
+    const id = oldSticker.id.replace(/^Vencord-MoreStickers-Line-Sticker-?([^-]+)-(.+)$/, "MoreStickers:Line:Sticker:$1:$2")
+        .replace(/^Vencord-MoreStickers-Line-Emoji-?([^-]+)-(.+)$/, "MoreStickers:Line-Emoji:$1:$2");
+    return { ...oldSticker, id, stickerPackId: oldSticker.stickerPackId && migratePackId(oldSticker.stickerPackId) };
 }
 
 const settings = definePluginSettings({
@@ -324,29 +326,26 @@ const settings = definePluginSettings({
                         const oldId = oldStickerPack.id;
                         const newStickerPack: StickerPack = {
                             ...oldStickerPack,
-                            id: oldId.startsWith("Vencord-MoreStickers-Line-Pack")
-                                ? "MoreStickers:Line:Pack:" + oldId.replace("Vencord-MoreStickers-Line-Pack-", "")
-                                : oldId.startsWith("Vencord-MoreStickers-Line-Emoji-Pack")
-                                    ? "MoreStickers:Line:Emoji:Pack:" + oldId.replace("Vencord-MoreStickers-Line-Emoji-Pack-", "")
-                                    : oldId,
+                            id: migratePackId(oldId),
                             logo: migrateSticker(oldStickerPack.logo),
                             stickers: oldStickerPack.stickers.map(migrateSticker),
                         };
 
-                        try {
-                            await saveStickerPack(newStickerPack, PACKS_KEY);
-                            await deleteStickerPack(oldStickerPackMeta.id, PACKS_KEY_OLD);
-                        } catch {
-                            await deleteStickerPack(newStickerPack.id, PACKS_KEY);
-                        }
+                        await saveStickerPack(newStickerPack);
+                        await DataStore.update<StickerPackMeta[]>(PACKS_KEY_OLD, packs =>
+                            (packs ?? []).filter(pack => pack.id !== oldStickerPackMeta.id));
+                        if (oldStickerPackMeta.id !== newStickerPack.id) await DataStore.del(oldStickerPackMeta.id);
                     } catch {
                         showToast?.(`Migration failed: ${oldStickerPackMeta.title} (${oldStickerPackMeta.id})`, "critical");
                     }
                 }
 
-                if ((await DataStore.get<StickerPackMeta[]>(PACKS_KEY_OLD) ?? []).length === 0) {
-                    await DataStore.del(PACKS_KEY_OLD);
+                if ((await DataStore.get<StickerPackMeta[]>(PACKS_KEY_OLD) ?? []).length) {
+                    showToast?.("Some sticker packs could not be migrated.", "warning");
+                    await refreshStickerPackMetas();
+                    return;
                 }
+                await DataStore.del(PACKS_KEY_OLD);
 
                 const oldRecentStickers = await DataStore.get<Sticker[]>(RECENT_STICKERS_KEY_OLD) ?? [];
                 if (oldRecentStickers.length > 0) {
@@ -451,25 +450,25 @@ definePlugin({
                                 const sticker = stickers[Number(action.slice(8))];
                                 if (!sticker || !/^https:\/\/[^\s<>]+$/i.test(sticker.image))
                                     throw new Error("Invalid sticker link.");
-                                const draft = equicord.composer.getDraft(channelId);
-                                if (settings.store.promptToUpload || draft) {
-                                    equicord.composer.insertText((draft && !/\s$/.test(draft) ? " " : "") + sticker.image);
-                                } else {
-                                    const response = await fetch(sticker.image);
-                                    if (!response.ok) throw new Error("Could not load the sticker.");
-                                    const frames = await decode(await response.bytes());
-                                    if (!frames.length) throw new Error("Empty sticker image.");
-                                    for (const [index, image] of frames.entries()) {
-                                        if (!current()) return;
-                                        const scale = 160 / Math.max(image.width, image.height);
-                                        const width = Math.max(1, Math.round(image.width * scale));
-                                        const height = Math.max(1, Math.round(image.height * scale));
-                                        const resized = await canvas(160, 160, [{ image, x: 0, y: 0, width, height }]);
-                                        frames[index] = { ...resized, delay: image.delay };
-                                    }
-                                    const animated = frames.length > 1;
-                                    const bytes = animated ? await encodeGif(frames) : await encodePng(frames[0]);
+                                const prompt = settings.store.promptToUpload || equicord.composer.getDraft(channelId);
+                                const response = await fetch(sticker.image);
+                                if (!response.ok) throw new Error("Could not load the sticker.");
+                                const frames = await decode(await response.bytes());
+                                if (!frames.length) throw new Error("Empty sticker image.");
+                                for (const [index, image] of frames.entries()) {
                                     if (!current()) return;
+                                    const scale = 160 / Math.max(image.width, image.height);
+                                    const width = Math.max(1, Math.round(image.width * scale));
+                                    const height = Math.max(1, Math.round(image.height * scale));
+                                    const resized = await canvas(160, 160, [{ image, x: 0, y: 0, width, height, smooth: true }]);
+                                    frames[index] = { ...resized, delay: image.delay };
+                                }
+                                const animated = frames.length > 1;
+                                const bytes = animated ? await encodeGif(frames) : await encodePng(frames[0]);
+                                if (!current()) return;
+                                if (prompt || settings.store.promptToUpload || equicord.composer.getDraft(channelId)) {
+                                    if (!await attachImage?.(channelId, bytes)) throw new Error("Could not add the sticker to the draft.");
+                                } else {
                                     const filename = animated ? "sticker.gif" : "sticker.png";
                                     const url = "/channels/" + channelId;
                                     const reserve = await RestAPI.post({

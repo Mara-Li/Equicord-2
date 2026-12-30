@@ -496,17 +496,20 @@ fn activity_start(activity: &Value) -> Option<u64> {
     activity["timestamps"]["start"].as_u64().filter(|&s| s > 0)
 }
 
-fn activity_button(activity: &Value) -> Option<String> {
+fn activity_buttons(activity: &Value) -> impl Iterator<Item = (usize, &str, Option<&str>)> {
     activity["buttons"]
-        .as_array()?
-        .iter()
-        .find_map(|item| {
-            item.as_str()
-                .or_else(|| item["label"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let label = item.as_str().or_else(|| item["label"].as_str())?.trim();
+            let url = activity["metadata"]["button_urls"][index]
+                .as_str()
+                .or_else(|| item["url"].as_str());
+            (!label.is_empty()).then_some((index, label, url))
         })
-        .map(str::to_owned)
+        .take(2)
 }
 
 fn activity_card_fields(activity: &Value) -> (String, Option<String>, Option<String>) {
@@ -570,6 +573,58 @@ fn icons(
     icons
 }
 
+fn icon_tooltip(icon: &Icon, activity: &Value) -> String {
+    let mut text = activity_lines(activity).collect::<Vec<_>>().join("\n");
+    if activity["name"] == "Spotify" {
+        text.insert_str(0, "Listening to ");
+    }
+    tooltip::remember(&mut text, icon, activity);
+    text
+}
+
+fn icon_size() -> f32 {
+    settings_model::value("plugins.BetterActivities.iconSize")
+        .and_then(|size| size.as_f64())
+        .unwrap_or(15.0)
+        .clamp(1.0, 64.0) as f32
+}
+
+pub(crate) fn dm_icons(g: &Gpui, mut line: Div, user: u64) -> Div {
+    static IDS: gpui::Places<8> = gpui::Places::new();
+    if !settings_model::get("plugins.BetterActivities.enabled") {
+        return line;
+    }
+    let activities = state::activities(user);
+    let gifs = settings_model::get_or("plugins.BetterActivities.renderGifs", true);
+    let special = settings_model::get_or("plugins.BetterActivities.specialFirst", true);
+    let size = icon_size();
+    for (index, (icon, activity)) in icons(&activities, gifs, special, application_icon)
+        .into_iter()
+        .enumerate()
+    {
+        let image = match &icon {
+            Icon::Native(path, rgba) => {
+                let (h, s, l, a) = crate::components::theme_engine::rgba_u32_to_hsl(*rgba);
+                let color = [h / 360.0, s, l, f32::from(a) / 255.0];
+                g.hover_icon(path, size, color, color)
+            }
+            Icon::Picture(url) if gifs && url.ends_with(".gif") => {
+                g.animated_cover_image(url, size, size * 0.25, user.wrapping_add(index as u64))
+            }
+            Icon::Picture(url) => g.cover_image(url, size, size * 0.25),
+        };
+        let mut image = g.style(image, |style| style.flex_shrink(0.0));
+        let text = icon_tooltip(&icon, activity);
+        if !text.is_empty()
+            && let Some(id) = IDS.get(index, || format!("equicord-dm-activity-{index}"))
+        {
+            image = g.child(image, g.cover_button_owned(id, "", &text, 0, |_| {}));
+        }
+        line = g.child(line, image);
+    }
+    line
+}
+
 fn spotify_title(activities: &[Value]) -> Option<&str> {
     let activity = activities.first()?;
     if activity["type"] != 2
@@ -608,14 +663,7 @@ unsafe fn draw(
                     native.push_icon(native.line(0.0), id, *color, size)
                 }
             };
-            let mut text = activity_lines(activity).collect::<Vec<_>>().join("\n");
-
-            if let Icon::Picture(url) = icon {
-                if activity["name"] == "Spotify" {
-                    text.insert_str(0, "Listening to ");
-                }
-                tooltip::remember(&mut text, url, activity);
-            }
+            let text = icon_tooltip(icon, activity);
             list = native.push_element(list, rows::with_tooltip(item, &text));
         }
 
@@ -682,10 +730,7 @@ pub(super) unsafe fn decorate(props: *mut u8, row: usize) {
     let hide_text = show_icons
         && on("removeGameActivityStatus", false)
         && !activities.iter().any(|a| a["type"].as_u64() == Some(4));
-    let size = settings_model::value("plugins.BetterActivities.iconSize")
-        .and_then(|size| size.as_f64())
-        .unwrap_or(15.0)
-        .clamp(1.0, 64.0) as f32;
+    let size = icon_size();
     // SAFETY: `status` is a live child in the caller's props, which the row builder takes over.
     unsafe { draw(native, status, &icons, hide_text, size, title) };
 }
@@ -865,9 +910,20 @@ pub(crate) fn profile(
             lines = g.child(lines, elapsed_row);
         }
         card = g.child(card, g.child(body, lines));
-        if let Some(label) = activity_button(activity) {
+        for (position, label, url) in activity_buttons(activity) {
+            if url.is_none() && !(activity["id"].is_string() && activity["session_id"].is_string()) {
+                continue;
+            }
+            let data = json!({
+                "userId": user.to_string(),
+                "sessionId": activity["session_id"],
+                "activityId": activity["id"],
+                "index": position,
+                "url": url,
+            });
             let btn = g.style(g.flex(g.div()), |style| {
                 style.width(1.0);
+                style.put(style.layout.mouse_cursor, 5u8);
                 style.put(style.layout.align_items, 4u8);
                 style.put(style.layout.justify_content, 4u8);
                 style.px::<1>(style.layout.padding, 6.0);
@@ -878,7 +934,11 @@ pub(crate) fn profile(
                 style.background([0.0, 0.0, if light { 0.0 } else { 1.0 }, 0.08]);
                 style.border_with_color([0.0, 0.0, if light { 0.0 } else { 1.0 }, 0.10]);
             });
-            card = g.child(card, g.child(btn, g.text(&label, 12.5, 600.0, fg_primary)));
+            let btn = g.child(btn, g.text(label, 12.5, 600.0, fg_primary));
+            let btn = g.attach_left_click_owned(btn, &data.to_string(), |data, _| {
+                crate::api::gateway::emit("equicord:activity-button", data);
+            });
+            card = g.child(card, btn);
         }
         column = g.child(column, card);
     }
@@ -984,7 +1044,7 @@ mod tooltip {
 
     #[derive(Clone, Debug, PartialEq)]
     struct Card {
-        url: String,
+        art: Icon,
         header: String,
         is_spotify: bool,
         title: String,
@@ -992,14 +1052,14 @@ mod tooltip {
         tertiary: Option<String>,
         start_ms: Option<u64>,
         end_ms: Option<u64>,
-        button: Option<String>,
+        buttons: Vec<String>,
     }
 
     thread_local! {
         static CARDS: RefCell<HashMap<String, Card>> = RefCell::new(HashMap::new());
     }
 
-    pub(super) fn remember(text: &mut String, url: &str, activity: &Value) {
+    pub(super) fn remember(text: &mut String, icon: &Icon, activity: &Value) {
         if text.is_empty() {
             return;
         }
@@ -1016,7 +1076,7 @@ mod tooltip {
         let (title, subtitle, tertiary) = activity_card_fields(activity);
         let times = playback_times(activity);
         let card = Card {
-            url: url.to_owned(),
+            art: icon.clone(),
             header: activity_header(activity),
             is_spotify: is_spotify_activity(activity),
             title,
@@ -1024,7 +1084,9 @@ mod tooltip {
             tertiary,
             start_ms: times.map(|(s, _)| s).or_else(|| activity_start(activity)),
             end_ms: times.map(|(_, e)| e),
-            button: activity_button(activity),
+            buttons: activity_buttons(activity)
+                .map(|(_, label, _)| label.to_owned())
+                .collect(),
         };
         CARDS.with_borrow_mut(|cards| {
             if cards.get(text.as_str()).is_some_and(|existing| *existing == card) {
@@ -1156,7 +1218,13 @@ mod tooltip {
                 style.put(style.layout.overflow, [2u8; 2]);
                 style.flex_shrink(0.0);
             });
-            let art = native.push_picture(art_frame, SharedString::owned(&card_data.url), ART_SIZE * scale, false);
+            let art = match &card_data.art {
+                Icon::Picture(url) => native.push_picture(art_frame, SharedString::owned(url), ART_SIZE * scale, false),
+                Icon::Native(name, color) => match Gpui::icon_id(name) {
+                    Some(id) => native.push_icon(art_frame, id, *color, ART_SIZE * scale),
+                    None => art_frame,
+                },
+            };
 
             let mut info = native.styled(native.column(1.5), |style| {
                 style.px::<1>(style.layout.size, INFO_WIDTH);
@@ -1217,7 +1285,7 @@ mod tooltip {
             let body = native.push_element(native.push_element(body, art), info);
             card = native.push_element(card, body);
 
-            if let Some(label) = &card_data.button {
+            for label in &card_data.buttons {
                 let btn = native.styled(native.line(0.0), |style| {
                     style.width(1.0);
                     style.put(style.layout.justify_content, 4u8);
@@ -1243,7 +1311,6 @@ mod tooltip {
     #[cfg(test)]
     #[test]
     fn only_activity_tooltips_show_card_metadata_and_clamped_times() {
-        let mut text = "Listening to Spotify\nSong\nArtist".to_owned();
         let spotify = json!({
             "type": 2,
             "name": "Spotify",
@@ -1252,10 +1319,12 @@ mod tooltip {
             "assets": { "large_text": "Album" },
             "timestamps": { "start": 1000, "end": 124000 },
         });
-        remember(&mut text, "cover", &spotify);
+        let cover = Icon::Picture("cover".into());
+        let text = icon_tooltip(&cover, &spotify);
+        assert!(text.starts_with("Listening to Spotify\nSong\nArtist\nAlbum"));
         assert_eq!(lookup("Listening to Spotify\nSong\nArtist\nAlbum"), None);
         let card = lookup(&text).unwrap();
-        assert_eq!(card.url, "cover");
+        assert_eq!(card.art, cover);
         assert_eq!(card.header, "Listening to Spotify");
         assert!(card.is_spotify);
         assert_eq!(card.title, "Song");
@@ -1263,7 +1332,7 @@ mod tooltip {
         assert_eq!(card.tertiary.as_deref(), Some("Album"));
         assert_eq!(card.start_ms, Some(1000));
         assert_eq!(card.end_ms, Some(124000));
-        assert_eq!(card.button, None);
+        assert!(card.buttons.is_empty());
         for (now, expected) in [
             (0, "00:00 - 02:03"),
             (64000, "01:03 - 02:03"),
@@ -1275,23 +1344,40 @@ mod tooltip {
             assert_eq!(playback_times(&json!({"timestamps":{"start":1000,"end":end}})), None);
         }
 
-        let mut game_text = "Albion Online".to_owned();
         let game = json!({
             "type": 0,
             "name": "Albion Online",
             "timestamps": { "start": 10_000 },
             "buttons": ["Play on Tidal"],
         });
-        remember(&mut game_text, "game-art", &game);
+        let game_text = icon_tooltip(&Icon::Picture("game-art".into()), &game);
         let game_card = lookup(&game_text).unwrap();
         assert_eq!(game_card.header, "Playing");
         assert!(!game_card.is_spotify);
         assert_eq!(game_card.title, "Albion Online");
         assert_eq!(game_card.start_ms, Some(10_000));
         assert_eq!(game_card.end_ms, None);
-        assert_eq!(game_card.button.as_deref(), Some("Play on Tidal"));
+        assert_eq!(game_card.buttons, ["Play on Tidal"]);
         assert_eq!(elapsed_time(10_000, 10_000 + 2_086_000), "34:46");
         assert_eq!(elapsed_time(0, 3_661_000), "1:01:01");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn twitch_tooltips_use_the_native_icon_and_both_button_labels() {
+        let activities = [json!({
+            "name": "Twitch", "type": 1, "details": "Live now",
+            "buttons": ["Watch", {"label": "Follow"}]
+        })];
+        let icons = icons(&activities, true, true, |_| None);
+        let (icon, activity) = &icons[0];
+        let mut text = activity_lines(activity).collect::<Vec<_>>().join("\n");
+        remember(&mut text, icon, activity);
+        let card = lookup(&text).unwrap();
+        assert_eq!(card.art, Icon::Native(TWITCH.0, TWITCH.1));
+        assert_eq!(card.header, "Streaming");
+        assert_eq!(card.subtitle.as_deref(), Some("Live now"));
+        assert_eq!(card.buttons, ["Watch", "Follow"]);
     }
 
     pub(super) fn locate(image: &Image) -> Result<usize, String> {
@@ -1332,6 +1418,25 @@ mod tooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn better_activities_keep_button_metadata_aligned_with_labels() {
+        let activity = json!({
+            "buttons": [" ", " Listen ", {"label":"Play","url":"https://example.org/play"}, "Extra"],
+            "metadata": {"button_urls":["https://example.org/wrong", "https://example.org/listen"]}
+        });
+        assert_eq!(
+            activity_buttons(&activity).collect::<Vec<_>>(),
+            [
+                (1, "Listen", Some("https://example.org/listen")),
+                (2, "Play", Some("https://example.org/play"))
+            ]
+        );
+        assert_eq!(
+            activity_buttons(&json!({"buttons":["Join"]})).next(),
+            Some((0, "Join", None))
+        );
+    }
 
     #[test]
     fn spotify_titles_leave_custom_status_and_other_activities_alone() {

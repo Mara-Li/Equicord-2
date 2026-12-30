@@ -128,10 +128,11 @@ const settings = definePluginSettings({
             if (action.startsWith("set-duration:")) {
                 const idx = Number(action.slice(13));
                 if (Number.isInteger(idx) && idx >= 0 && idx < customReasons.length && typeof value === "string") {
+                    if (!DELETE_DURATION_OPTIONS.some(option => option.value === value)) return;
                     const deleteSeconds = value === "default" ? undefined : Number(value);
                     saveReasons(customReasons.map((x, j) => (
                         j === idx
-                            ? (deleteSeconds === undefined || Number.isNaN(deleteSeconds) ? { text: x.text } : { ...x, deleteSeconds })
+                            ? (deleteSeconds === undefined ? { text: x.text } : { ...x, deleteSeconds })
                             : x
                     )));
                 }
@@ -145,11 +146,11 @@ const settings = definePluginSettings({
     },
 });
 
-const BAN_ENDPOINT_RE = /\/guilds\/\d+\/bans\/\d+(?:\?|$)/;
+const BAN_ENDPOINT_RE = /^\/guilds\/\d+\/bans\/\d+(?:\?|$)/;
 
 definePlugin({
     name: "BetterBanReasons",
-    description: "Create custom reasons to use in the Discord ban modal, and/or show a text input by default instead of the options.",
+    description: "Copy saved ban reasons from the user menu and set a default message deletion period for each.",
     tags: ["Appearance", "Customisation"],
     authors: [Devs.Inbestigator, EquicordDevs.yonn2222],
     settings,
@@ -204,14 +205,12 @@ definePlugin({
     onBeforeRestRequest(request) {
         if (request.method !== "PUT" || !BAN_ENDPOINT_RE.test(request.url)) return;
         if (!request.body || typeof request.body !== "object") return;
+        if (request.body.delete_message_seconds != null || request.body.delete_message_days != null) return;
         const reasonText = typeof request.body.reason === "string" ? request.body.reason.trim() : "";
         if (!reasonText) return;
-        const matched = getStoredReasons().find(r => r.text.trim() === reasonText);
-        if (
-            matched?.deleteSeconds !== undefined
-            && (request.body.delete_message_seconds == null || request.body.delete_message_seconds === 0)
-        ) {
-            request.body.delete_message_seconds = matched.deleteSeconds;
+        const seconds = getStoredReasons().find(r => r.text.trim() === reasonText)?.deleteSeconds;
+        if (typeof seconds === "number" && DELETE_DURATION_OPTIONS.some(option => option.value === String(seconds))) {
+            request.body.delete_message_seconds = seconds;
         }
     },
 });

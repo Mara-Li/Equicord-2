@@ -31,13 +31,11 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Filter plugin console messages",
         default: false,
-        restartNeeded: true,
     },
     disableSpotifyLogger: {
         type: OptionType.BOOLEAN,
         description: "Hide console messages tagged Spotify",
         default: true,
-        restartNeeded: true,
     },
     whitelistedLoggers: {
         type: OptionType.STRING,

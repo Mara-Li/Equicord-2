@@ -1,10 +1,10 @@
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, OptionalMessageOption, RequiredMessageOption, sendBotMessage } from "@api/Commands";
-import { saveBytes } from "@api/Files";
+import { attachImage, saveBytes } from "@api/Files";
 import { canvas, decode, encodeGif, encodePng } from "@api/Images";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
-import { commandImage } from "@utils/commandImage";
+import { commandImageFrames } from "@utils/commandImage";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { getDebugInfo } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -152,12 +152,52 @@ interface CloudUser {
 
 let generation = 0;
 
-async function saveFriendCloud(users: CloudUser[], token: number) {
+async function stageImage(channelId: string, name: string, bytes: Uint8Array, token: number) {
+    if (generation !== token) return;
+    try {
+        if (await attachImage?.(channelId, bytes)) return;
+    } catch (error) {
+        if (generation !== token) return;
+        sendBotMessage(channelId, { content: String(error) });
+    }
+    if (generation === token) await saveBytes(name, bytes);
+}
+
+async function saveFriendCloud(channelId: string, users: CloudUser[], token: number) {
     const high = users[0].affinity;
     const low = users[users.length - 1].affinity;
+    const columns = Math.ceil(Math.sqrt(users.length * 16 / 9));
+    const width = Math.max(1000, columns * 230 + 50);
+    const height = Math.max(700, Math.ceil(users.length / columns) * 290 + 50);
+    const positions: { x: number; y: number; size: number }[] = [];
     const layers: { image: Equicord.ImageFrame; x: number; y: number; width: number; height: number }[] = [];
     for (const { member, affinity } of users) {
         if (token !== generation) return;
+        const size = high === low ? 180 : Math.round(120 + 120 * (affinity - low) / (high - low));
+        let x = Math.round((width - size) / 2);
+        let y = Math.round((height - size) / 2);
+        if (positions.length) {
+            let base = positions[0];
+            for (let attempt = 0; attempt <= 3100; attempt++) {
+                if (attempt === 3100) {
+                    x = y = 10;
+                    break;
+                }
+                if (attempt < 3000) {
+                    if (attempt % 30 === 0) base = positions[Math.floor(Math.random() * positions.length)];
+                    const angle = Math.random() * 2 * Math.PI;
+                    const distance = 1.5 * size * (1 + Math.random());
+                    x = Math.round(base.x + distance * Math.cos(angle));
+                    y = Math.round(base.y + distance * Math.sin(angle));
+                } else {
+                    x = 10 + Math.round(Math.random() * (width - size - 20));
+                    y = 10 + Math.round(Math.random() * (height - size - 80));
+                }
+                if (x < 10 || x + size > width - 10 || y < 10 || y + size > height - 70) continue;
+                if (positions.every(pos => Math.hypot(pos.x - x, pos.y - y) >= pos.size / 2 + size)) break;
+            }
+        }
+        positions.push({ x, y, size });
         const path = member.avatar
             ? "avatars/" + member.id + "/" + member.avatar + ".webp?size=256"
             : "embed/avatars/" + Number(BigInt(member.id) % 5n) + ".png";
@@ -170,41 +210,35 @@ async function saveFriendCloud(users: CloudUser[], token: number) {
         } catch {
             continue;
         }
-        const { width, height, data } = image;
-        for (let y = 0; y < height; y++) {
-            const normalized = (2 * y + 1) / height - 1;
-            const edge = Math.round(width * (1 - Math.sqrt(1 - normalized ** 2)) / 2);
-            for (let x = 0; x < edge; x++) {
-                data[4 * (y * width + x) + 3] = 0;
-                data[4 * (y * width + width - x - 1) + 3] = 0;
+        const side = size + 6;
+        const avatar = await canvas(side, side, [{ image, x: 3, y: 3, width: size, height: size, smooth: true }]);
+        const { data } = avatar;
+        const radius = size / 2;
+        for (let row = 0; row < side; row++) {
+            const dy = row + 0.5 - side / 2;
+            for (let col = 0; col < side; col++) {
+                const dx = col + 0.5 - side / 2;
+                const squared = dx * dx + dy * dy;
+                if (squared < (radius - 1) ** 2) continue;
+                const offset = (row * side + col) * 4;
+                if (squared >= (radius + 3) ** 2) {
+                    data[offset + 3] = 0;
+                    continue;
+                }
+                const edge = Math.sqrt(squared) - radius;
+                const stroke = Math.min(1, 2 - Math.abs(edge - 1));
+                for (let c = offset; c < offset + 3; c++) {
+                    data[c] = Math.round(128 * stroke + (edge < 0 ? data[c] : 128) * (1 - stroke));
+                }
+                data[offset + 3] = Math.round(255 * stroke + (edge < 0 ? data[offset + 3] : 0) * (1 - stroke));
             }
         }
-        const size = high === low ? 180 : Math.round(120 + 120 * (affinity - low) / (high - low));
-        // Place the highest affinity first and search outwards for a free circle.
-        for (let step = 0; ; step++) {
-            const radius = 18 * Math.sqrt(step);
-            const x = Math.round(radius * Math.cos(step * 2.4) - size / 2);
-            const y = Math.round(radius * Math.sin(step * 2.4) - size / 2);
-            if (layers.some(layer => {
-                const delta = (size - layer.width) / 2;
-                return (x - layer.x + delta) ** 2 + (y - layer.y + delta) ** 2 < ((size + layer.width) / 2 + 4) ** 2;
-            })) continue;
-            layers.push({ image, x, y, width: size, height: size });
-            break;
-        }
+        layers.push({ image: avatar, x: x - 3, y: y - 3, width: side, height: side });
     }
     if (token !== generation) return;
     if (!layers.length) throw new Error("Could not load any avatars.");
-    const left = Math.min(...layers.map(item => item.x)) - 8;
-    const top = Math.min(...layers.map(item => item.y)) - 8;
-    for (const item of layers) {
-        item.x -= left;
-        item.y -= top;
-    }
-    const width = Math.max(...layers.map(item => item.x + item.width)) + 8;
-    const height = Math.max(...layers.map(item => item.y + item.height)) + 8;
     const bytes = await encodePng(await canvas(width, height, layers));
-    if (generation === token) await saveBytes("friendcloud.png", bytes);
+    await stageImage(channelId, "affinities-cloud.png", bytes, token);
 }
 
 function calculateAffinityScore(affinity: Record<string, any>): number {
@@ -641,7 +675,7 @@ const coreCommands: Equicord.SlashCommand[] = [
                     sendBotMessage(ctx.channel.id, { content: `No valid users found in affinities. ${PRIVACY_SETTINGS_HINT}` });
                     return;
                 }
-                await saveFriendCloud(users, token);
+                await saveFriendCloud(ctx.channel.id, users, token);
             } catch (e: unknown) {
                 if (e instanceof Error) sendBotMessage(ctx.channel.id, { content: e.message });
             }
@@ -671,18 +705,29 @@ const coreCommands: Equicord.SlashCommand[] = [
         async execute(opts, ctx) {
             try {
                 const token = generation;
-                const image = await commandImage(ctx.channel.id);
-                if (!image) return;
+                const source = await commandImageFrames(ctx.channel.id);
+                if (!source?.frames.length) return;
+                const [image] = source.frames;
                 const w = findOption(opts, "width", undefined);
                 const h = findOption(opts, "height", undefined);
                 const width = w ?? (h === undefined ? image.width : Math.round(image.width * h / image.height));
                 const height = h ?? (w === undefined ? image.height : Math.round(image.height * w / image.width));
-                if (![width, height].every(n => Number.isInteger(n) && n > 0) || width * height > 4096 ** 2 || Math.max(width, height) > 65535) {
-                    throw new Error("Invalid GIF dimensions. Use positive dimensions up to 16 megapixels.");
+                if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 65535) || width * height * source.frames.length > 4096 ** 2) {
+                    throw new Error("Use positive GIF dimensions up to 16 megapixels across all frames.");
                 }
-                const frame = await canvas(width, height, [{ image, x: 0, y: 0, width, height }]);
-                const bytes = await encodeGif([frame]);
-                if (generation === token) await saveBytes("image.gif", bytes);
+                const frames: Equicord.ImageFrame[] = [];
+                for (const frame of source.frames) {
+                    if (token !== generation) return;
+                    if (frame.width === width && frame.height === height) {
+                        frames.push(frame);
+                        continue;
+                    }
+                    const resized = await canvas(width, height, [{ image: frame, x: 0, y: 0, width, height }]);
+                    frames.push({ ...resized, delay: frame.delay });
+                }
+                const bytes = await encodeGif(frames);
+                const name = source.name.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") || "converted";
+                await stageImage(ctx.channel.id, name + ".gif", bytes, token);
             } catch (error) {
                 sendBotMessage(ctx.channel.id, { content: String(error) });
             }

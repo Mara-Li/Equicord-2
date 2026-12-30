@@ -787,12 +787,27 @@ definePlugin({
             if (data.cover?.startsWith("equicord/music/art-"))
                 children.push({ type: "image", src: data.cover, width: 240, height: 240 });
             const values = new Map<string, string>();
+            const links = new Map<string, string>();
+            if (data.service === "Spotify" && data.link) {
+                const metadata = PresenceStore.getStatus()?.activities?.find(activity =>
+                    activity.name === "Spotify" && activity.sync_id &&
+                    (data.link === "spotify:track:" + activity.sync_id || data.link === "https://open.spotify.com/track/" + activity.sync_id)
+                )?.metadata;
+                const artist = Array.isArray(metadata?.artist_ids) ? metadata.artist_ids[0] : undefined;
+                for (const [key, id] of Object.entries({ Artist: artist, Album: metadata?.album_id })) {
+                    if (typeof id !== "string" || !/^[a-zA-Z0-9]+$/.test(id)) continue;
+                    const base = settings.store.useSpotifyUris ? "spotify://" : "https://open.spotify.com/";
+                    links.set("open" + key, base + key.toLowerCase() + "/" + id);
+                }
+            }
             for (const [key, value] of Object.entries({ Track: data.title, Artist: data.artist, Album: data.album, Link: data.link })) {
                 if (!value) continue;
                 values.set(key, value);
+                const action = "open" + key;
                 children.push({
                     type: "row", align: "center", gap: 8, children: [
                         { type: "text", text: key === "Link" ? "Track link" : value, flexGrow: 1 },
+                        ...(links.has(action) ? [{ type: "button" as const, id: action, label: "Open", size: "small" as const, action }] : []),
                         { type: "button", id: key, label: "Copy", tooltip: "Copy " + key.toLowerCase(), size: "small", action: key },
                     ],
                 });
@@ -814,6 +829,8 @@ definePlugin({
                             tidalVolume = volume;
                         return;
                     }
+                    const link = links.get(action);
+                    if (link) return openExternal?.(link);
                     const text = values.get(action);
                     if (text && equicord.native.copyToClipboard?.(text)) showToast?.("Copied", "success");
                 },

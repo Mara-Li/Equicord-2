@@ -58,6 +58,7 @@ pub static PLUGIN: Plugin = define_plugin! {
 enum Page {
     Home,
     Themes,
+    ActionChoices(&'static str),
     Plugins,
     Settings(&'static str),
     SettingChoices(&'static str, &'static str),
@@ -188,27 +189,44 @@ fn column(g: &Gpui, panel: Div, offset: f32) -> Div {
     )
 }
 
-fn actions(g: &Gpui, mut body: Div, plugin: &Plugin, hover: Option<fn(&'static str)>) -> Div {
+fn actions(g: &Gpui, mut body: Div, plugin: &Plugin, page: Page, top: f32, submenu: &mut Option<Div>) -> Div {
     let bridge_rows = crate::bridge::toolbox_rows(plugin);
     let rows = plugin
         .toolbox_actions
         .iter()
         .map(|action| (action.label, None))
         .chain(bridge_rows.iter().copied());
-    for (label, checked) in rows {
+    for (index, (label, checked)) in rows.enumerate() {
         let Ok(id) = interned(&format!("{}:{label}", plugin.name)) else {
             continue;
         };
-        let item = g.menu_row(
-            id,
-            label,
-            checked.map_or(MenuMark::None, MenuMark::Checkbox),
-            false,
-            run_action,
-        );
-        let item = match hover {
-            Some(hover) => g.on_menu_hover(item, id, hover),
-            None => item,
+        let choices = crate::bridge::toolbox_choices(plugin, label);
+        let item = if choices.is_empty() {
+            let item = g.menu_row(
+                id,
+                label,
+                checked.map_or(MenuMark::None, MenuMark::Checkbox),
+                false,
+                run_action,
+            );
+            g.on_menu_hover(item, id, |_| go(Page::Home))
+        } else {
+            let expanded = page == Page::ActionChoices(id);
+            if expanded {
+                g.menu_navigation_panel(1, Some((id, CHOICES_LIST_HEIGHT, ROW_HEIGHT)));
+                let mut options = g.stack(0.0);
+                for &(key, text, selected) in choices.iter() {
+                    let Ok(key) = interned(&format!("{}:{key}", plugin.name)) else {
+                        continue;
+                    };
+                    options = row(g, options, key, text, MenuMark::Radio(selected), false, run_action);
+                }
+                let list = g.menu_scroll(options, id, CHOICES_LIST_HEIGHT);
+                let offset = (top + index as f32 * ROW_HEIGHT).max(0.0);
+                *submenu = Some(column(g, g.child(g.menu_panel(WIDTH), list), offset));
+                g.menu_navigation_panel(0, None);
+            }
+            g.menu_row(id, label, MenuMark::Submenu, expanded, |id| go(Page::ActionChoices(id)))
         };
         body = g.child(body, item);
     }
@@ -551,25 +569,34 @@ fn menu(g: &Gpui) -> Div {
         .iter()
         .map(|(_, count)| SEPARATOR_HEIGHT + (*count + 1) as f32 * ROW_HEIGHT)
         .sum();
-    if sections_height > MAX_SECTIONS_HEIGHT {
-        let mut sections = g.stack(0.0);
-        for (plugin, _) in contributors {
-            sections = g.child(sections, separator(g));
-            sections = g.child(sections, heading(g, plugin.name));
-            sections = actions(g, sections, plugin, Some(|_| go(Page::Home)));
-        }
+    let scrolling = sections_height > MAX_SECTIONS_HEIGHT;
+    let mut submenu = None;
+    let mut top = ROW_HEIGHT * if show_plugins { 3.0 } else { 2.0 };
+    if scrolling {
+        top += g.menu_scroll_offset(SECTION_ROWS);
+    }
+    let mut sections = g.stack(0.0);
+    for (plugin, count) in contributors {
+        sections = g.child(sections, separator(g));
+        sections = g.child(sections, heading(g, plugin.name));
+        top += SEPARATOR_HEIGHT + ROW_HEIGHT;
+        sections = actions(g, sections, plugin, page, top, &mut submenu);
+        top += count as f32 * ROW_HEIGHT;
+    }
+    if scrolling {
         main = g.child(main, g.menu_scroll(sections, SECTION_ROWS, MAX_SECTIONS_HEIGHT));
     } else {
-        for (plugin, _) in contributors {
-            main = g.child(main, separator(g));
-            main = g.child(main, heading(g, plugin.name));
-            main = actions(g, main, plugin, Some(|_| go(Page::Home)));
-        }
+        main = g.child(main, sections);
     }
 
     let mut panels = g.style(g.flex(g.div()), |style| style.px::<2>(style.layout.gap, 2.0));
     match page {
         Page::Home => {}
+        Page::ActionChoices(_) => {
+            if let Some(submenu) = submenu {
+                panels = g.child(panels, submenu);
+            }
+        }
         Page::Themes => {
             g.menu_navigation_panel(1, None);
             panels = g.child(panels, column(g, theme_menu(g), ROW_HEIGHT));

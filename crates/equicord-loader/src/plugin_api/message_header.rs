@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::api::SharedString;
 use crate::components::gpui;
 use crate::plugin_api::extensions;
+use crate::plugin_api::message_accessories::CustomTimestamp;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Image, Slots, Survivors, choose};
@@ -184,9 +185,19 @@ pub fn locate(image: &Image) -> Result<HeaderTarget, String> {
 }
 
 static TIME_BUILDER: AtomicUsize = AtomicUsize::new(0);
+static TIME_LABEL: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static REPLACED_TIME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TIME_DETAILS: std::cell::Cell<Option<CustomTimestamp>> = const { std::cell::Cell::new(None) };
+}
+
+struct PreviousTime(Option<CustomTimestamp>);
+
+impl Drop for PreviousTime {
+    fn drop(&mut self) {
+        TIME_DETAILS.set(self.0.take());
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -258,7 +269,7 @@ unsafe fn substitute_time(
     // (or dropping it on unwind), so `replacement` transfers ownership and must not be released here.
     let label = replacement.as_ref().map_or(text, std::ptr::from_ref);
     let result = call(label);
-    if replaced {
+    if replaced && message != 0 {
         REPLACED_TIME.set(message);
     }
     result
@@ -267,22 +278,89 @@ unsafe fn substitute_time(
 extern "C-unwind" fn build_time(out: usize, id: usize, len: usize, attrs: usize, text: *const SharedString) -> usize {
     let target = TIME_BUILDER.load(Ordering::Acquire);
     let (channel, message) = RENDERING_ROW.get();
-    let replacement = std::panic::catch_unwind(|| {
-        (message != 0
+    let (replacement, details) = std::panic::catch_unwind(|| {
+        let time = (message != 0
             && gpui::is_ready()
             && crate::api::settings_model::get_or("plugins.CustomTimestamps.enabled", false))
         .then(|| crate::plugin_api::message_accessories::custom_timestamp(channel, message))
-        .flatten()
-        .and_then(|value| SharedString::try_owned(&value))
+        .flatten()?;
+        Some((SharedString::try_owned(&time.text)?, time))
     })
     .ok()
-    .flatten();
+    .flatten()
+    .unzip();
+    let _previous = PreviousTime(TIME_DETAILS.replace(details));
     // SAFETY: `text` is an owned SharedString moved from the caller, and `target` consumes `label` by value.
     unsafe {
         substitute_time(text, replacement, message, SharedString::release, |label| {
             call_time_builder(target, out, id, len, attrs, label)
         })
     }
+}
+
+extern "C-unwind" fn time_label(node: usize, label: *const SharedString) -> usize {
+    let target = TIME_LABEL.load(Ordering::Acquire);
+    // SAFETY: the checked label call consumes the element and an owned SharedString by pointer.
+    let set: extern "C-unwind" fn(usize, *const SharedString) -> usize = unsafe { std::mem::transmute(target) };
+    let Some(time) = TIME_DETAILS.take() else {
+        return set(node, label);
+    };
+    let replacement = SharedString::try_owned(&time.aria_label);
+    // SAFETY: the setter returns the same Leyline element type accepted by the tooltip builder.
+    unsafe {
+        let item = substitute_time(label, replacement, 0, SharedString::release, |text| set(node, text));
+        crate::plugin_api::member_list_decorators::rows::with_tooltip(item, &time.tooltip)
+    }
+}
+
+fn timestamp_label_call(image: &Image, builder: usize) -> Result<(usize, usize), String> {
+    let (_, end) = image
+        .function_bounds(builder)
+        .ok_or("message time builder bounds missing")?;
+    let mut copies = Vec::new();
+    flow::walk_with_output::<()>(image, builder, end, |ins, state| {
+        if let Op::Call(target) = ins.op
+            && let Some(target) = called(image, target)
+            && let Value::Returned(Some(node)) = state.argument(0)
+            && let Value::Stack(text) = state.argument(1)
+            && state.pointee(Value::Stack(text + 16))
+                == (Value::Loaded {
+                    from: Holder::Argument(3),
+                    offset: 16,
+                    size: 8,
+                })
+        {
+            copies.push((ins.at, target, node));
+        }
+        ControlFlow::Continue(())
+    });
+    let [(site, setter, _), (_, visible, input)] = copies[..] else {
+        return Err("message time label and text calls missing".into());
+    };
+    if setter != input || setter == visible {
+        return Err("message time label does not feed the text builder".into());
+    }
+    let key = b"PREVIEW_CONTROLS_LABEL";
+    let first = usize::from(!image.arm64);
+    let shared = crate::patches::locate::functions_referencing(image, key).into_iter().any(|start| {
+        let Some((_, end)) = image.function_bounds(start) else { return false };
+        let mut localized = false;
+        flow::walk(image, start, end, |ins, state| {
+            if let Op::Call(target) = ins.op {
+                if localized && called(image, target) == Some(setter) {
+                    return ControlFlow::Break(());
+                }
+                localized = matches!(state.argument(first), Value::Address(id) if image.read(id, key.len()) == Some(key))
+                    && state.argument(first + 1) == Value::Constant(key.len() as u64);
+            }
+            ControlFlow::Continue(())
+        }).is_some()
+    });
+    if !shared {
+        return Err("message time setter differs from the preview accessibility label setter".into());
+    }
+    crate::utils::arguments::forwards(image, setter, 2).map_err(|error| error.describe("message time label"))?;
+    Ok((site, setter))
 }
 
 fn timestamp_calls(image: &Image) -> Result<([usize; 2], usize), String> {
@@ -463,14 +541,11 @@ unsafe fn place(target: &HeaderTarget, slot: *mut usize, channel: u64, message: 
     let Some(mut decorations) = header_decorations(channel, message, compact) else {
         return;
     };
-    if replaced
-        && let Some(entry) = decorations
-            .entries
-            .iter_mut()
-            .find(|entry| entry.owner == "CustomTimestamps")
-        && let Some(children) = entry.meta["node"]["children"].as_array_mut()
-    {
-        children.retain(|child| child["id"] != "custom-time");
+    if replaced {
+        decorations.entries.retain(|entry| entry.owner != "CustomTimestamps");
+        if decorations.entries.is_empty() {
+            return;
+        }
     }
     // SAFETY: the slot is an `Option<Node>` the native caller consumes. Its old node moves into the box
     // and the box takes its place, so the native side still owns exactly one node there.
@@ -522,13 +597,18 @@ pub(super) fn install(image: &Image) -> Result<(), String> {
     #[cfg(target_arch = "x86_64")]
     let time_entry = build_time;
     if let Err(error) = timestamp_calls(image).and_then(|(sites, builder)| {
+        let label = timestamp_label_call(image, builder);
         for site in sites {
             crate::utils::hook::replace_direct_call(image, site, builder, time_entry as *const () as usize, || {
                 TIME_BUILDER.store(builder, Ordering::Release);
                 Ok(())
             })?;
         }
-        Ok(())
+        let (site, setter) = label?;
+        crate::utils::hook::replace_direct_call(image, site, setter, time_label as *const () as usize, || {
+            TIME_LABEL.store(setter, Ordering::Release);
+            Ok(())
+        })
     }) {
         crate::log(&format!("CustomTimestamps: {error}"));
     }
@@ -572,6 +652,37 @@ mod tests {
                 len,
             ])
         }
+    }
+
+    #[test]
+    fn time_label_uses_the_accessible_format_once_and_restores_the_outer_render() {
+        extern "C-unwind" fn read_label(node: usize, text: *const SharedString) -> usize {
+            // SAFETY: the test passes a live inline or static string for this call.
+            let bytes = unsafe { SharedString::bytes_at(text.cast(), 64) }.unwrap();
+            assert_eq!(bytes, [b"November".as_slice(), b"11:30", b"October"][node]);
+            node
+        }
+
+        let original = TIME_LABEL.swap(read_label as *const () as usize, Ordering::AcqRel);
+        let label = SharedString::new("11:30");
+        let _outer = PreviousTime(TIME_DETAILS.replace(Some(CustomTimestamp {
+            text: "11:30".into(),
+            aria_label: "October".into(),
+            tooltip: String::new(),
+        })));
+        REPLACED_TIME.set(42);
+        {
+            let _inner = PreviousTime(TIME_DETAILS.replace(Some(CustomTimestamp {
+                text: "11:30".into(),
+                aria_label: "November".into(),
+                tooltip: String::new(),
+            })));
+            assert_eq!(time_label(0, &label), 0);
+            assert_eq!(time_label(1, &label), 1);
+        }
+        assert_eq!(time_label(2, &label), 2);
+        assert_eq!(REPLACED_TIME.take(), 42);
+        TIME_LABEL.store(original, Ordering::Release);
     }
 
     #[test]
@@ -696,6 +807,10 @@ mod tests {
             let (sites, builder) = timestamp_calls(&image).unwrap_or_else(|error| panic!("{fixture}: {error}"));
             pins.list("time_calls", sites.map(|site| Address(site - image.base)));
             pins.address("time_builder", builder);
+            let (label_call, label_setter) =
+                timestamp_label_call(&image, builder).unwrap_or_else(|error| panic!("{fixture}: {error}"));
+            pins.address("time_label_call", label_call);
+            pins.address("time_label_setter", label_setter);
             pins.pin("assembler", Address(found.assembler - image.base));
             pins.pin("cozy_layout", Address(cozy - image.base));
             pins.pin("compact_layout", Address(compact - image.base));

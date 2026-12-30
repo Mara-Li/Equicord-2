@@ -15,6 +15,20 @@ const EQUIBOT_USER_ID = "1243063117852835941";
 const HELPER_ROLE_ID = "1509542478905213088";
 const VC_SUPPORT_CHANNEL_ID = "1026515880080842772";
 const UNOFFICIAL_GUILD_ID = "1547592274576285768";
+const excludedPlatforms = new Map([
+    ["webrichpresence", "Vesktop/Equibop apps & Discord web"],
+    ["disabledeeplinks", "Vesktop/Equibop apps & Discord web"],
+    ["webcontextmenus", "Vesktop/Equibop apps & Discord web"],
+    ["webkeybinds", "Vesktop/Equibop apps & Discord web"],
+    ["webscreensharefixes", "Vesktop/Equibop apps & Discord web"],
+    ["webpwa", "Web Browser version of Equicord"],
+    ["webscreenshare", "Web Browser version of Equicord"],
+    ["equibopstreamfixes", "Vesktop/Equibop apps"],
+    ["screenrecorder", "Vesktop/Equibop apps"],
+    ["elementhighlighter", "Developer version of Equicord"],
+    ["userplugininstaller", "Developer version of Equicord"],
+    ["devcompanion", "Developer version of Equicord"],
+]);
 
 const settings = definePluginSettings({}).withPrivateSettings<{
     dismissedUnofficialGuildWarning?: boolean;
@@ -67,12 +81,13 @@ definePlugin({
         addMessageAccessory("EquicordHelper", ({ message: msg }) => {
             const guildId = msg.guild_id || ChannelStore.getChannel(msg.channel_id)?.guild_id;
             const authorId = msg.author?.id;
-            if (guildId !== GUILD_ID || !authorId) return null;
+            if (!authorId) return null;
             const isBot = authorId === EQUIBOT_USER_ID;
             const contentLower = typeof msg.content === "string" ? msg.content.toLowerCase() : "";
             const startsWithEnable = contentLower.startsWith("enable");
             const startsWithDisable = contentLower.startsWith("disable");
             if (!isBot) {
+                if (guildId !== GUILD_ID) return null;
                 if (!startsWithEnable && !startsWithDisable && !msg.embeds?.length) return null;
                 const roles = msg.member?.roles ?? GuildStore.getGuild(guildId)?.members?.find(
                     (member: { user?: { id: string; }; user_id?: string; }) => (member.user?.id ?? member.user_id) === authorId
@@ -99,7 +114,7 @@ definePlugin({
                         variant: !actionable ? "secondary" : (isEnabled ? "danger" : "positive"),
                         size: "small",
                         disabled: !actionable,
-                        action: `toggle:${matchedName}`,
+                        action: `${startsWithEnable ? "enable" : "disable"}:${matchedName}`,
                     });
                 }
             }
@@ -107,7 +122,10 @@ definePlugin({
             for (const link of extractPluginLinks(msg)) {
                 const name = Object.keys(plugins).find(p => p.toLowerCase() === link.name.toLowerCase());
                 const required = !!name && isPluginRequired(name);
-                const unavailable = "This plugin is unavailable in this build of Equicord.";
+                const platform = excludedPlatforms.get(link.name.toLowerCase());
+                const unavailable = platform
+                    ? `${link.name} is only available on the ${platform}`
+                    : "This plugin is not on this version of Equicord. Try updating!";
                 nodes.push({
                     type: "card",
                     children: [{
@@ -117,7 +135,7 @@ definePlugin({
                             name
                                 ? { type: "button", id: `settings-${name}`, label: "", icon: "icons/Settings.svg", tooltip: "Settings", action: `settings:${name}` }
                                 : { type: "icon", icon: "icons/Warning.svg", tooltip: unavailable },
-                            ...(required ? [{ type: "icon" as const, icon: "icons/Lock.svg", tooltip: "Equicord requires this plugin." }] : []),
+                            ...(required ? [{ type: "icon" as const, icon: "icons/Lock.svg", tooltip: "This plugin is required for Equicord to function." }] : []),
                             {
                                 type: "switch",
                                 id: `card-${link.name}`,
@@ -140,22 +158,27 @@ definePlugin({
                 openModal({ title: name, size: "lg", body: { type: "plugin_settings", name } });
                 return;
             }
-            if ((kind !== "toggle" && kind !== "card") || isPluginRequired(name)) return;
+            if (!["enable", "disable", "card"].includes(kind) || isPluginRequired(name)) return;
             const wasEnabled = isPluginEnabled(name);
-            if (kind === "toggle" && pluginRequiresRestart(plugins[name])) {
+            const enabled = kind === "card" ? !wasEnabled : kind === "enable";
+            if (enabled === wasEnabled) {
+                if (event.channelId && event.messageId) updateMessage(event.channelId, event.messageId);
+                return;
+            }
+            if (kind !== "card" && pluginRequiresRestart(plugins[name])) {
                 confirmAction({
                     title: "Restart Required",
-                    body: "Some plugins require a restart to fully disable.\n\nWould you like to restart now?",
+                    body: `Restart to ${kind} ${name}?`,
                     confirmText: "Restart Now",
                     onConfirm() {
-                        Settings.plugins[name].enabled = !wasEnabled;
+                        Settings.plugins[name].enabled = enabled;
                         relaunch?.();
                     },
                 });
                 return;
             }
-            Settings.plugins[name].enabled = !wasEnabled;
-            if (kind === "toggle") showToast?.(`${wasEnabled ? "Disable" : "Enable"} ${name}`, "success");
+            Settings.plugins[name].enabled = enabled;
+            if (kind !== "card") showToast?.(`${enabled ? "Enabled" : "Disabled"} ${name}`, "success");
             else if (pluginRequiresRestart(plugins[name])) showToast?.("A restart is required for the change to take effect!");
             if (event.channelId && event.messageId) updateMessage(event.channelId, event.messageId);
         });

@@ -1,3 +1,4 @@
+import { dispatchGatewayEvent } from "@api/Gateway";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, MessageStore, UserStore } from "@api/Stores";
@@ -28,6 +29,7 @@ interface LastMessage {
     authorId: string;
     content: string;
     pending?: string;
+    nonces?: string[];
     hasAttachments: boolean;
     timestampMs: number;
     type?: number;
@@ -41,7 +43,17 @@ interface ChannelMeta {
 let selfId: string | null = null;
 let session = 0;
 const lastByChannel = new Map<string, LastMessage>();
+const editingMessages = new Map<string, LastMessage>();
 const channelMeta = new Map<string, ChannelMeta>();
+
+function forgetMessage(channelId: string, id: string) {
+    if (lastByChannel.get(channelId)?.id === id) lastByChannel.delete(channelId);
+    const entry = editingMessages.get(id);
+    if (!entry) return;
+    entry.pending = undefined;
+    editingMessages.delete(id);
+    showToast?.("Could not merge into a deleted message.", "warning");
+}
 
 function recordChannel(ch: Record<string, any>): void {
     if (!ch || typeof ch.id !== "string") return;
@@ -107,6 +119,7 @@ definePlugin({
 
     stop() {
         session++;
+        editingMessages.clear();
         lastByChannel.clear();
         channelMeta.clear();
         selfId = null;
@@ -115,6 +128,7 @@ definePlugin({
     gateway: {
         READY(data: { user?: { id?: string }; private_channels?: Record<string, any>[] }) {
             session++;
+            editingMessages.clear();
             lastByChannel.clear();
             channelMeta.clear();
             selfId = data.user?.id ?? null;
@@ -151,16 +165,11 @@ definePlugin({
         },
         MESSAGE_DELETE(data: { channel_id?: string; id?: string }) {
             if (typeof data?.channel_id !== "string" || typeof data?.id !== "string") return;
-            if (lastByChannel.get(data.channel_id)?.id === data.id) {
-                lastByChannel.delete(data.channel_id);
-            }
+            forgetMessage(data.channel_id, data.id);
         },
         MESSAGE_DELETE_BULK(data: { channel_id?: string; ids?: string[] }) {
             if (typeof data?.channel_id !== "string" || !Array.isArray(data?.ids)) return;
-            const lastId = lastByChannel.get(data.channel_id)?.id;
-            if (lastId && data.ids.includes(lastId)) {
-                lastByChannel.delete(data.channel_id);
-            }
+            for (const id of data.ids) forgetMessage(data.channel_id, id);
         },
     },
 
@@ -187,23 +196,37 @@ definePlugin({
 
         const editing = last.pending !== undefined;
         last.pending = newContent;
+        if (message.nonce && message.nonce !== last.id) (last.nonces ??= []).push(message.nonce);
         if (editing) return { cancel: true };
 
         const started = session;
+        editingMessages.set(last.id, last);
         void (async () => {
             while (session === started && last.pending !== undefined) {
                 const content = last.pending;
+                const merged = last.nonces?.length ?? 0;
                 try {
                     await RestAPI.patch({
                         url: `/channels/${channelId}/messages/${last.id}`,
                         body: { content },
                     });
                     last.content = content;
+                    if (session === started && last.pending !== undefined) {
+                        for (const id of last.nonces?.splice(0, merged) ?? []) {
+                            try {
+                                dispatchGatewayEvent("MESSAGE_DELETE", { id, channel_id: channelId });
+                            } catch {}
+                        }
+                    }
                 } catch {
-                    if (session === started && last.pending === content) showToast?.("Could not merge the messages.", "danger");
+                    if (session === started && last.pending === content) {
+                        last.nonces = undefined;
+                        showToast?.("Could not merge the messages.", "danger");
+                    }
                 }
                 if (last.pending === content) last.pending = undefined;
             }
+            if (editingMessages.get(last.id) === last) editingMessages.delete(last.id);
         })();
 
         return { cancel: true };

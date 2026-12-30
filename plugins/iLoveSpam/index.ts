@@ -1,4 +1,5 @@
 import { updateMessage } from "@api/MessageUpdater";
+import { migratePluginSettings } from "@api/Settings";
 import { MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
@@ -8,12 +9,15 @@ const LIKELY_SPAMMER_FLAG = 1 << 20;
 function clearSpammerFlag(user: any): boolean {
     if (!user || typeof user !== "object") return false;
     let changed = false;
-    if (typeof user.flags === "number" && (user.flags & LIKELY_SPAMMER_FLAG) !== 0) {
-        user.flags -= LIKELY_SPAMMER_FLAG;
-        changed = true;
-    }
-    if (typeof user.public_flags === "number" && (user.public_flags & LIKELY_SPAMMER_FLAG) !== 0) {
-        user.public_flags -= LIKELY_SPAMMER_FLAG;
+    for (const key of ["flags", "public_flags"]) {
+        const flags = user[key];
+        if (typeof flags === "string" && /^\d{1,20}$/.test(flags)) {
+            const value = BigInt(flags);
+            if (!(value & BigInt(LIKELY_SPAMMER_FLAG))) continue;
+            user[key] = String(value - BigInt(LIKELY_SPAMMER_FLAG));
+        } else if (typeof flags === "number" && (flags & LIKELY_SPAMMER_FLAG) !== 0) {
+            user[key] = flags - LIKELY_SPAMMER_FLAG;
+        } else continue;
         changed = true;
     }
     return changed;
@@ -24,7 +28,12 @@ function scrubMessage(msg: any): boolean {
     let changed = clearSpammerFlag(msg.author);
     if (clearSpammerFlag(msg.member?.user)) changed = true;
     if (clearSpammerFlag(msg.interaction?.user)) changed = true;
-    if (clearSpammerFlag(msg.interaction_metadata?.user)) changed = true;
+    if (clearSpammerFlag(msg.interaction?.member?.user)) changed = true;
+    if (clearSpammerFlag(msg.thread?.member?.member?.user)) changed = true;
+    for (let meta = msg.interaction_metadata; meta; meta = meta.triggering_interaction_metadata) {
+        if (clearSpammerFlag(meta.user)) changed = true;
+        if (clearSpammerFlag(meta.target_user)) changed = true;
+    }
     if (msg.referenced_message) {
         if (scrubMessage(msg.referenced_message)) changed = true;
     }
@@ -81,6 +90,8 @@ function scrubMerged(data: any): boolean {
     return changed;
 }
 
+migratePluginSettings("ILoveSpam", "IloveSpam", "iLoveSpam");
+
 definePlugin({
     name: "ILoveSpam",
     description: "Do not hide messages from 'likely spammers'",
@@ -93,9 +104,9 @@ definePlugin({
             if (!channelId) return;
             for (const msg of MessageStore.getMessages(channelId, 256)) {
                 if (!msg?.id || !scrubMessage(msg)) continue;
-                const { author, member, interaction, interaction_metadata, referenced_message, mentions, message_snapshots } = msg;
+                const { author, member, interaction, interaction_metadata, referenced_message, mentions, message_snapshots, thread } = msg;
                 updateMessage(channelId, msg.id, {
-                    author, member, interaction, interaction_metadata, referenced_message, mentions, message_snapshots,
+                    author, member, interaction, interaction_metadata, referenced_message, mentions, message_snapshots, thread,
                 });
             }
         },
@@ -150,6 +161,18 @@ definePlugin({
         },
         VOICE_STATE_UPDATE(data: any) {
             if (clearSpammerFlag(data?.member?.user)) return data;
+        },
+        MESSAGE_REACTION_ADD(data: any) {
+            if (clearSpammerFlag(data?.member?.user)) return data;
+        },
+        THREAD_MEMBERS_UPDATE(data: any) {
+            if (!Array.isArray(data?.added_members)) return;
+            let changed = false;
+            for (const entry of data.added_members) {
+                if (clearSpammerFlag(entry?.member?.user)) changed = true;
+                if (clearSpammerFlag(entry?.presence?.user)) changed = true;
+            }
+            if (changed) return data;
         },
         READY_SUPPLEMENTAL(data: any) {
             if (scrubMerged(data)) return data;

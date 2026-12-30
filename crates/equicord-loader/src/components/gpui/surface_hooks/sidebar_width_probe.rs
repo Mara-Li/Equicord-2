@@ -730,7 +730,7 @@ fn collapse_timing(collapsed: bool) -> Timing {
     }
 }
 
-fn schedule_motion_frame(running: bool) {
+pub(in crate::components::gpui) fn schedule_motion_frame(running: bool) {
     let Some(mut frame) = DRAW.get().filter(|_| running) else {
         return;
     };

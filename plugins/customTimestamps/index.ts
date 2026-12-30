@@ -8,6 +8,8 @@ import definePlugin, { OptionType } from "@utils/types";
 import { timestampFromSnowflake } from "../shared/snowflake";
 
 let previewCompact = false;
+let refreshTimer: number | undefined;
+let refreshAt = Infinity;
 
 interface TimeFormatMeta {
     key: keyof TimestampFormats;
@@ -125,7 +127,7 @@ function formatMomentRaw(d: Date, pattern: string): string {
     const ms = d.getMilliseconds();
     const ampm = h24 < 12 ? "AM" : "PM";
 
-    const tokenRe = /\[([^\]]*)\]|\\?(?:YYYY|YY|GGGG|GG|WW|Wo|W|Qo|Q|MMMM|MMM|MM|Mo|M|dddd|ddd|dd|do|d|e|E|DDDD|DDDo|DDD|Do|DD|D|HH|H|hh|h|kk|k|mm|m|ss|s|S{1,9}|A|a|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|ZZ|Z|X|x)|\\./g;
+    const tokenRe = /\[([^\]]*)\]|\\?(?:YYYY|YY|GGGG|GG|WW|Wo|W|gggg|gg|ww|wo|w|Qo|Q|MMMM|MMM|MM|Mo|M|dddd|ddd|dd|do|d|e|E|DDDD|DDDo|DDD|Do|DD|D|HH|H|hh|h|kk|k|mm|m|ss|s|S{1,9}|A|a|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|ZZ|Z|X|x)|\\./g;
     return pattern.replace(tokenRe, (tok, escaped: string | undefined) => {
         if (escaped !== undefined) return escaped;
         if (tok.startsWith("\\")) return tok.slice(1);
@@ -133,17 +135,24 @@ function formatMomentRaw(d: Date, pattern: string): string {
         switch (tok) {
             case "YYYY": return String(year);
             case "YY": return String(year).slice(-2);
+            case "gggg":
+            case "gg":
+            case "wo":
+            case "ww":
+            case "w":
             case "GGGG":
             case "GG":
             case "Wo":
             case "WW":
             case "W": {
-                const thursday = new Date(Date.UTC(year, month, day + 4 - (dow || 7)));
-                const weekYear = thursday.getUTCFullYear();
-                if (tok === "GGGG") return String(weekYear);
-                if (tok === "GG") return String(weekYear).slice(-2);
-                const week = 1 + Math.floor((thursday.getTime() - Date.UTC(weekYear, 0, 1)) / 604_800_000);
-                return tok === "Wo" ? ordinal(week) : tok === "WW" ? pad2(week) : String(week);
+                const iso = tok[0] === "G" || tok[0] === "W";
+                const offset = iso ? 4 - (dow || 7) : 6 - dow;
+                const anchor = new Date(Date.UTC(year, month, day + offset));
+                const weekYear = anchor.getUTCFullYear();
+                if (tok === "GGGG" || tok === "gggg") return String(weekYear);
+                if (tok === "GG" || tok === "gg") return String(weekYear).slice(-2);
+                const week = 1 + Math.floor((anchor.getTime() - Date.UTC(weekYear, 0, 1)) / 604_800_000);
+                return tok.endsWith("o") ? ordinal(week) : tok.length === 2 ? pad2(week) : String(week);
             }
             case "Qo": return ordinal(1 + Math.floor(month / 3));
             case "Q": return String(1 + Math.floor(month / 3));
@@ -217,8 +226,7 @@ function formatTimestamp(date: Date, formatTemplate: string, fmts = getFormats()
         .replace("relative", () => formatRelative(date));
 }
 
-function renderTimestamp(date: Date, mode: "cozy" | "compact" | "tooltip" | "ariaLabel"): string {
-    const fmts = getFormats();
+function renderTimestamp(date: Date, mode: "cozy" | "compact" | "tooltip" | "ariaLabel", fmts = getFormats()): string {
     const template = mode === "cozy"
         ? fmts.cozyFormat
         : mode === "compact"
@@ -325,16 +333,50 @@ definePlugin({
             if (!/^\d{17,20}$/.test(message.id)) return null;
             date.setTime(timestampFromSnowflake(message.id));
         }
+        const formats = getFormats();
+        const mode = compact ? "compact" : "cozy";
+        const templates = [formats[`${mode}Format`], formats.tooltipFormat, formats.ariaLabelFormat];
+        const now = Date.now();
+        let next = Infinity;
+        if (templates.some(value => value.includes("[calendar]"))) {
+            next = new Date(now).setHours(24, 0, 0, 0);
+        }
+        if (refreshAt > now + 1000 && templates.some(value => value.includes("[relative]"))) {
+            const current = formatRelative(date, new Date(now));
+            let low = 1;
+            let high = 60;
+            if (formatRelative(date, new Date(now + high * 1000)) !== current) {
+                while (low < high) {
+                    const mid = (low + high) >>> 1;
+                    if (formatRelative(date, new Date(now + mid * 1000)) === current) low = mid + 1;
+                    else high = mid;
+                }
+            }
+            next = Math.min(next, now + high * 1000);
+        }
+        if (next < refreshAt) {
+            clearTimeout(refreshTimer);
+            refreshAt = next;
+            refreshTimer = setTimeout(() => {
+                refreshTimer = undefined;
+                refreshAt = Infinity;
+                refreshMessageDecorations();
+            }, next - now);
+        }
         return {
-            type: "row", gap: 4,
-            children: [
-                { type: "icon", icon: "icons/Clock.svg", size: 12, color: "muted", tooltip: renderTimestamp(date, "tooltip") },
-                { type: "text", id: "custom-time", text: renderTimestamp(date, compact ? "compact" : "cozy"), size: 12, color: "muted" },
-            ],
+            type: "text",
+            text: renderTimestamp(date, mode, formats),
+            tooltip: renderTimestamp(date, "tooltip", formats),
+            ariaLabel: renderTimestamp(date, "ariaLabel", formats),
+            size: 12,
+            color: "muted",
         };
     },
 
     stop() {
+        clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+        refreshAt = Infinity;
         previewCompact = false;
     },
 });

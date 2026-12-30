@@ -2,7 +2,7 @@ import * as DataStore from "@api/DataStore";
 import { addProfileSection, updateProfileSection } from "@api/ProfileSections";
 import { definePluginSettings } from "@api/Settings";
 import { pickJson, saveJson } from "@api/Files";
-import { ChannelStore, SelectedChannelStore, UserProfileStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
 import { EquicordDevs } from "@utils/constants";
 import { copyToClipboard } from "@utils/clipboard";
@@ -266,19 +266,49 @@ function openPresets() {
                     target = next.length;
                     next.push(...items as ProfilePreset[]);
                 } else if (action === "save" || (preset && action === "update")) {
-                    const guild = ChannelStore.getChannel(SelectedChannelStore.getChannelId() ?? "")?.guild_id;
-                    const profile = section === "main" ? UserProfileStore.getUserProfile(id) : UserProfileStore.getGuildMemberProfile(id, guild);
+                    const server = section === "server";
+                    const guild = server ? ChannelStore.getChannel(SelectedChannelStore.getChannelId() ?? "")?.guild_id : undefined;
+                    const cached = server && !guild ? null : equicord.stores.profile(id, guild);
+                    const profile = server ? cached?.guild_member_profile : cached?.user_profile;
                     if (!profile) {
                         showToast?.("Open your profile in the selected context first.", "warning");
                         return;
                     }
+                    const user = { ...cached?.user, ...UserStore.getCurrentUser() };
+                    const member = guild ? cached?.guild_member ?? GuildStore.getGuild(guild)?.members?.find(
+                        (m: any) => (m.user?.id ?? m.user_id) === id
+                    ) : undefined;
+                    const source = server ? member : user;
+                    const decoration = source?.avatar_decoration_data;
+                    const plate = source?.collectibles?.nameplate;
+                    const effect = (Array.isArray(profile.collectibles) && profile.collectibles.find(
+                        (item: any) => item?.type === 1 && item.sku_id && (!item.expires_at || Date.parse(item.expires_at) > Date.now())
+                    )) || profile.profile_effect;
+                    const style = source?.display_name_styles ?? user.display_name_styles;
+                    const fontId = style?.font_id ?? style?.fontId;
+                    const effectId = style?.effect_id ?? style?.effectId;
                     if (action === "save") target = next.length;
                     next[target] = {
                         ...(action === "update" ? preset : {}),
                         name: action === "update" ? preset.name : name.trim() || "Preset " + (target + 1),
                         timestamp: Date.now(), bio: profile.bio ?? null, pronouns: profile.pronouns ?? null,
-                        accentColor: profile.accentColor, themeColors: profile.themeColors ?? null,
-                        ...(section === "main" ? { globalName: UserStore.getCurrentUser()?.global_name ?? null } : {}),
+                        accentColor: profile.accent_color ?? null, themeColors: profile.theme_colors ?? null,
+                        globalName: server ? member?.nick ?? null : user.global_name ?? null,
+                        primaryGuildId: server ? null : user.primary_guild?.identity_guild_id ?? null,
+                        avatarDecoration: decoration?.asset && decoration.sku_id
+                            ? { asset: decoration.asset, skuId: decoration.sku_id } : null,
+                        profileEffect: effect?.sku_id && (!effect.expires_at || Date.parse(effect.expires_at) > Date.now()) ? {
+                            skuId: effect.sku_id, type: 1, title: effect.title, description: effect.description,
+                            accessibilityLabel: effect.accessibility_label, reducedMotionSrc: effect.reduced_motion_src,
+                            thumbnailPreviewSrc: effect.thumbnail_preview_src, effects: effect.effects,
+                            animationType: effect.animation_type, staticFrameSrc: effect.static_frame_src,
+                        } : null,
+                        nameplate: plate?.sku_id ? {
+                            skuId: plate.sku_id, asset: plate.asset, label: plate.label, palette: plate.palette, type: plate.type ?? 2,
+                        } : null,
+                        displayNameStyles: typeof fontId === "number" && typeof effectId === "number"
+                            ? { fontId, effectId, font_id: fontId, effect_id: effectId, colors: Array.isArray(style.colors) ? style.colors : [] }
+                            : null,
                     };
                 } else if (!preset) return;
                 else if (action === "bio" || action === "globalName" || action === "pronouns") {

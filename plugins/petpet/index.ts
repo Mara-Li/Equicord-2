@@ -1,6 +1,7 @@
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
 import { attachImage, pickFiles, saveBytes } from "@api/Files";
 import { canvas, decode, encodeGif } from "@api/Images";
+import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { addChatBarButton } from "@api/ChatButtons";
 import { addKeyListener, removeKeyListener, type KeyboardEvent } from "@api/Keyboard";
@@ -50,13 +51,23 @@ async function fetchFrame(url: string) {
     return frame;
 }
 
-function avatar(id: string, guild?: Record<string, any>) {
-    const member = guild?.members?.find((m: any) => (m.user?.id ?? m.user_id) === id);
-    const user = UserStore.getUser(id) ?? member?.user;
+async function avatar(id: string, guildId?: string) {
+    const profile = equicord.stores.profile(id, guildId);
+    let member = guildId && (GuildStore.getGuild(guildId)?.members?.find((m: any) => (m.user?.id ?? m.user_id) === id)
+        ?? profile?.guild_member);
+    let user = UserStore.getUser(id) ?? member?.user ?? profile?.user;
+    if (!member?.avatar && (!user || (guildId && !member))) {
+        const response = await RestAPI.get({
+            url: `/users/${id}/profile`,
+            query: guildId ? { guild_id: guildId } : undefined,
+        }).catch(() => undefined);
+        user = response?.body?.user ?? user;
+        member = response?.body?.guild_member ?? member;
+    }
     const cdn = "https://cdn.discordapp.com/";
-    if (member?.avatar) return cdn + "guilds/" + guild?.id + "/users/" + id + "/avatars/" + member.avatar + ".png?size=512";
-    if (!user) throw new Error("That user is not cached.");
-    if (user.avatar) return cdn + "avatars/" + id + "/" + user.avatar + ".png?size=512";
+    if (guildId && member?.avatar) return cdn + "guilds/" + guildId + "/users/" + id + "/avatars/" + member.avatar + ".png?size=2048";
+    if (!user) throw new Error("Could not load that user.");
+    if (user.avatar) return cdn + "avatars/" + id + "/" + user.avatar + ".png?size=2048";
     const index = Number(user.discriminator) ? Number(user.discriminator) % 5 : Number((BigInt(id) >> 22n) % 6n);
     return cdn + "embed/avatars/" + index + ".png";
 }
@@ -151,9 +162,9 @@ async function generate(channel: string, draft: string, file = false) {
         }
         validateOptions(size, delay);
         if ([file, user, url].filter(Boolean).length > 1) throw new Error("Choose one image source.");
-        const guildId = ChannelStore.getChannel(channel)?.guild_id;
-        const guild = useServerAvatar && guildId ? GuildStore.getGuild(guildId) : undefined;
-        const source = user ? await fetchFrame(avatar(user, guild)) : url ? await fetchFrame(url) : await commandImage(channel);
+        if (user) url = await avatar(user, useServerAvatar ? ChannelStore.getChannel(channel)?.guild_id : undefined);
+        if (token !== generation) return;
+        const source = url ? await fetchFrame(url) : await commandImage(channel);
         const active = () => token === generation && channel === SelectedChannelStore.getChannelId() && currentDraft(channel) === draft;
         if (!source || !active()) return;
         await animate(source, size, delay, token, channel, active);
@@ -259,7 +270,9 @@ definePlugin({
                 validateOptions(size, delay);
                 if (opts.filter(o => ["image", "url", "user"].includes(o.name)).length > 1) throw new Error("Choose one image source.");
                 const user = findOption(opts, "user", "");
-                const url = user ? avatar(user, findOption(opts, "no-server-pfp", !settings.store.useServerAvatar) ? undefined : ctx.guild) : findOption(opts, "url", "");
+                const noServerPfp = findOption(opts, "no-server-pfp", !settings.store.useServerAvatar);
+                const url = user ? await avatar(user, noServerPfp ? undefined : ctx.channel.guild_id) : findOption(opts, "url", "");
+                if (token !== generation) return;
                 const source = url ? await fetchFrame(url) : await commandImage(ctx.channel.id);
                 if (source && token === generation) await animate(source, size, delay, token, ctx.channel.id);
             } catch (error) {

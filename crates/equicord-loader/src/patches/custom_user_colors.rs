@@ -32,8 +32,8 @@ struct IrcColors {
 }
 
 impl IrcColors {
-    fn color(&self, author: &str, in_guild: bool, original_saturation: f32) -> Option<[f32; 4]> {
-        if author.is_empty() || in_guild && (self.dms_only || self.keep_roles && original_saturation > 0.03) {
+    fn color(&self, author: &str, in_guild: bool, plain: bool) -> Option<[f32; 4]> {
+        if author.is_empty() || in_guild && self.dms_only {
             return None;
         }
         if !in_guild && !self.me.is_empty() && author != self.me {
@@ -43,6 +43,9 @@ impl IrcColors {
             if difference.min(360 - difference) < 70 {
                 return Some([((other + 180) % 360) as f32 / 360.0, 1.0, self.lightness, 1.0]);
             }
+        }
+        if self.keep_roles && !plain {
+            return None;
         }
         let mut hash = XxHash64::with_seed(0);
         hash.write(author.as_bytes());
@@ -149,7 +152,7 @@ pub(crate) fn member_color(user: u64, plain: bool) -> Option<[f32; 4]> {
         .as_ref()
         .is_some_and(|palette| palette.members && !palette.dms_only && (!palette.keep_roles || plain))
     {
-        return resolve_color(&user.to_string(), true, 0.0);
+        return resolve_color(&user.to_string(), true, plain);
     }
     let colors = COLORS.read().unwrap_or_else(|err| err.into_inner());
     if colors.is_empty() {
@@ -159,7 +162,7 @@ pub(crate) fn member_color(user: u64, plain: bool) -> Option<[f32; 4]> {
     crate::api::settings_model::get_or("plugins.CustomUserColors.colorInServers", true).then_some(color)
 }
 
-fn resolve_color(author: &str, in_guild: bool, original_saturation: f32) -> Option<[f32; 4]> {
+fn resolve_color(author: &str, in_guild: bool, plain: bool) -> Option<[f32; 4]> {
     if let Some(value) = COLORS
         .read()
         .unwrap_or_else(|err| err.into_inner())
@@ -175,14 +178,14 @@ fn resolve_color(author: &str, in_guild: bool, original_saturation: f32) -> Opti
             .unwrap_or_else(|err| err.into_inner())
             .get(author)
             .copied()
-        && (entry.override_role_color || !in_guild || original_saturation <= 0.03)
+        && (entry.override_role_color || !in_guild || plain)
     {
         return Some(entry.color);
     }
     IRC.read()
         .unwrap_or_else(|err| err.into_inner())
         .as_ref()?
-        .color(author, in_guild, original_saturation)
+        .color(author, in_guild, plain)
 }
 
 extern "C-unwind" fn set_color(node: usize, color: *const [f32; 4]) -> usize {
@@ -200,7 +203,7 @@ extern "C-unwind" fn set_color(node: usize, color: *const [f32; 4]) -> usize {
         if channel == 1337 && author == "313337" {
             None
         } else {
-            resolve_color(&author, in_guild, saturation)
+            resolve_color(&author, in_guild, saturation <= 0.03)
         }
     } else {
         None
@@ -314,22 +317,24 @@ fn irc_hues_match_seeded_names_and_keep_dm_participants_apart() {
         members: true,
         me: "100".into(),
     };
-    assert_eq!(palette.color("100", false, 0.0), Some([68.0 / 360.0, 0.6, 0.7, 1.0]));
-    assert_eq!(palette.color("200", false, 0.0), Some([120.0 / 360.0, 1.0, 0.7, 1.0]));
-    assert_eq!(palette.color("300", false, 0.0), Some([201.0 / 360.0, 1.0, 0.7, 1.0]));
-    assert_eq!(palette.color("848339671629299742", true, 0.8), None);
+    assert_eq!(palette.color("100", false, true), Some([68.0 / 360.0, 0.6, 0.7, 1.0]));
+    assert_eq!(palette.color("100", false, false), None);
+    assert_eq!(palette.color("200", false, false), Some([120.0 / 360.0, 1.0, 0.7, 1.0]));
+    assert_eq!(palette.color("200", false, true), Some([120.0 / 360.0, 1.0, 0.7, 1.0]));
+    assert_eq!(palette.color("300", false, true), Some([201.0 / 360.0, 1.0, 0.7, 1.0]));
+    assert_eq!(palette.color("848339671629299742", true, false), None);
     assert_eq!(
-        palette.color("848339671629299742", true, 0.0),
+        palette.color("848339671629299742", true, true),
         Some([4.0 / 360.0, 0.6, 0.7, 1.0])
     );
     palette.seed.clear();
     palette.keep_roles = false;
     assert_eq!(
-        palette.color("848339671629299742", true, 0.8),
+        palette.color("848339671629299742", true, false),
         Some([101.0 / 360.0, 0.6, 0.7, 1.0])
     );
     palette.dms_only = true;
-    assert_eq!(palette.color("100", true, 0.0), None);
+    assert_eq!(palette.color("100", true, true), None);
 }
 
 #[test]
@@ -352,9 +357,9 @@ fn edit_user_color_respects_override_role_color_and_does_not_overwrite_custom_us
         },
     );
 
-    assert_eq!(resolve_color("848339671629299742", false, 0.8), Some(edit_red));
-    assert_eq!(resolve_color("848339671629299742", true, 0.0), Some(edit_red));
-    assert_eq!(resolve_color("848339671629299742", true, 0.75), None);
+    assert_eq!(resolve_color("848339671629299742", false, false), Some(edit_red));
+    assert_eq!(resolve_color("848339671629299742", true, true), Some(edit_red));
+    assert_eq!(resolve_color("848339671629299742", true, false), None);
 
     EDIT_COLORS.write().unwrap_or_else(|e| e.into_inner()).insert(
         "848339671629299742".into(),
@@ -363,13 +368,13 @@ fn edit_user_color_respects_override_role_color_and_does_not_overwrite_custom_us
             override_role_color: true,
         },
     );
-    assert_eq!(resolve_color("848339671629299742", true, 0.75), Some(edit_red));
+    assert_eq!(resolve_color("848339671629299742", true, false), Some(edit_red));
 
     COLORS
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert("848339671629299742".into(), cuc_blue);
-    assert_eq!(resolve_color("848339671629299742", true, 0.75), Some(cuc_blue));
+    assert_eq!(resolve_color("848339671629299742", true, false), Some(cuc_blue));
     *IRC.write().unwrap() = Some(IrcColors {
         seed: String::new(),
         saturation: 1.0,
@@ -381,6 +386,16 @@ fn edit_user_color_respects_override_role_color_and_does_not_overwrite_custom_us
     });
     assert_eq!(member_color(848339671629299742, false), Some(cuc_blue));
     assert_eq!(member_color(100, false), Some([350.0 / 360.0, 1.0, 0.7, 1.0]));
+    EDIT_COLORS.write().unwrap().insert(
+        "100".into(),
+        EditUserColor {
+            color: edit_red,
+            override_role_color: false,
+        },
+    );
+    assert_eq!(member_color(100, true), Some(edit_red));
+    assert_eq!(member_color(100, false), Some([350.0 / 360.0, 1.0, 0.7, 1.0]));
+    EDIT_COLORS.write().unwrap().remove("100");
     IRC.write().unwrap().as_mut().unwrap().keep_roles = true;
     assert_eq!(member_color(100, false), None);
     assert_eq!(member_color(100, true), Some([350.0 / 360.0, 1.0, 0.7, 1.0]));

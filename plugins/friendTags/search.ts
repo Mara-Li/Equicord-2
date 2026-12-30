@@ -28,19 +28,20 @@ export function normalizeTag(raw: string): string {
     return tag;
 }
 
+export function dmRecipientId(channel: Record<string, any>): string | undefined {
+    if (channel.type !== 1) return;
+    const recipient = channel.recipients?.[0];
+    return typeof recipient === "string" ? recipient : recipient?.id ?? channel.recipient_ids?.[0];
+}
+
 export function queryTaggedUsers(tagsMap: Record<string, string[]>, query: string): { userId: string; label: string; tags: string[]; }[] {
-    const requested = query.split("&").map(tag => tag.trim().toLowerCase()).filter(Boolean);
-    const matchingTags = Object.entries(tagsMap).filter(([tag, ids]) => {
-        if (!ids.length) return false;
-        if (!requested.length) return true;
-        return requested.some(q => tag === q || (!Object.hasOwn(tagsMap, q) && tag.includes(q)));
-    });
+    const requested = query.split("&").slice(1).map(tag => tag.trim().toLowerCase()).filter(Boolean);
+    const matchingTags = Object.entries(tagsMap).filter(([tag, ids]) => ids.length && requested.includes(tag.toLowerCase()));
+    if (!matchingTags.length) return [];
     const eligible = new Set(RelationshipStore.getFriends().map(friend => String(friend.id ?? friend.user?.id)));
     for (const channel of ChannelStore.getChannels()) {
-        if (channel.type !== 1) continue;
-        for (const recipient of channel.recipients ?? channel.recipient_ids ?? []) {
-            eligible.add(String(recipient?.id ?? recipient));
-        }
+        const id = dmRecipientId(channel);
+        if (id) eligible.add(id);
     }
     const byUser = new Map<string, string[]>();
     for (const [tag, ids] of matchingTags) {
@@ -60,9 +61,7 @@ export function queryTaggedUsers(tagsMap: Record<string, string[]>, query: strin
 }
 
 export async function openDmForUser(userId: string): Promise<void> {
-    const existing = ChannelStore.getChannels().find((ch: any) =>
-        ch?.type === 1 && (ch.recipients ?? ch.recipient_ids ?? []).some((r: any) => String(r?.id ?? r) === userId),
-    );
+    const existing = ChannelStore.getChannels().find(channel => dmRecipientId(channel) === userId);
     if (existing?.id) {
         openChannel?.(String(existing.id), null);
         return;

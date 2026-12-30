@@ -1,7 +1,7 @@
 import { saveBytes } from "@api/Files";
 import { MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { openExternal } from "@utils/native";
+import { openExternal, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 function addDownload(children: Equicord.ContextMenuChildren, context: Equicord.ContextMenuContext) {
@@ -18,6 +18,16 @@ function addDownload(children: Equicord.ContextMenuChildren, context: Equicord.C
         label: files.length === 1 ? "Download File" : file.filename,
         async onClick() {
             try {
+                if (equicord.native.downloadAttachment) {
+                    if (!equicord.native.downloadAttachment(file.url, file.filename)) openExternal?.(file.url);
+                    return;
+                }
+                if (equicord.native.downloadAttachments) {
+                    if (Number(file.size) > 1024 ** 3) return openExternal?.(file.url);
+                    if (!equicord.native.downloadAttachments(messageId, [{ name: file.filename, urls: [file.url] }]))
+                        showToast?.("An attachment download is already in progress.", "critical");
+                    return;
+                }
                 const response = await fetch(file.url);
                 if (!response.ok) throw new Error(String(response.status));
                 await saveBytes(file.filename, await response.bytes());

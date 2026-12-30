@@ -1198,6 +1198,56 @@ core::arch::global_asm!(
     tramp = sym COMPOSER_TRAMP,
 );
 
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C-unwind" fn compose_entry() {
+    core::arch::naked_asm!(
+        ".cfi_startproc",
+        "stp x29, x30, [sp, #-16]!",
+        ".cfi_def_cfa_offset 16",
+        ".cfi_offset x29, -16",
+        ".cfi_offset x30, -8",
+        "mov x29, sp",
+        ".cfi_def_cfa_register x29",
+        "sub sp, sp, #16",
+        "str x8, [sp]",
+        "bl {}",
+        "add sp, sp, #16",
+        "ldp x29, x30, [sp], #16",
+        ".cfi_def_cfa sp, 0",
+        ".cfi_restore x29",
+        ".cfi_restore x30",
+        "ret",
+        ".cfi_endproc",
+        sym compose,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C-unwind" fn compose(
+    pane: usize,
+    channel: u64,
+    a: usize,
+    b: usize,
+    cx: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+    out: *mut u8,
+) -> arm64::Pair {
+    let previous = native::ELEMENTS.replace((0, 0));
+    COMPOSER_CHANNEL.store(channel, Ordering::Relaxed);
+    let previous_cx = COMPOSER_CX.swap(cx, Ordering::Relaxed);
+    let args = [pane, channel as usize, a, b, cx, d, e, f];
+    // SAFETY: arm64_fields verifies register-only arguments and the output pointer in x8.
+    let built = unsafe { arm64::call_sret(COMPOSER_TRAMP.load(Ordering::Acquire), out, args) };
+    COMPOSER_CX.store(previous_cx, Ordering::Relaxed);
+    native::ELEMENTS.set(previous);
+    // SAFETY: the renderer uses this pane and context to look up the typing editor.
+    let _ = std::panic::catch_unwind(|| unsafe { super::composer::remember(pane, channel, cx) });
+    built
+}
+
 #[cfg(target_arch = "x86_64")]
 type Compose = extern "C-unwind" fn(usize, usize, u64, usize, usize, usize) -> usize;
 
@@ -1208,6 +1258,9 @@ extern "C-unwind" fn compose(out: usize, pane: usize, channel: u64, a: usize, b:
     // SAFETY: set before the entry is patched.
     let original: Compose = unsafe { std::mem::transmute(COMPOSER_TRAMP.load(Ordering::Acquire)) };
     let previous_cx = COMPOSER_CX.swap(c, Ordering::Relaxed);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    // SAFETY: the same pane and Context as remember, borrowed only during this render.
+    let _counter = unsafe { crate::patches::character_counter::begin(pane, c) };
     let built = original(out, pane, channel, a, b, c);
     COMPOSER_CX.store(previous_cx, Ordering::Relaxed);
     native::ELEMENTS.set(previous);
@@ -1307,7 +1360,13 @@ pub fn install(image: &Image) -> String {
         Err(err) => return format!("chat_bar: {err}"),
     };
     #[cfg(target_arch = "aarch64")]
-    let compose = eq_composer_entry as *const () as usize;
+    let (compose, fields) = match super::composer::arm64_fields(image, row.caller, row.render) {
+        Ok(fields) => (compose_entry as *const () as usize, Some(fields)),
+        Err(error) => {
+            crate::log(&format!("composer: {error}"));
+            (eq_composer_entry as *const () as usize, None)
+        }
+    };
     #[cfg(target_arch = "x86_64")]
     let compose = compose as *const () as usize;
     let append = append as *const () as usize;
@@ -1321,7 +1380,7 @@ pub fn install(image: &Image) -> String {
         append
     };
     // SAFETY: `row.caller` is the composer render's only caller. On x86-64 it reads the six arguments the
-    // detour forwards, on arm64 `_eq_composer_entry` keeps every register.
+    // detour forwards. Both arm64 entries forward x0 through x8.
     let hook = match unsafe { Hook::install(row.caller, compose, &COMPOSER_TRAMP) } {
         Ok(h) => h,
         Err(err) => return format!("chat_bar: hook install failed at {:#x}: {err}", row.caller),
@@ -1338,6 +1397,14 @@ pub fn install(image: &Image) -> String {
         return format!("chat_bar: {err}");
     }
     std::mem::forget(hook);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(fields) = fields {
+        let _ = super::composer::FIELDS.set(fields);
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Err(err) = crate::patches::character_counter::install(image, row.render) {
+        crate::log(&format!("CharacterCounter: {err}"));
+    }
     if let Err(err) = crate::patches::better_upload_button::install_menu(image, row.render) {
         crate::log(&format!("BetterUploadButton: {err}"));
     }
@@ -1437,6 +1504,10 @@ mod tests {
                 continue;
             };
             let row = super::action_row(&image).expect("composer action row");
+            if image.arm64 {
+                crate::plugin_api::composer::arm64_fields(&image, row.caller, row.render).expect("live drafts");
+                assert!(crate::plugin_api::composer::arm64_fields(&image, row.caller, row.append).is_err());
+            }
             let mut pins = Pins::open(&image, "chat_bar");
             pins.address("entry", row.render);
             pins.address("caller", row.caller);
@@ -1444,6 +1515,12 @@ mod tests {
             pins.address("attach_row", attach);
             pins.address("action_row", row.site);
             pins.address("append", row.append);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if variable == "EQUICORD_TEST_PE" {
+                let counter = crate::patches::character_counter::locate(&image, row.render).unwrap();
+                pins.address("counter", counter.render.0);
+                pins.address("counter_measure", counter.measure.0);
+            }
             if let Some(layout) = row.children {
                 pins.pin("children_offset", crate::utils::pins::Offset(layout.field));
                 pins.address("send_vtable", layout.send);

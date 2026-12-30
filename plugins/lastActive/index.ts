@@ -7,6 +7,7 @@ import { openChannel, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const cleanups: (() => void)[] = [];
+let request = 0;
 
 async function findLastActive(userId: string, channelId: string | undefined, guildId: string | null | undefined) {
     if (!userId || !channelId) {
@@ -17,9 +18,11 @@ async function findLastActive(userId: string, channelId: string | undefined, gui
     const channel = ChannelStore.getChannel(channelId);
     const guild = channel?.guild_id ?? guildId;
     const resolvedGuildId = channel?.type === 1 || channel?.type === 3 || !guild || guild === "@me" ? null : guild;
+    const token = ++request;
 
     try {
         const messageId = await findAuthorMessage(resolvedGuildId, channelId, userId, "desc");
+        if (token !== request) return;
         if (!messageId) {
             showToast?.("Couldn't find any recent messages from this user.", "critical");
             return;
@@ -27,8 +30,9 @@ async function findLastActive(userId: string, channelId: string | undefined, gui
 
         if (!openChannel?.(channelId, resolvedGuildId, messageId)) showToast?.("Failed to jump to message.", "critical");
     } catch (error) {
+        if (token !== request) return;
         log.error("Error finding last message:", error);
-        showToast?.("Failed to find messages. Check console for details.", "critical");
+        showToast?.("Could not search messages. Try again later.", "critical");
     }
 }
 
@@ -75,6 +79,7 @@ definePlugin({
     },
 
     stop() {
+        request++;
         while (cleanups.length) cleanups.pop()?.();
     },
 });

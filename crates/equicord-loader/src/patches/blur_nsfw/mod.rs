@@ -1,3 +1,6 @@
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod media;
+
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -79,15 +82,15 @@ pub fn locate_blur_nsfw(image: &Image) -> Result<usize, String> {
     }
 }
 
-fn should_blur_active_nsfw_channel() -> bool {
+fn active_blur() -> f32 {
     if !settings_model::get_or("plugins.BlurNSFW.enabled", false) {
-        return false;
+        return 0.0;
     }
     let blur_amount = settings_model::value("plugins.BlurNSFW.blurAmount")
         .and_then(|v| v.as_f64())
-        .unwrap_or(10.0);
-    if blur_amount <= 0.0 {
-        return false;
+        .unwrap_or(10.0) as f32;
+    if !blur_amount.is_finite() || blur_amount <= 0.0 {
+        return 0.0;
     }
     let ctx = crate::plugin_api::extensions::live_context();
     let ch_id = if ctx.channel_id != 0 {
@@ -106,29 +109,29 @@ fn should_blur_active_nsfw_channel() -> bool {
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
     if !ignored.is_empty() && !ch_id.is_empty() {
-        for tok in ignored.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+        for tok in ignored.split(|c: char| c.is_whitespace() || c == ',') {
             let t = tok.trim();
             if !t.is_empty() && (t == ch_id || (!parent_id.is_empty() && t == parent_id)) {
-                return false;
+                return 0.0;
             }
         }
     }
     if settings_model::get_or("plugins.BlurNSFW.blurAllChannels", false) {
-        return true;
+        return blur_amount;
     }
     if ch_id.is_empty() {
-        return false;
+        return 0.0;
     }
     if ch["nsfw"].as_bool() == Some(true) {
-        return true;
+        return blur_amount;
     }
     if !parent_id.is_empty() {
         let parent = crate::api::state::query("channel", parent_id, "");
         if parent["nsfw"].as_bool() == Some(true) {
-            return true;
+            return blur_amount;
         }
     }
-    false
+    0.0
 }
 
 extern "C-unwind" fn blur_nsfw_detour(media_input: *const c_void, filters: u8, policy: *const c_void) -> u8 {
@@ -136,13 +139,18 @@ extern "C-unwind" fn blur_nsfw_detour(media_input: *const c_void, filters: u8, p
     // SAFETY: the trampoline is set before the hook is written and keeps the picker's signature.
     let f: extern "C-unwind" fn(*const c_void, u8, *const c_void) -> u8 = unsafe { std::mem::transmute(orig) };
     let res = f(media_input, filters, policy);
-    if res == 0xff && should_blur_active_nsfw_channel() {
+    if res == 0xff && active_blur() > 0.0 {
         return 4; // ObscureReason::Spoiler
     }
     res
 }
 
 pub fn install(image: &Image) -> String {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    match media::install(image) {
+        Ok(()) => return "BlurNSFW: media hover ready".into(),
+        Err(error) => crate::log(&format!("BlurNSFW: media hover unavailable, {error}")),
+    }
     match locate_blur_nsfw(image) {
         // SAFETY: `target` starts the obscure reason picker and the detour forwards all 3 arguments.
         Ok(target) => {

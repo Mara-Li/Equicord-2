@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use super::locate::{OUTSIDE_DIRECT_AND_SLOT_CALLS, functions_referencing};
 use crate::api::settings_model;
 use crate::components::gpui;
-use crate::utils::flow::{self, Value};
+use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
-use crate::utils::ops::Op;
+use crate::utils::ops::{Cond, Op};
 
 static BLOCK_MARGINS_TRAMP: AtomicUsize = AtomicUsize::new(0);
-static CODEBLOCK_TAG: AtomicU8 = AtomicU8::new(4);
+static CODEBLOCK_TAG: AtomicU8 = AtomicU8::new(u8::MAX);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FixCodeblockGapTargets {
@@ -76,7 +76,71 @@ pub fn locate_fix_codeblock_gap(image: &Image) -> Result<FixCodeblockGapTargets,
     }
 
     let mut callers = BTreeSet::new();
+    let mut tags = BTreeSet::new();
+    let block = Value::Loaded {
+        from: Holder::Argument(0),
+        offset: 0,
+        size: 1,
+    };
     for &renderer in &block_renderers {
+        let Some((start, end)) = image.function_bounds(renderer) else {
+            continue;
+        };
+        let Some((label, _)) = flow::addresses(image, start, end)
+            .into_iter()
+            .find(|&(_, addr)| image.read(addr, 9) == Some(b"codeblock"))
+        else {
+            continue;
+        };
+        let mut cases = Vec::new();
+        let mut last = None;
+        let mut floor = start;
+        flow::walk::<()>(image, start, label, |insn, state| {
+            match insn.op {
+                Op::Branch(target) => {
+                    if let Some(test) = state.test(insn)
+                        && test.lhs == block
+                        && !test.and
+                        && let Value::Constant(value @ 0..=31) = test.rhs
+                    {
+                        match test.cond {
+                            Cond::Equal => cases.push((target, value as u8)),
+                            Cond::Above => last = Some(value as u8),
+                            _ => {}
+                        }
+                    }
+                }
+                Op::LoadIndexed {
+                    base: Some(base),
+                    index,
+                    shift: 2,
+                    offset: 0,
+                    size: 4,
+                    signed: true,
+                    ..
+                } if state.value(index) == block
+                    && let Value::Address(table) = state.value(base)
+                    && let Some(max) = last =>
+                {
+                    for tag in 0..=max {
+                        let Some(offset) = image.read_uint(table + usize::from(tag) * 4, 4) else {
+                            cases.clear();
+                            break;
+                        };
+                        cases.push((table.wrapping_add_signed(offset as i32 as isize), tag));
+                    }
+                }
+                Op::Jump(_) => floor = insn.next(),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        });
+        let mut matching = cases.iter().filter(|(addr, _)| (floor..=label).contains(addr));
+        let Some(&(_, tag)) = matching.next() else { continue };
+        if matching.next().is_some() {
+            continue;
+        }
+        tags.insert(tag);
         for site in image.callers(renderer) {
             if let Some(caller) = image.function_start(site)
                 && caller != renderer
@@ -85,9 +149,9 @@ pub fn locate_fix_codeblock_gap(image: &Image) -> Result<FixCodeblockGapTargets,
             }
         }
     }
-    if callers.is_empty() {
-        return Err("no callers of codeblock block renderers found".to_owned());
-    }
+    let [codeblock_tag] = tags.into_iter().collect::<Vec<_>>()[..] else {
+        return Err("codeblock tag not unique".to_owned());
+    };
 
     let mut counts: std::collections::BTreeMap<(usize, usize), usize> = std::collections::BTreeMap::new();
     for caller in callers {
@@ -119,7 +183,7 @@ pub fn locate_fix_codeblock_gap(image: &Image) -> Result<FixCodeblockGapTargets,
     Ok(FixCodeblockGapTargets {
         block_margins,
         block_margins_inner,
-        codeblock_tag: 4,
+        codeblock_tag,
     })
 }
 

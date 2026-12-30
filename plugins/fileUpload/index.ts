@@ -169,6 +169,14 @@ function finalizeUrl(rawUrl: string): string {
     return url;
 }
 
+const mediaTypes = new Map([
+    ["png", "image/png"], ["apng", "image/apng"], ["jpg", "image/jpeg"], ["jpeg", "image/jpeg"],
+    ["gif", "image/gif"], ["webp", "image/webp"], ["bmp", "image/bmp"], ["ico", "image/x-icon"],
+    ["tiff", "image/tiff"], ["avif", "image/avif"], ["svg", "image/svg+xml"], ["mp4", "video/mp4"],
+    ["webm", "video/webm"], ["ogg", "video/ogg"], ["avi", "video/x-msvideo"], ["wmv", "video/x-ms-wmv"],
+    ["flv", "video/x-flv"], ["mov", "video/quicktime"], ["mkv", "video/x-matroska"],
+]);
+
 type UploadFile = { name: string; bytes: Uint8Array; };
 type UploadSource = string | UploadFile;
 
@@ -186,7 +194,8 @@ function multipart(file: UploadFile, field: string, fields: Record<string, strin
     for (const [key, value] of Object.entries(fields)) {
         header += '--' + boundary + '\r\nContent-Disposition: form-data; name="' + quote(key) + '"\r\n\r\n' + value + '\r\n';
     }
-    header += '--' + boundary + '\r\nContent-Disposition: form-data; name="' + quote(field) + '"; filename="' + quote(file.name) + '"\r\nContent-Type: application/octet-stream\r\n\r\n';
+    const type = mediaTypes.get(getUrlExtension(file.name) ?? "") ?? "application/octet-stream";
+    header += '--' + boundary + '\r\nContent-Disposition: form-data; name="' + quote(field) + '"; filename="' + quote(file.name) + '"\r\nContent-Type: ' + type + '\r\n\r\n';
     const prefix = encoder.encode(header);
     const suffix = encoder.encode("\r\n--" + boundary + "--\r\n");
     const body = new Uint8Array(prefix.length + file.bytes.length + suffix.length);
@@ -197,8 +206,32 @@ function multipart(file: UploadFile, field: string, fields: Record<string, strin
     return body;
 }
 
-function uploadName(name: string) {
-    return settings.store.preserveOriginalFilename ? name : "upload." + (getUrlExtension(name) ?? "bin");
+function uploadName(name: string, bytes?: Uint8Array, contentType?: string | null) {
+    const mime = contentType?.split(";")[0].trim().toLowerCase();
+    let ext = mime && [...mediaTypes].find(([, type]) => type === mime)?.[0];
+    if (bytes) {
+        const header = String.fromCharCode(...bytes.subarray(0, 12));
+        if (header.startsWith("GIF8")) ext = "gif";
+        else if (header.startsWith("\x89PNG")) {
+            ext = String.fromCharCode(...bytes.subarray(0, 4096)).includes("acTL") ? "apng" : "png";
+        } else if (header.startsWith("RIFF") && header.slice(8) === "WEBP") ext = "webp";
+        else if (header.startsWith("\xff\xd8\xff")) ext = "jpg";
+    }
+    ext ||= getUrlExtension(name) ?? "bin";
+    const dot = name.lastIndexOf(".");
+    const base = settings.store.preserveOriginalFilename && name ? (dot > 0 ? name.slice(0, dot) : name) : "upload";
+    return `${base}.${ext}`;
+}
+
+function remoteFilename(url: string): string {
+    const segment = URL.parse(url)?.pathname.split("/").pop() || "upload";
+    let name: string;
+    try {
+        name = decodeURIComponent(segment);
+    } catch {
+        return segment;
+    }
+    return name === "." || name === ".." || /[\/\\\p{Cc}]/u.test(name) ? segment : name;
 }
 
 let generation = 0;
@@ -207,10 +240,9 @@ async function fileFromUrl(url: string): Promise<UploadFile> {
     const session = generation;
     const response = await fetch(url);
     if (!response.ok) throw new Error("Could not download the selected attachment");
-    const name = URL.parse(url)?.pathname.split("/").pop() || "upload";
     const bytes = await response.bytes();
     if (generation !== session) throw new Error("Upload canceled");
-    return { name: uploadName(name), bytes };
+    return { name: uploadName(remoteFilename(url), bytes, response.headers?.get("content-type")), bytes };
 }
 
 function required(value: string, label: string) {
@@ -230,7 +262,8 @@ async function shareX(source: UploadSource): Promise<string> {
     const mode = (cfg.Body || "MultipartFormData").toLowerCase();
     const method = (cfg.RequestMethod || "POST").toUpperCase();
     if (method !== "POST" && method !== "PUT" && method !== "PATCH") throw new Error("Unsupported ShareX request method");
-    const name = typeof source === "string" ? uploadName(URL.parse(source)?.pathname.split("/").pop() || "upload") : source.name;
+    const file = typeof source === "string" ? mode === "json" ? null : await fileFromUrl(source) : source;
+    const name = file?.name ?? uploadName(remoteFilename(String(source)));
     const resolve = (value: string | number | boolean) => String(value)
         .replace(/\$filename\$|\{filename\}/g, () => name)
         .replace(/\$input\$|\{input\}/g, () => typeof source === "string" ? source : name);
@@ -244,7 +277,7 @@ async function shareX(source: UploadSource): Promise<string> {
         headers["content-type"] ??= "application/json";
         body = JSON.stringify(fields);
     } else {
-        const file = typeof source === "string" ? await fileFromUrl(source) : source;
+        if (!file) throw new Error("ShareX requires a file");
         if (mode === "binary") body = file.bytes;
         else if (mode === "multipartformdata" || mode === "formdata") {
             delete headers["content-type"];
@@ -459,7 +492,7 @@ async function upload(source: UploadSource): Promise<string | null> {
         showToast?.(getServiceLabel(selected) + " is not available in Phoenix yet.", "critical");
         return null;
     }
-    if (typeof source !== "string") source = { ...source, name: uploadName(source.name) };
+    if (typeof source !== "string") source = { ...source, name: uploadName(source.name, source.bytes) };
     const candidates = new Set([selected]);
     if (!settings.store.disableFallbacks && (selected === "catbox" || selected === "litterbox")) {
         for (const name of (settings.store.fallbackOrder || DEFAULT_FALLBACK_ORDER).split(/[\n,]/)) {

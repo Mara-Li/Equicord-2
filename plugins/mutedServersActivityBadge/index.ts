@@ -4,31 +4,34 @@ import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
 const muted = new Map<string, number>();
-const speakers = new Map<string, string>();
-const badges = new Map<string, () => void>();
+const speakers = new Map<string, { guild: string; streaming: boolean }>();
+const badges = new Map<string, { streaming: boolean; remove: () => void }>();
 let expiry: ReturnType<typeof setTimeout> | undefined;
 
 function renderBadges() {
     clearTimeout(expiry);
     const now = Date.now();
     let next = Infinity;
-    const active = new Set(speakers.values());
+    const active = new Map<string, boolean>();
+    for (const { guild, streaming } of speakers.values())
+        active.set(guild, streaming || active.get(guild) === true);
     for (const [id, until] of muted) {
         if (until <= now) muted.delete(id);
         else next = Math.min(next, until);
     }
-    for (const [id, remove] of badges) {
-        if (active.has(id) && muted.has(id)) continue;
+    for (const [id, { streaming, remove }] of badges) {
+        if (active.get(id) === streaming && muted.has(id)) continue;
         remove();
         badges.delete(id);
     }
-    for (const id of active) {
+    for (const [id, streaming] of active) {
         if (!muted.has(id) || badges.has(id)) continue;
-        badges.set(id, addServerListElement("muted-voice-" + id, {
+        const remove = addServerListElement("muted-voice-" + id, {
             position: "guild",
-            icon: "icons/VoiceNormal.svg",
+            icon: streaming ? "icons/ScreenStream.svg" : "icons/VoiceNormal.svg",
             badgeColor: "#248046",
-        }, id));
+        }, id);
+        badges.set(id, { streaming, remove });
     }
     if (Number.isFinite(next)) expiry = setTimeout(renderBadges, Math.min(next - now, 2147483647));
 }
@@ -44,7 +47,7 @@ function recordMute(entry: Record<string, any>) {
 
 function recordVoice(state: Record<string, any>) {
     if (!state.user_id) return;
-    if (state.guild_id && state.channel_id) speakers.set(state.user_id, state.guild_id);
+    if (state.guild_id && state.channel_id) speakers.set(state.user_id, { guild: state.guild_id, streaming: state.self_stream === true });
     else speakers.delete(state.user_id);
 }
 
@@ -65,7 +68,7 @@ definePlugin({
     start: refresh,
     stop() {
         clearTimeout(expiry);
-        for (const remove of badges.values()) remove();
+        for (const { remove } of badges.values()) remove();
         badges.clear();
         speakers.clear();
         muted.clear();

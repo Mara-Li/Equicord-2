@@ -1,13 +1,19 @@
 import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, MessageStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { avatarUrlFor } from "@utils/mentionAccessory";
 import { openModal } from "@utils/modal";
 import { openChannel, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 import { timestampFromSnowflake } from "../shared/snowflake";
+
+const CHANNEL_ICONS: Record<number, string> = {
+    2: "VoiceNormal", 5: "Announcements", 10: "Thread", 11: "Thread", 12: "Thread",
+    13: "Stage", 15: "Forum", 16: "ImageText",
+};
 
 const settings = definePluginSettings({
     resendOnFail: {
@@ -114,29 +120,55 @@ definePlugin({
             const guildId = ref.guild_id ?? source?.guild_id;
             const targetGuild = channel?.guild_id ?? message.guild_id;
             const guild = guildId && guildId !== targetGuild ? GuildStore.getGuild(guildId) : null;
-            const recipient = !guildId && source?.type === 1
-                ? source.recipients?.[0] ?? UserStore.getUser(source.recipient_ids?.[0] ?? "")
-                : null;
-            const name = guildId
-                ? source?.name ? `#${source.name}` : "Unknown channel"
-                : source?.name || recipient?.global_name || recipient?.username || "Direct message";
+            let name = guildId ? "unknown channel" : "Unknown User";
+            let image: string | undefined;
+            const icon = guildId ? CHANNEL_ICONS[source?.type ?? 0] ?? "Text" : "At";
+            if (guildId && source?.name) {
+                name = source.name;
+            } else if (!guildId && (source?.type === 1 || source?.type === 3)) {
+                const group = source.type === 3;
+                const names: string[] = [];
+                if (group && source.icon) image = `https://cdn.discordapp.com/channel-icons/${source.id}/${source.icon}.png?size=64`;
+                const recipients = source.recipients?.length ? source.recipients : source.recipient_ids;
+                for (const recipient of group && source.name ? [] : recipients ?? []) {
+                    const id = typeof recipient === "string" ? recipient : recipient?.id;
+                    if (!id) continue;
+                    const user = UserStore.getUser(id) ?? (typeof recipient === "object" ? recipient : undefined);
+                    const label = RelationshipStore.getRelationship(id)?.nickname || user?.global_name || user?.username;
+                    if (label) names.push(label);
+                    if (!group) {
+                        image = avatarUrlFor(id, user).url;
+                        break;
+                    }
+                }
+                name = source.name || names.join(", ") || (group ? "Group DM" : "Direct message");
+            }
             const sent = new Date(timestampFromSnowflake(ref.message_id));
             const children: Equicord.UiNode[] = [];
+            const arrow: Equicord.UiNode = { type: "icon", icon: "icons/ChevronSmallRight.svg", size: 12, color: "muted" };
             if (guildId && guildId !== targetGuild) {
                 const icon = guild?.icon;
-                children.push({
-                    type: "button", id: "forward-guild", action: `server:${guildId}`, label: guild?.name || "View server",
-                    image: icon ? `https://cdn.discordapp.com/icons/${guildId}/${icon}.${icon.startsWith("a_") ? "gif" : "webp"}?size=64` : undefined,
-                    imageSize: 18, size: "small", variant: "secondary",
-                });
+                const server: Equicord.UiNode[] = [];
+                if (icon) {
+                    const src = `https://cdn.discordapp.com/icons/${guildId}/${icon}.${icon.startsWith("a_") ? "gif" : "webp"}?size=64`;
+                    server.push({ type: "image", src, size: 16, radius: 4 });
+                } else if (typeof guild?.name === "string" && guild.name) {
+                    const acronym = guild.name.replace(/'s /g, " ").replace(/\w+/g, word => word[0]).replace(/\s/g, "");
+                    server.push({ type: "text", text: acronym, size: 10, width: 16 });
+                }
+                server.push({ type: "text", text: guild?.name || "View server", size: 14, color: "muted" }, arrow);
+                children.push({ type: "row", align: "center", gap: 2, action: `server:${guildId}`, children: server });
             }
             children.push({
-                type: "row", gap: 4, action: `${guildId ?? ""}:${ref.channel_id}:${ref.message_id}`,
+                type: "row", align: "center", gap: 2, action: `${guildId ?? ""}:${ref.channel_id}:${ref.message_id}`,
                 children: [
-                    { type: "text", text: name, size: 12, color: "link" },
-                    { type: "text", text: sent.toLocaleString(), size: 12, color: "muted" },
+                    image ? { type: "image", src: image, size: 16, radius: 8 }
+                        : { type: "icon", icon: `icons/${icon}.svg`, size: 16, color: "muted" },
+                    { type: "text", text: name, size: 14, color: "muted" },
+                    arrow,
                 ],
             });
+            children.push({ type: "text", text: sent.toLocaleString(), size: 14, color: "muted" });
             return {
                 type: "row",
                 gap: 6,

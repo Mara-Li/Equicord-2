@@ -36,6 +36,7 @@ pub(super) struct Shared {
     #[allow(clippy::type_complexity)]
     pub subscriptions: Mutex<HashMap<(String, String), (u64, Vec<String>)>>,
     pub settings: Mutex<HashMap<String, Value>>,
+    user_settings_waiters: Mutex<Vec<(String, u32)>>,
     pub audio: Mutex<VecDeque<(String, u32, audio_player::Op)>>,
     pub running: Mutex<HashSet<String>>,
     pub scripted: Mutex<HashSet<String>>,
@@ -827,6 +828,7 @@ pub(super) fn plugin_info(shared: &Shared, name: Option<&str>) -> String {
         "description": plugin.description,
         "authors": plugin.authors.iter().map(|dev| json!({ "name": dev.name, "id": dev.id.to_string() })).collect::<Vec<_>>(),
         "tags": plugin.tags,
+        "searchTerms": plugin.search_terms,
         "required": plugin.required,
         "enabledByDefault": plugin.enabled_by_default,
         "requiresRestart": plugin.restart_needed,
@@ -1032,6 +1034,7 @@ pub(super) fn style_op(shared: &Shared, owner: &str, op: &str, payload: &str) ->
             Err(error) => json!({ "error": error }),
         },
         "listThemes" => json!({ "value": crate::api::styles::list_themes() }),
+        "colorTokens" => json!({ "value": crate::components::theme_engine::color_tokens() }),
         "readTheme" => match crate::api::styles::read_theme(payload["name"].as_str().unwrap_or_default()) {
             Ok(css) => json!({ "value": css }),
             Err(error) => json!({ "error": error }),
@@ -1074,7 +1077,23 @@ pub(super) fn style_op(shared: &Shared, owner: &str, op: &str, payload: &str) ->
     .to_string()
 }
 
-pub(super) fn user_settings_op(op: &str, payload: &str) -> String {
+pub(super) fn finish_user_settings(shared: &Shared, result: Result<String, String>) {
+    let json = match crate::plugin_api::user_settings::fill_proto(result) {
+        Ok(loaded) => json!({ "value": loaded }),
+        Err(error) => json!({ "error": error }),
+    }
+    .to_string();
+    let waiters = std::mem::take(&mut *shared.user_settings_waiters.lock().unwrap_or_else(|e| e.into_inner()));
+    for (plugin, id) in waiters {
+        super::send(Task::Settled {
+            plugin,
+            id,
+            json: json.clone(),
+        });
+    }
+}
+
+pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: &str) -> String {
     let payload: Value = serde_json::from_str(payload).unwrap_or_default();
     match op {
         "get" => {
@@ -1095,6 +1114,32 @@ pub(super) fn user_settings_op(op: &str, payload: &str) -> String {
             payload["name"].as_str().unwrap_or_default(),
             &payload["value"],
         ),
+        "loadProto" => {
+            let Some(id) = payload.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                return Value::Null.to_string();
+            };
+            let mut waiters = shared.user_settings_waiters.lock().unwrap_or_else(|e| e.into_inner());
+            waiters.push((owner.to_owned(), id));
+            if waiters.len() > 1 {
+                return Value::Null.to_string();
+            }
+            drop(waiters);
+            rest::send(r#"{"method":"GET","path":"/users/@me/settings-proto/1"}"#, |result| {
+                let proto = result.and_then(|response| {
+                    if !(200..300).contains(&response.status) {
+                        return Err(format!("request failed with status {}", response.status));
+                    }
+                    let body: Value = serde_json::from_str(&response.text).unwrap_or_default();
+                    body["settings"]
+                        .as_str()
+                        .filter(|proto| !proto.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| "User settings are not loaded yet".to_owned())
+                });
+                super::send(Task::UserSettingsLoaded(proto));
+            });
+            Value::Null
+        }
         "applyPatch" => {
             crate::plugin_api::user_settings::apply_local_patch(&payload["patch"]);
             json!({ "ok": true })
@@ -1554,7 +1599,7 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
         "host.extensionOp" => Value::String(extension_op(owner, str_arg(0), str_arg(1))),
         "host.noticeOp" => Value::String(notice_op(owner, str_arg(0), str_arg(1))),
         "host.styleOp" => Value::String(style_op(shared, owner, str_arg(0), str_arg(1))),
-        "host.userSettingsOp" => Value::String(user_settings_op(str_arg(0), str_arg(1))),
+        "host.userSettingsOp" => Value::String(user_settings_op(shared, owner, str_arg(0), str_arg(1))),
         "host.audioOp" => {
             audio_op(shared, owner, str_arg(0), u32_arg(1), str_arg(2));
             Value::Null

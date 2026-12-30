@@ -1,5 +1,5 @@
 import { isPluginEnabled } from "@api/PluginManager";
-import { definePluginSettings, migratePluginSetting, PlainSettings } from "@api/Settings";
+import { definePluginSettings, migratePluginSetting, PlainSettings, SettingsStore } from "@api/Settings";
 import { UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
 import { Devs, EquicordDevs } from "@utils/constants";
@@ -237,10 +237,12 @@ definePlugin({
         if (PlainSettings.plugins.Declutter?.removeOwnNameplate === undefined) {
             settings.plain.removeOwnNameplate = settings.store.removeNameplate;
         }
+        SettingsStore.addChangeListener("plugins.Decor.enabled", updateStyles);
         updateStyles();
     },
 
     stop() {
+        SettingsStore.removeChangeListener("plugins.Decor.enabled", updateStyles);
         removeStyle?.();
         removeStyle = undefined;
     },

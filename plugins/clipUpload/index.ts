@@ -8,6 +8,7 @@ import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 import { getApplicationId } from "../clipsEnhancements/activity";
+import { DISCORD_EPOCH } from "../shared/snowflake";
 
 const CLIP_FOOTER = Uint8Array.from("75756964a1c8529933464db888f083f57a75a5ef".match(/../g)!, pair => parseInt(pair, 16));
 
@@ -50,14 +51,15 @@ definePlugin({
                         showToast?.("Choose a non-empty MP4 or M4V file.", "danger");
                         return;
                     }
-                    let metadata: { applicationName?: string; applicationId?: string; users?: (string | { id?: string; })[]; } | undefined;
+                    let metadata: { applicationName?: string; applicationId?: string; createdAt?: string | number; users?: (string | { id?: string; })[]; } | undefined;
                     for (let i = bytes.lastIndexOf(CLIP_FOOTER[0]); i > 0; i = bytes.lastIndexOf(CLIP_FOOTER[0], i - 1)) {
                         if (!CLIP_FOOTER.every((byte, j) => bytes[i + j] === byte)) continue;
                         const payload = bytes.subarray(i + CLIP_FOOTER.length);
                         try {
                             const parsed = JSON.parse(new TextDecoder().decode(payload));
                             const item = Array.isArray(parsed) ? parsed[0] : parsed;
-                            if (item && typeof item === "object" && (item.applicationName || item.applicationId || item.users)) metadata = item;
+                            if (payload.length < 2) throw new Error();
+                            if (item && typeof item === "object" && (item.applicationName || item.applicationId || item.users || item.createdAt != null)) metadata = item;
                         } catch {
                             showToast?.("Could not read clip metadata.", "danger");
                             return;
@@ -66,13 +68,15 @@ definePlugin({
                         payload.set(new TextEncoder().encode("{}"));
                         break;
                     }
+                    const originalTitle = name.replace(/\.[^.]+$/, "");
+                    const pickedAt = new Date().toISOString();
                     const fields: Record<string, string> = {
-                        Title: name.replace(/\.[^.]+$/, ""),
+                        Title: originalTitle,
                         Filename: name,
                         Message: "",
                         "Application ID": "",
                         "Participant IDs": "",
-                        "Created at": new Date().toISOString(),
+                        "Created at": pickedAt,
                     };
                     const flags: Record<string, boolean> = { Spoiler: false, Remix: false, Thumbnail: false };
                     let uploading = false;
@@ -99,7 +103,14 @@ definePlugin({
                         async onAction(action, value) {
                             if (uploading) return;
                             if (action === "metadata" && metadata) {
-                                if (typeof metadata.applicationName === "string" && metadata.applicationName.trim()) fields.Title = metadata.applicationName;
+                                if ((!fields.Title.trim() || fields.Title === originalTitle) && typeof metadata.applicationName === "string" && metadata.applicationName.trim()) {
+                                    fields.Title = metadata.applicationName.trim();
+                                }
+                                if ((!fields["Created at"].trim() || fields["Created at"] === pickedAt)
+                                    && (typeof metadata.createdAt === "string" || typeof metadata.createdAt === "number")) {
+                                    const created = new Date(metadata.createdAt);
+                                    if (Number.isFinite(created.getTime())) fields["Created at"] = created.toISOString();
+                                }
                                 if (!fields["Application ID"].trim() && typeof metadata.applicationId === "string" && /^\d{17,20}$/.test(metadata.applicationId)) {
                                     fields["Application ID"] = metadata.applicationId;
                                 }
@@ -155,25 +166,40 @@ definePlugin({
                                     body: { content, files: [{ ...clip, file_size: bytes.length, original_content_type: "video/mp4" }] },
                                 });
                                 if (!current()) return;
-                                const slot = reservation.body?.attachments?.[0];
-                                if (!reservation.ok || !slot?.upload_url || !slot.upload_filename) throw new Error();
-                                const put = await fetch(slot.upload_url, { method: "PUT", body: bytes });
+                                if (!reservation.ok) throw reservation;
+                                const response = reservation.body && typeof reservation.body === "object"
+                                    ? reservation.body : JSON.parse(reservation.text);
+                                const slot = response?.attachments?.[0];
+                                if (!slot?.upload_url || !slot.upload_filename) {
+                                    showToast?.("Discord did not return an upload slot.", "danger");
+                                    return;
+                                }
+                                const put = await fetch(slot.upload_url, {
+                                    method: "PUT", headers: { "Content-Type": "video/mp4" }, body: bytes,
+                                });
                                 if (!current()) return;
                                 if (!put.ok) throw new Error();
                                 const sent = await RestAPI.post({
                                     url: url + "/messages",
                                     body: {
                                         content, allowed_mentions: { parse: [] },
+                                        nonce: String((BigInt(Date.now()) - DISCORD_EPOCH) << 22n),
+                                        channel_id: channelId, sticker_ids: [], type: 0,
                                         attachments: [{ ...clip, filesize: bytes.length, uploaded_filename: slot.upload_filename }],
                                     },
                                 });
                                 if (!current()) return;
-                                if (!sent.ok) throw new Error();
+                                if (!sent.ok) throw sent;
                                 generation++;
                                 modal.close();
                                 showToast?.("Clip uploaded.", "success");
-                            } catch {
-                                if (current()) showToast?.("Upload failed. Use a Discord clip with H.264 video and AAC audio.", "danger");
+                            } catch (error) {
+                                if (!current()) return;
+                                const { body, text, message, name } = error as Record<string, any> ?? {};
+                                if (name === "AbortError") showToast?.("Upload canceled.", "danger");
+                                else if (body?.code === 50174 || /not a valid clip/i.test(body?.message ?? text ?? message ?? "")) {
+                                    showToast?.("Use a Discord clip with H.264 video and AAC audio.", "danger");
+                                } else showToast?.("Failed to upload clip.", "danger");
                             } finally {
                                 uploading = false;
                                 if (current()) modal.update({ footer: [{ label: "Upload", action, variant: "primary" }] });

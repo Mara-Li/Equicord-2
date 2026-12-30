@@ -249,14 +249,16 @@ const settings = definePluginSettings({
     },
 });
 
-let held = "";
+const held = new Set<string>();
 let down = 0;
-let pending: number | undefined;
+let pendingSingle: number | undefined;
+let pendingDouble: number | undefined;
 let removeMouse: (() => void) | undefined;
 
 function trackKey(event: KeyboardEvent) {
     if (event.key !== "Backspace" && event.key !== "Delete") return;
-    held = event.type === "keydown" ? event.key.toUpperCase() : "";
+    if (event.type === "keydown") held.add(event.key.toUpperCase());
+    else held.delete(event.key.toUpperCase());
 }
 
 definePlugin({
@@ -273,6 +275,14 @@ definePlugin({
         removeMouse = addSurfacePropsProvider("base", () => ({
             onMouseDownCapture() {
                 down = Date.now();
+                if (pendingSingle !== undefined) {
+                    clearTimeout(pendingSingle);
+                    pendingSingle = undefined;
+                }
+            },
+            onBlurCapture() {
+                held.clear();
+                down = 0;
             },
         }));
     },
@@ -281,9 +291,11 @@ definePlugin({
         removeKeyListener("keyup", trackKey);
         removeMouse?.();
         searches.primary = searches.extra = "";
-        held = "";
+        held.clear();
         down = 0;
-        if (pending !== undefined) clearTimeout(pending);
+        if (pendingSingle !== undefined) clearTimeout(pendingSingle);
+        if (pendingDouble !== undefined) clearTimeout(pendingDouble);
+        pendingSingle = pendingDouble = undefined;
     },
     onMessageClick(msg, channel, event) {
         const me = UserStore.getCurrentUser()?.id;
@@ -295,24 +307,35 @@ definePlugin({
         const count = event.detail;
         const duration = down ? Date.now() - down : 0;
         down = 0;
-        if (pending !== undefined) clearTimeout(pending);
-        if (duration > s.selectionHoldTimeout || (count === 2 && duration >= s.doubleClickHoldThreshold)) return;
+        if (pendingSingle !== undefined) {
+            clearTimeout(pendingSingle);
+            pendingSingle = undefined;
+        }
+        if (count >= 2 && pendingDouble !== undefined) {
+            clearTimeout(pendingDouble);
+            pendingDouble = undefined;
+        }
+        if (duration > s.selectionHoldTimeout || (count === 2 && duration >= s.doubleClickHoldThreshold)) {
+            held.clear();
+            return;
+        }
         if (count < 1 || count > 3 || (count === 3 && !s.deferDoubleClickForTriple)) return;
         const single = own ? s.singleClickAction : s.singleClickOthersAction;
         const double = own ? s.doubleClickAction : s.doubleClickOthersAction;
         const action = count === 1 ? single : count === 2 ? double : s.tripleClickAction;
         const modifier = count === 1 ? (own ? s.singleClickModifier : s.singleClickOthersModifier)
             : count === 2 ? s.doubleClickModifier : s.tripleClickModifier;
-        const modifiers = [held, event.shiftKey && "SHIFT", event.ctrlKey && "CTRL", event.altKey && "ALT"].filter(Boolean);
-        if (action === "NONE" || (modifier === "NONE" ? modifiers.length : !modifiers.includes(modifier))) return;
+        const modifiers = [...held, event.shiftKey && "SHIFT", event.ctrlKey && "CTRL", event.altKey && "ALT"].filter(Boolean);
+        if (action === "NONE" || (modifier === "NONE" ? count !== 2 && modifiers.length : !modifiers.includes(modifier))) return;
         if (action === "EDIT" || action === "REPLY") return;
         const threadId = msg.thread?.id ?? (msg.flags & 32 ? msg.id : undefined);
         if (action === "OPEN_THREAD" && (!threadId || !openChannel)) return;
         if (action === "DELETE" && !own && !PermissionStore.can(PermissionsBits.MANAGE_MESSAGES, channel)
             && msg.interaction_metadata?.authorizing_integration_owners?.[1] !== me) return;
-        held = "";
+        held.clear();
         event.preventDefault();
         const perform = async () => {
+            if (count === 2 && channel.guild_id && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return;
             const path = `/channels/${channel.id}/messages/${msg.id}`;
             const link = `https://discord.com/channels/${channel.guild_id ?? "@me"}/${channel.id}/${msg.id}`;
             if (action === "DELETE") await RestAPI.del(path);
@@ -342,9 +365,13 @@ definePlugin({
                     if (!first) await new Promise<void>(resolve => setTimeout(resolve, 300));
                     const url = path + "/reactions/" + encodeURIComponent(emoji) + "/@me";
                     const reacted = first && msg.reactions?.some((r: any) => r.me && (r.emoji.id ? r.emoji.name + ":" + r.emoji.id : r.emoji.name) === emoji);
-                    if (reacted) await RestAPI.del(url);
-                    else await RestAPI.put(url);
                     first = false;
+                    try {
+                        if (reacted) await RestAPI.del(url);
+                        else await RestAPI.put(url);
+                    } catch (error) {
+                        console.error("MessageClickActions reaction failed", error);
+                    }
                 }
             } else {
                 const [text, notice] = action === "COPY_LINK" ? [link, "Link copied!"]
@@ -354,10 +381,18 @@ definePlugin({
                 if (copyToClipboard?.(text)) showToast?.(notice, "success");
             }
         };
-        const defer = count === 1 ? modifier === "NONE" && double !== "NONE" && s.doubleClickModifier === "NONE"
-            : count === 2 && s.deferDoubleClickForTriple && s.tripleClickAction !== "NONE" && modifier === s.tripleClickModifier;
-        if (defer) pending = setTimeout(() => void perform().catch(() => {}), s.clickTimeout);
-        else void perform().catch(() => {});
+        if (count === 1 && modifier === "NONE" && double !== "NONE" && s.doubleClickModifier === "NONE") {
+            pendingSingle = setTimeout(() => {
+                pendingSingle = undefined;
+                void perform().catch(() => {});
+            }, s.clickTimeout);
+        } else if (count === 2 && s.deferDoubleClickForTriple && s.tripleClickAction !== "NONE"
+            && modifier === s.tripleClickModifier && (modifier !== "NONE" || !modifiers.length)) {
+            pendingDouble = setTimeout(() => {
+                pendingDouble = undefined;
+                void perform().catch(() => {});
+            }, s.clickTimeout);
+        } else void perform().catch(() => {});
     },
 });
 

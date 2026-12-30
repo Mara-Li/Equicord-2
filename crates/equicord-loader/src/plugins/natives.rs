@@ -227,6 +227,9 @@ fn open_external(args: &Value) -> Result<Value, String> {
     if !valid_scheme {
         return Err("openExternal requires a URL with an allowed scheme".to_owned());
     }
+    if crate::patches::open_in_app::open_short_link(&url) {
+        return Ok(Value::Null);
+    }
     let url = crate::patches::open_in_app::rewrite(&url).unwrap_or(url);
     // Keep discord:// deep links inside the running Phoenix .app bundle instead of
     // letting LaunchServices route them to Discord Stable. GPUI's open_url cannot pick the app.
@@ -723,7 +726,12 @@ try {
     register("spawnMpv", spawn_mpv);
     register("downloadToDownloads", download_to_downloads);
     register("messageLoggerFiles", super::message_logger::request);
+    register(
+        "downloadAttachment",
+        super::download_all_attachments::download_attachment,
+    );
     register("downloadAttachments", super::download_all_attachments::download);
+    register("transcribeVoiceMessage", super::voice_message_transcriber::start);
     register("showItemInFolder", show_item_in_folder);
     register("copyToClipboard", copy_to_clipboard);
     register("readClipboard", read_clipboard);

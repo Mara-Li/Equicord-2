@@ -5,7 +5,10 @@
 - `decode(bytes)` reads a Uint8Array and returns RGBA frames with width, height, data and delay in milliseconds. GIF keeps its animation. PNG, JPEG and WebP return one frame.
 - `text(width, text, options)` returns a frame with centered, word-wrapped text. Height includes 1.2 times the font size per line and padding on both sides. Long words clip. Text takes 1 to 2048 UTF-8 bytes. Options are `font` (system sans-serif, serif or monospace), `size` (1 to 128 px, default 16), `padding` (0 to 128 px, default 0), `color` and `background` (0xRRGGBBAA, black on transparent by default). The default font is sans-serif. Linux needs DejaVu.
 - `canvas(width, height, layers)` returns a transparent frame with each `{ image, x, y, width, height }` layer scaled with nearest-neighbor sampling, clipped and drawn over earlier layers. Optional `flipX` and `flipY` mirror the source before `rotate` turns it clockwise by 0, 90, 180 or 270 degrees. Scaling to the destination rectangle comes last.
+- `thumbnail(bytes, maxSide)` returns a static lossless WebP as a Uint8Array. It fits the first frame within 1 to 512 pixels per side without enlarging it.
 - `encodePng(frame)` and `encodeGif(frames)` return a Uint8Array. GIF frames need matching dimensions. Delay rounds to 10 ms and playback loops.
+
+Modal buttons accept a static WebP data URL in `image`. Each modal can show up to 100 previews, each at most 160 pixels per side and 160 KiB of base64 text.
 
 Two jobs can run at once. Input files are limited to 8 MiB. Each axis is limited to 4096 pixels. A job accepts up to 120 frames or layers and 16,777,216 pixels in total, counted separately for source and scaled layers.
 

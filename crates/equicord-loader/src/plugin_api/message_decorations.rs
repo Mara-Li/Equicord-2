@@ -40,8 +40,6 @@ mod native_accessories;
 mod header;
 
 pub(crate) use native_accessories::runtime::append_icon;
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) use native_accessories::runtime::{gif_folder_node, prepend_gif_collections};
 #[cfg(any(
     all(target_arch = "x86_64", any(windows, target_os = "linux")),
     all(target_os = "macos", target_arch = "aarch64")
@@ -52,6 +50,8 @@ pub(crate) use native_accessories::runtime::hosts_views;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) use native_accessories::runtime::profile_tabs_box;
 pub(crate) use native_accessories::runtime::typing_bar_box;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use native_accessories::runtime::{append_file_copy, gif_folder_node, prepend_gif_collections};
 
 static MESSAGE_ROW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static ROW_THEME_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -1115,7 +1115,7 @@ fn render_edit_history_lines(g: &Gpui, history: &crate::api::state::MessageRowOv
 
 /// Wrap an `AnyElement` inside a collapsed 0x0 `overflow: Hidden` / `opacity: 0` `Div`
 /// so GPUI retains ownership and drops its `Rc<ArenaCell>` cleanly instead of leaking it.
-fn hidden_wrapper(g: &Gpui, orig: [u64; 4]) -> gpui::Div {
+pub(super) fn hidden_wrapper(g: &Gpui, orig: [u64; 4]) -> gpui::Div {
     let wrap = g.style(g.div(), |style| {
         style.px::<2>(style.layout.size, 0.0);
         style.px::<2>(style.layout.min_size, 0.0);
@@ -1484,6 +1484,8 @@ fn extract_row_ids(row_self: *const u8) -> (u64, u64) {
 }
 
 fn eq_message_row_pre(row_self: *const u8) -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    FILE_INDEX.set(0);
     let (row_msg_id, row_ch_id) = extract_row_ids(row_self);
     remember_rendered(row_ch_id, row_msg_id);
     RENDERING_ROW.set((row_ch_id, row_msg_id));
@@ -1576,9 +1578,14 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
     });
     if let Display::Cover { key, click } = warning {
         let g = Gpui;
-        let cover = content_warning::cover(&g, hidden_wrapper(&g, orig), row_msg_id, key, click);
+        let cover = content_warning::cover(&g, orig, row_msg_id, key, click);
         g.into_any(cover, out.cast());
         return;
+    }
+    let hovered_warning = matches!(warning, Display::Hovered(_));
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if row_msg_id != 0 && msg_override.is_none() && !hovered_warning {
+        gpui::surface_layers::wiggly_text::remember(row_msg_id, || rendered_message_content(row_self));
     }
     let has_visual_override = msg_override.as_ref().is_some_and(|ov| {
         ov.hide_media
@@ -1593,9 +1600,20 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
     let clicks = row_msg_id != 0
         && row_ch_id != 0
         && (crate::api::gateway::has_before(MESSAGE_CLICK) || crate::api::gateway::has_after(MESSAGE_CLICK));
+    #[cfg(any(
+        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    let theme = gpui::surface_css::MessageTheme::for_row(row_ch_id, row_msg_id);
+    #[cfg(not(any(
+        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    let theme = None::<()>;
     if !has_visual_override
+        && theme.is_none()
         && !clicks
-        && warning == Display::Original
+        && !hovered_warning
         && !ROW_SLOTS
             .iter()
             .any(|slot| crate::plugin_api::extensions::has_visible_slot(slot))
@@ -1666,7 +1684,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
         g.into_any(hidden_wrapper(&g, orig), out.cast());
         return;
     }
-    let accessory_warning = super::message_accessories::content_warning(row_ch_id, row_msg_id);
+    let accessory_warning = super::message_accessories::content_warning(row_ch_id, row_msg_id, &warning);
     if let Some(click) = accessory_warning
         && (click || hovered_message_id() != row_msg_id)
     {
@@ -1693,6 +1711,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
     }
     let accessories: Vec<_> = accessory_children.into_iter().flatten().collect();
     if decorations.is_empty()
+        && theme.is_none()
         && nickname_icons.is_empty()
         && accessories.is_empty()
         && leading.is_empty()
@@ -1701,7 +1720,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
         && popovers.is_empty()
         && !has_visual_override
         && !clicks
-        && warning == Display::Original
+        && !hovered_warning
     {
         return;
     }
@@ -1958,6 +1977,13 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
         outer = g.deferred_overlay(outer, bar, None);
     }
 
+    #[cfg(any(
+        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    if let Some(theme) = theme {
+        theme.attach(&outer);
+    }
     // SAFETY: `orig` was moved into `outer`; `into_any` writes the replacement `AnyElement` into `out`.
     g.into_any(outer, out.cast());
 }
@@ -2257,6 +2283,18 @@ fn on_popover_tooltip(key: u64, entered: bool, _app: *mut c_void) {
             crate::bridge::dispatch_event("equicord:extension-tooltip", payload);
         }
     }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+thread_local! {
+    static FILE_INDEX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn next_file_scope() -> u64 {
+    let index = FILE_INDEX.get();
+    FILE_INDEX.set(index.wrapping_add(1));
+    RENDERING_ROW.get().1.rotate_left(8) ^ index
 }
 
 struct RowRenderGuard(bool);

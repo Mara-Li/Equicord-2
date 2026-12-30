@@ -1863,6 +1863,12 @@ pub(super) fn observe_composer_expression(window: *mut c_void) {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use surface_refs::composer_focused;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use surface_transition::animate_text_color;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn composer_controls_pinned() -> bool {
     surface_refs::composer_controls_pinned()
 }

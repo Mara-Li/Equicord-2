@@ -9,7 +9,7 @@ function isCopyServerInfoRow(item: Equicord.ContextMenuRow | null | undefined): 
     if (!item || typeof item !== "object") return false;
     const id = typeof item.id === "string" ? item.id.toLowerCase() : "";
     const label = typeof item.label === "string" ? item.label.trim().toLowerCase() : "";
-    return id === "copy-server-info" || id.includes("copy-server-info") || label === "copy server info";
+    return id === "copy-server-info" || label === "copy server info";
 }
 
 function buildFallbackItems(guildId: string): Equicord.ContextMenuRow[] {

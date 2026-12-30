@@ -132,9 +132,13 @@ pub enum AppRefusal {
     Full,
 }
 
+pub(crate) fn app_tasks_ready() -> bool {
+    TRAMPOLINE.load(Ordering::Acquire) != 0
+}
+
 // Runs task on the main thread with &mut App when effects next flush.
 pub fn on_app(task: fn(*mut c_void)) -> Result<(), AppRefusal> {
-    if TRAMPOLINE.load(Ordering::Acquire) == 0 {
+    if !app_tasks_ready() {
         return Err(AppRefusal::NotHooked);
     }
     queue_task(&mut TASKS.lock().unwrap_or_else(|err| err.into_inner()), task)?;
@@ -151,7 +155,7 @@ fn queue_task(tasks: &mut Vec<fn(*mut c_void)>, task: fn(*mut c_void)) -> Result
 }
 
 pub fn run_on_app(task: impl FnOnce(*mut c_void) + Send + 'static) -> bool {
-    if TRAMPOLINE.load(Ordering::Acquire) == 0 {
+    if !app_tasks_ready() {
         return false;
     }
     APP_TASKS

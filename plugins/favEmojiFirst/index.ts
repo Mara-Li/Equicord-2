@@ -1,7 +1,7 @@
 import { addContextMenuItem } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
-import { FrecencyStore, GuildStore, MessageStore } from "@api/Stores";
+import { FrecencyStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { confirmAction, openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
@@ -40,6 +40,24 @@ function persistAliases(): void {
     })));
 }
 
+function sameEmoji(a: string, b: string): boolean {
+    const id = a.match(/^<a?:\w+:(\d+)>$/)?.[1];
+    return a === b || (id !== undefined && id === b.match(/^<a?:\w+:(\d+)>$/)?.[1]);
+}
+
+function saveAlias(key: string, target: string): boolean {
+    if (Object.hasOwn(aliasMap, key) && !sameEmoji(aliasMap[key], target)) {
+        showToast?.("Duplicate alias", "warning");
+        return false;
+    }
+    for (const [alias, emoji] of Object.entries(aliasMap)) {
+        if (alias !== key && sameEmoji(emoji, target)) delete aliasMap[alias];
+    }
+    aliasMap[key] = target;
+    persistAliases();
+    return true;
+}
+
 function expandAliases(content: string): string {
     if (!content || Object.keys(aliasMap).length === 0) return content;
     return content.replace(/<a?:[a-zA-Z0-9_]+:\d+>|:([a-z0-9_]{2,32}):/gi, (full, name?: string) => {
@@ -69,12 +87,7 @@ function editAlias(target: string, existing?: string) {
             const key = normalizeAlias(input);
             const error = validateAlias(input);
             if (error) return showToast?.(error, "warning");
-            if (key !== existing && Object.hasOwn(aliasMap, key) && aliasMap[key] !== target) {
-                return showToast?.("Duplicate alias", "warning");
-            }
-            if (existing && existing !== key) delete aliasMap[existing];
-            aliasMap[key] = target;
-            persistAliases();
+            if (!saveAlias(key, target)) return;
             modal.close();
             showToast?.(`Alias set for ${target}.`, "success");
         },
@@ -174,14 +187,9 @@ const settings = definePluginSettings({
                     return;
                 }
                 const key = normalizeAlias(draftAlias);
-                if (Object.hasOwn(aliasMap, key) && aliasMap[key] !== target) {
-                    showToast?.(`Duplicate alias :${key}: already exists.`, "warning");
-                    return;
-                }
-                aliasMap[key] = target;
+                if (!saveAlias(key, target)) return;
                 draftAlias = "";
                 draftEmoji = "";
-                persistAliases();
                 showToast?.(`Alias set: :${key}: -> ${target}`, "success");
                 return;
             }
@@ -243,6 +251,7 @@ definePlugin({
 
     async start() {
         active = true;
+        if (UserStore.getCurrentUser()?.id) void FrecencyStore.load().catch(() => {});
         const runId = ++currentRunId;
         const saved = await DataStore.get<Record<string, any>>(UPSTREAM_ALIAS_KEY)
             ?? await DataStore.get<Record<string, any>>(ALIAS_KEY);
@@ -294,8 +303,7 @@ definePlugin({
                 const favorites = new Set(FrecencyStore.getCurrentValue()?.favoriteEmojis.emojis);
                 const items = [...targets].sort(([a], [b]) => Number(favorites.has(b)) - Number(favorites.has(a)))
                     .map(([id, target], index) => {
-                        const existing = Object.keys(aliasMap).find(key => aliasMap[key] === target ||
-                            (/^\d+$/.test(id) && aliasMap[key].endsWith(`:${id}>`)));
+                        const existing = Object.keys(aliasMap).find(key => sameEmoji(aliasMap[key], target));
                         const name = target.match(/^<a?:(\w+):\d+>$/)?.[1];
                         return {
                             id: `alias-${index}`,
@@ -313,6 +321,12 @@ definePlugin({
             addContextMenuItem("message-actions", menuItem),
             addContextMenuItem("textarea-context", menuItem),
         );
+    },
+
+    gateway: {
+        READY() {
+            void FrecencyStore.load().catch(() => {});
+        },
     },
 
     stop() {

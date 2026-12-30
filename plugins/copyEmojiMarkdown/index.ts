@@ -62,12 +62,19 @@ definePlugin({
     },
 
     start() {
-        cleanups.push(addContextMenuItem("expression-picker", {
+        const item = {
             icon: "icons/Copy.svg",
             id: "vc-copy-emoji-markdown",
             label: "Copy Emoji Markdown",
-            render({ emojiId }) {
+            render({ emojiId, channelId, messageId }: Equicord.ContextMenuContext) {
                 if (!emojiId) return null;
+                if (channelId && messageId) {
+                    const message = MessageStore.getMessage(channelId, messageId);
+                    const match = message?.content?.matchAll(/<(a?):(\w+(?:~\d+)?):(\d{1,20})>/g);
+                    for (const [, animated, name, id] of match ?? []) {
+                        if (id === emojiId) return { onClick: () => copyMarkdown(customMarkdown(name, id, !!animated)) };
+                    }
+                }
                 for (const guild of GuildStore.getGuilds()) {
                     if (!Array.isArray(guild.emojis)) continue;
                     const emoji = guild.emojis.find((item: any) => String(item?.id) === emojiId);
@@ -81,7 +88,8 @@ definePlugin({
                 }
                 return null;
             },
-        }));
+        };
+        cleanups.push(addContextMenuItem("expression-picker", item), addContextMenuItem("image-context", item));
     },
 
     stop() {

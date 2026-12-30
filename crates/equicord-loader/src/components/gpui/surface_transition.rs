@@ -388,6 +388,33 @@ fn opacity_lerp(start: f32, end: f32, progress: f32) -> f32 {
     (start + (end - start) * progress).clamp(0.0, 1.0)
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn animate_text_color(view: u64, value: [f32; 4], duration: f32) -> [f32; 4] {
+    use crate::api::styles::{hsl_to_rgb, rgb_to_hsla};
+    thread_local! {
+        static COLORS: RefCell<HashMap<ElementId, Animated<[f32; 4]>>> = RefCell::new(HashMap::new());
+    }
+    let now = Instant::now();
+    let timing = Timing {
+        duration,
+        ..Timing::default()
+    };
+    let (color, running) = COLORS.with_borrow_mut(|entries| {
+        remembered(entries, ElementId::Surface(view), value, now).update(now, value, timing, |from, to, progress| {
+            let a = hsl_to_rgb(from[0], from[1], from[2]);
+            let b = hsl_to_rgb(to[0], to[1], to[2]);
+            rgb_to_hsla(
+                opacity_lerp(a[0], b[0], progress),
+                opacity_lerp(a[1], b[1], progress),
+                opacity_lerp(a[2], b[2], progress),
+                opacity_lerp(from[3], to[3], progress),
+            )
+        })
+    });
+    super::surface_hooks::schedule_motion_frame(running);
+    color
+}
+
 pub(super) fn animate_opacity(id: ElementId, value: f32, timing: Timing) -> (f32, bool) {
     let now = Instant::now();
     OPACITY.with_borrow_mut(|entries| remembered(entries, id, value, now).update(now, value, timing, opacity_lerp))

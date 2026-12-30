@@ -71,14 +71,25 @@ type Source = { kind: "member" | "ch" | "guild"; id: string; };
 type Drag = { x: number; y: number; channel: string; source?: Source; target?: Equicord.SurfaceElement; };
 let drag: Drag | undefined;
 let removeSurface: (() => void) | undefined;
+const invites = new Map<string, { code: string; expiresAt: number | null; }>();
 
 function sourceAt(path: Equicord.SurfaceElement[], x: number, y: number): Source | undefined {
     for (const node of path) {
-        const { nativeId: kind, nativeKey: id } = node;
+        const { nativeId, nativeKey: id } = node;
+        const kind = nativeId === "dm-wrap" || nativeId === "dm-row-frame" ? "ch" : nativeId;
         if (!id || !/^\d{16,20}$/.test(id) || (kind !== "ch" && kind !== "member" && kind !== "guild")) continue;
         const rect = node.getBoundingClientRect();
         if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) continue;
-        if (kind === "ch" && !ChannelStore.getChannel(id)) continue;
+        if (kind === "ch") {
+            const channel = ChannelStore.getChannel(id);
+            if (!channel) continue;
+            if (channel.type === 1) {
+                const recipient = channel.recipients?.[0];
+                const userId = recipient?.id ?? recipient ?? channel.recipient_ids?.[0];
+                if (typeof userId !== "string" || !/^\d{16,20}$/.test(userId)) continue;
+                return { kind: "member", id: userId };
+            }
+        }
         if (kind === "member" && !UserStore.getUser(id)) continue;
         if (kind === "guild" && !GuildStore.getGuild(id)) continue;
         return { kind, id };
@@ -99,7 +110,7 @@ definePlugin({
                 if (event.button !== 0 || !channel || event.defaultPrevented) return;
                 const { clientX: x, clientY: y } = event;
                 const path = event.composedPath();
-                if (path.some(node => ["member-list", "channel-list-box", "rail"].includes(node.nativeId ?? ""))) {
+                if (path.some(node => ["member-list", "channel-list-box", "rail", "dm-wrap", "dm-row-frame"].includes(node.nativeId ?? ""))) {
                     drag = { x, y, channel, source: sourceAt(path, x, y) };
                 }
             },
@@ -117,6 +128,7 @@ definePlugin({
         }));
     },
     stop() {
+        invites.clear();
         removeSurface?.();
         removeSurface = undefined;
         drag = undefined;
@@ -137,7 +149,9 @@ definePlugin({
                 return;
             }
             if (kind === "ch") {
-                const guild = ChannelStore.getChannel(id)?.guild_id;
+                const channel = ChannelStore.getChannel(id);
+                if (!channel) return;
+                const guild = channel.guild_id;
                 insertTextIntoChatInputBox(!guild || settings.store.channelOutput === "link"
                     ? `https://discord.com/channels/${guild || "@me"}/${id}`
                     : `<#${id}>`);
@@ -154,33 +168,58 @@ definePlugin({
             const channel = preferred.map(key => channels.find(ch => ch.id === key)).find(Boolean) ??
                 channels.sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id))[0];
             if (!channel) {
-                showToast?.("No channel available for invites.", "warning");
+                showToast?.("No channel available for invites.", "critical");
                 return;
             }
+            const reuse = settings.store.reuseExistingInvites;
             try {
                 const url = `/channels/${channel.id}/invites`;
-                let code: string | undefined;
-                if (settings.store.reuseExistingInvites) {
+                let code: string;
+                let expiresAt: number | null;
+                let limited: boolean;
+                if (reuse) {
+                    const cached = invites.get(id);
+                    if (cached && (cached.expiresAt === null || cached.expiresAt > Date.now())) {
+                        insertTextIntoChatInputBox(`https://discord.gg/${cached.code}`);
+                        return;
+                    }
                     const { body } = await RestAPI.get({ url });
-                    code = body.find((invite: Record<string, any>) =>
+                    const match = body.find((invite: Record<string, any>) =>
                         typeof invite?.code === "string" && invite.code &&
                         (!invite.expires_at || Date.parse(invite.expires_at) > Date.now()) &&
                         (!invite.max_uses || invite.uses == null || invite.uses < invite.max_uses)
-                    )?.code;
+                    );
+                    if (!match) {
+                        showToast?.("No reusable invite available.", "critical");
+                        return;
+                    }
+                    code = match.code;
+                    expiresAt = match.expires_at ? Date.parse(match.expires_at) : null;
+                    limited = !!match.max_uses;
                 } else {
+                    const maxAge = settings.store.inviteExpireAfter;
+                    const maxUses = settings.store.inviteMaxUses;
                     const { body } = await RestAPI.post({ url, body: {
-                        max_age: settings.store.inviteExpireAfter,
-                        max_uses: settings.store.inviteMaxUses,
+                        max_age: maxAge,
+                        max_uses: maxUses,
                         temporary: settings.store.inviteTemporaryMembership,
                         unique: true,
                     } });
+                    if (!body?.code) {
+                        showToast?.("Unable to create invite.", "critical");
+                        return;
+                    }
                     code = body.code;
+                    expiresAt = maxAge ? Date.now() + maxAge * 1000 : null;
+                    limited = !!maxUses;
                 }
-                if (!removeSurface || drop.channel !== SelectedChannelStore.getChannelId()) return;
-                if (code) insertTextIntoChatInputBox(`https://discord.gg/${code}`);
-                else showToast?.("No invite available.", "warning");
+                if (!removeSurface) return;
+                if (limited) invites.delete(id);
+                else invites.set(id, { code, expiresAt });
+                if (!reuse) showToast?.("Invite created.", "success");
+                if (drop.channel === SelectedChannelStore.getChannelId()) insertTextIntoChatInputBox(`https://discord.gg/${code}`);
             } catch {
-                showToast?.("Could not get an invite.", "critical");
+                showToast?.(reuse ? "Unable to reuse invite." : "Unable to create invite.", "critical");
             }
         },
     },

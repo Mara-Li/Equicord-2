@@ -1,4 +1,6 @@
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
+import { isPluginEnabled } from "@api/PluginManager";
+import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, PresenceStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
@@ -15,7 +17,41 @@ const settings = definePluginSettings({
 });
 
 const mutedChannels = new Map<string, number>();
+const previews = new Map<string, Record<string, any>>();
 let timer: number | undefined;
+let batchTimer: number | undefined;
+let session = 0;
+
+function loadPreviews() {
+    const started = ++session;
+    clearTimeout(batchTimer);
+    previews.clear();
+    const channels = ChannelStore.getChannels()
+        .filter(c => (c.type === 1 || c.type === 3) && /^\d+$/.test(c.last_message_id))
+        .sort((a, b) => Number(BigInt(b.last_message_id) - BigInt(a.last_message_id)))
+        .slice(0, 25)
+        .filter(c => !MessageStore.getMessages(c.id, 1).length);
+
+    async function nextBatch() {
+        if (started !== session) return;
+        await Promise.allSettled(channels.splice(0, 5).map(async channel => {
+            const { id, last_message_id: last } = channel;
+            if (settings.store.hideMuted && (mutedChannels.get(id) ?? 0) > Date.now()) return;
+            if (!ChannelStore.getChannel(id) || MessageStore.getMessages(id, 1).length) return;
+            const pending = { id: last };
+            previews.set(id, pending);
+            const response = await RestAPI.get<any[]>({ url: `/channels/${id}/messages`, query: { limit: 1 } }).catch(() => null);
+            if (previews.get(id) !== pending) return;
+            const message = Array.isArray(response?.body) && response.body[0];
+            if (message?.channel_id === id && message.id === last) previews.set(id, { ...message, ...pending });
+            else previews.delete(id);
+        }));
+        if (started !== session) return;
+        refreshMemberListDecorators();
+        if (channels.length) batchTimer = setTimeout(nextBatch, 3000);
+    }
+    if (channels.length) void nextBatch();
+}
 
 function ingestGuildSettings(entry: Record<string, any>): void {
     if (entry?.guild_id || !Array.isArray(entry?.channel_overrides)) return;
@@ -49,6 +85,7 @@ definePlugin({
 
     start() {
         GuildStore.getGuildSettings().forEach(ingestGuildSettings);
+        loadPreviews();
         timer = setInterval(() => refreshMemberListDecorators(), 60000);
     },
 
@@ -71,7 +108,14 @@ definePlugin({
             }
         }
         if (muted) return null;
-        const message = id && id !== recent?.id ? MessageStore.getMessage(channelId, id) : recent;
+        const fetched = previews.get(channelId);
+        const message = id && id !== recent?.id
+            ? MessageStore.getMessage(channelId, id) ?? (fetched?.id === id && fetched?.author ? fetched : undefined)
+            : recent;
+        if (channel.type === 1 && (user?.system || message?.author?.system)) {
+            items.push({ belowName: true, text: "Official Discord Message" });
+            return items;
+        }
         if (!message || message.deleted) {
             const recipients = channel.recipient_ids ?? channel.recipients;
             if (channel.type === 3 && recipients?.length) items.push({ belowName: true, text: (recipients.length + 1) + " Members" });
@@ -109,12 +153,16 @@ definePlugin({
         const chars = Array.from(preview);
         items.push({
             belowName: true, icon, size: 12,
+            showActivityIcons: !!user?.id && isPluginEnabled("BetterActivities"),
             text: chars.length > 32 ? chars.slice(0, 31).join("") + "…" : preview,
         });
         return items;
     },
 
     stop() {
+        session++;
+        clearTimeout(batchTimer);
+        previews.clear();
         if (timer !== undefined) clearInterval(timer);
         timer = undefined;
         mutedChannels.clear();
@@ -125,6 +173,7 @@ definePlugin({
             mutedChannels.clear();
             const entries = Array.isArray(data?.user_guild_settings) ? data.user_guild_settings : data?.user_guild_settings?.entries ?? [];
             for (const entry of entries) ingestGuildSettings(entry);
+            loadPreviews();
             refreshMemberListDecorators();
         },
         USER_GUILD_SETTINGS_UPDATE(entry: Record<string, any>) {
@@ -132,7 +181,14 @@ definePlugin({
             if (!entry.guild_id) refreshMemberListDecorators();
         },
         MESSAGE_CREATE: refreshDm,
-        MESSAGE_UPDATE: refreshDm,
+        MESSAGE_UPDATE(data) {
+            const preview = previews.get(data.channel_id);
+            if (preview && preview.id === data.id) Object.assign(preview, data);
+            if (!data.guild_id && data.channel_id) refreshMemberListDecorators();
+        },
+        CHANNEL_DELETE({ id }) {
+            previews.delete(id);
+        },
         MESSAGE_DELETE: refreshDm,
         MESSAGE_DELETE_BULK: refreshDm,
         "equicord:messages-loaded"({ channelId }: { channelId: string; }) {
@@ -143,5 +199,10 @@ definePlugin({
 });
 
 function refreshDm(message: Record<string, any>) {
-    if (!message?.guild_id && message?.channel_id) refreshMemberListDecorators();
+    if (message?.guild_id || !message?.channel_id) return;
+    const preview = previews.get(message.channel_id);
+    if (preview && (message.author || message.id === preview.id || message.ids?.includes(preview.id))) {
+        previews.delete(message.channel_id);
+    }
+    refreshMemberListDecorators();
 }

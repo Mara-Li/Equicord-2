@@ -35,6 +35,7 @@ const settings = definePluginSettings({
     },
 });
 
+const attachmentUrl = /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:ephemeral-)?attachments\/\d+\/\d+\//;
 const rates = new Map<string, number>();
 let picker: { id: string; messageId: string } | undefined;
 let current: { id: string; messageId: string; player: AudioPlayerInterface; paused: boolean } | undefined;
@@ -42,7 +43,7 @@ let current: { id: string; messageId: string; player: AudioPlayerInterface; paus
 function audioAttachment(file: Record<string, any>): boolean {
     return typeof file?.id === "string" && /^\d+$/.test(file.id)
         && typeof file.url === "string"
-        && /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/attachments\/\d+\/\d+\//.test(file.url)
+        && attachmentUrl.test(file.url)
         && (/^audio\//.test(file.content_type ?? "") || /\.(?:ogg|opus|mp3|wav|flac|m4a|aac)(?:\?|$)/i.test(file.url));
 }
 
@@ -65,6 +66,7 @@ definePlugin({
 
     audioProcessor(data) {
         if (data.type !== AudioType.URL || data.speed !== 1 || current?.player.audio === data.audio) return;
+        if (!attachmentUrl.test(data.audio)) return;
         const target = isVoiceMessageUrl(data.audio)
             ? settings.store.defaultVoiceMessageSpeed
             : isVideoUrl(data.audio)

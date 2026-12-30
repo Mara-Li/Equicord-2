@@ -10,7 +10,7 @@ const invoke = (name, ...args) => {
     return fn(...args);
 };
 const encodeImageArgs = (op, args) => {
-    if (op === "decode") return [toB64(args[0])];
+    if (op === "decode" || op === "thumbnail") return [toB64(args[0])];
     if (op === "text") return [args[0]];
     if (op === "png") return [{ width: args[0].width, height: args[0].height, data: toB64(args[0].data) }];
     if (op === "gif") return args.map(f => ({ width: f.width, height: f.height, delay: f.delay, data: toB64(f.data) }));
@@ -40,8 +40,8 @@ for (const name of [
 ]) {
     hostApi[name] = (...args) => invoke(name, ...args);
 }
-hostApi.saveBytes = (id, defaultName, bytes, openText) =>
-    invoke("saveBytes", id, defaultName, toB64(bytes), Boolean(openText));
+hostApi.saveBytes = (id, defaultName, bytes, openText, reveal) =>
+    invoke("saveBytes", id, defaultName, toB64(bytes), Boolean(openText), Boolean(reveal));
 hostApi.takeUploadChunk = id => Uint8Array.fromBase64(invoke("takeUploadChunk", id) || "");
 hostApi.zip = (names, files, level) =>
     Uint8Array.fromBase64(invoke("zip", names, files.map(toB64), level));

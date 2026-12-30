@@ -23,6 +23,8 @@ static CHILDREN: OnceLock<usize> = OnceLock::new();
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod host_layer;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod wiggly_text;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) use host_layer::available as account_foreground_available;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use host_layer::install as install_host_layer;

@@ -20,15 +20,24 @@ interface Member {
 
 let panel: Equicord.CustomModalHandle | undefined;
 
+function cachedMember(guildId: string, userId: string, roster?: Member[]) {
+    if (activeUser === userId && members.has(guildId)) return members.get(guildId);
+    return roster?.find(member => (member.user?.id ?? member.user_id) === userId);
+}
+
+function memberRoles(guildId: string, member: Member, roles: Role[] = []) {
+    const ids = new Set(member.roles);
+    return roles.filter(role => role.id !== guildId && role.name && ids.has(role.id))
+        .sort((a, b) => (b.position ?? 0) - (a.position ?? 0));
+}
+
 function mutualServers(userId: string) {
     if (!userId || userId === UserStore.getCurrentUser()?.id) return [];
     const matches = [];
     for (const guild of GuildStore.getGuilds()) {
-        const member: Member | undefined = guild.members?.find((m: Member) => (m.user?.id ?? m.user_id) === userId);
+        const member = cachedMember(guild.id, userId, guild.members);
         if (!member || !guild.name) continue;
-        const ids = new Set(member.roles);
-        const roles: Role[] = (guild.roles ?? []).filter((role: Role) => role.id !== guild.id && ids.has(role.id));
-        roles.sort((a, b) => (b.position ?? 0) - (a.position ?? 0));
+        const roles = memberRoles(guild.id, member, guild.roles);
         const joined = member.joined_at ? Date.parse(member.joined_at) : NaN;
         matches.push({
             name: String(guild.name), roles,
@@ -71,21 +80,8 @@ function close() {
     panel = undefined;
 }
 
-interface Member {
-    user?: { id: string; };
-    user_id?: string;
-    joined_at?: string;
-    roles?: string[];
-}
-
-interface MemberRole {
-    id: string;
-    name: string;
-    position: number;
-}
-
 let activeUser = "";
-const members = new Map<string, Member>();
+const members = new Map<string, Member | null>();
 const requested = new Set<string>();
 let pending: string[] = [];
 let timer: number | undefined;
@@ -104,7 +100,7 @@ function requestNext() {
 
 function memberDetails(guildId: string): string | undefined {
     const guild = GuildStore.getGuild(guildId);
-    const member = members.get(guildId) ?? guild?.members?.find((m: Member) => (m.user?.id ?? m.user_id) === activeUser);
+    const member = cachedMember(guildId, activeUser, guild?.members);
     if (!member) return;
 
     const parts: string[] = [];
@@ -112,9 +108,7 @@ function memberDetails(guildId: string): string | undefined {
         const joined = new Date(member.joined_at);
         if (Number.isFinite(joined.getTime())) parts.push(`Joined ${joined.toISOString().slice(0, 10)}`);
     }
-    const ids = new Set(member.roles);
-    const roles: MemberRole[] = (guild?.roles ?? []).filter((r: MemberRole) => r.id !== guildId && ids.has(r.id) && r.name);
-    roles.sort((a, b) => b.position - a.position);
+    const roles = memberRoles(guildId, member, guild?.roles);
     parts.push(...roles.slice(0, 2).map(role => role.name));
     if (roles.length > 2) parts.push(`+${roles.length - 2}`);
     return parts.join(" · ");
@@ -122,7 +116,8 @@ function memberDetails(guildId: string): string | undefined {
 
 function update(guildId: string, member: Member | undefined) {
     if (!activeUser || !member || (member.user?.id ?? member.user_id) !== activeUser) return;
-    members.set(guildId, member);
+    const cached = cachedMember(guildId, activeUser, GuildStore.getGuild(guildId)?.members);
+    members.set(guildId, { ...cached, ...member });
     equicord.native.setMutualServerDetails?.(activeUser, { [guildId]: memberDetails(guildId) ?? "" });
 }
 
@@ -152,7 +147,7 @@ definePlugin({
         },
     },
     gateway: {
-                "equicord:mutual-servers"({ userId, guildIds }: { userId: string; guildIds: string[]; }) {
+        "equicord:mutual-servers"({ userId, guildIds }: { userId: string; guildIds: string[]; }) {
             if (activeUser !== userId) {
                 members.clear();
                 requested.clear();
@@ -171,6 +166,11 @@ definePlugin({
         READY() { clear(); close(); },
         GUILD_MEMBER_UPDATE(member: Member & { guild_id: string; }) {
             update(member.guild_id, member);
+        },
+        GUILD_MEMBER_REMOVE({ guild_id, user }) {
+            if (!activeUser || user?.id !== activeUser) return;
+            members.set(guild_id, null);
+            equicord.native.setMutualServerDetails?.(activeUser, { [guild_id]: "" });
         },
         GUILD_MEMBERS_CHUNK({ guild_id, members }: { guild_id: string; members: Member[]; }) {
             if (!activeUser) return;

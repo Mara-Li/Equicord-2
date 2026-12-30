@@ -32,6 +32,8 @@ static HAS_TRANSFORM_TRANSITION: AtomicBool = AtomicBool::new(false);
 static TRANSLATION_HOVER: AtomicBool = AtomicBool::new(false);
 static VARIABLES_HOVER: AtomicBool = AtomicBool::new(false);
 static STYLES_IDS: AtomicBool = AtomicBool::new(false);
+static MESSAGE_ATTRIBUTES: AtomicBool = AtomicBool::new(false);
+static MESSAGE_AVATARS: AtomicBool = AtomicBool::new(false);
 static HAS_COMPONENTS: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PARTS: AtomicU16 = AtomicU16::new(0);
 static HAS_PICTURES: AtomicBool = AtomicBool::new(false);
@@ -274,8 +276,10 @@ pub(super) fn enter(
     if ANCESTORS.with_borrow(|ancestors| ancestors.last().is_some_and(|last| last.identity == identity)) {
         return ElementScope(None);
     }
-    let (attributes, inline) = crate::plugin_api::surface_classes::visit_style(id, |attributes, styles| {
-        (attributes, inline_variables(styles))
+    let (attributes, inline) = crate::plugin_api::surface_classes::visit_style(id, |mut attributes, styles| {
+        let mut inline = inline_variables(styles);
+        apply_message_theme(identity, &mut attributes, &mut inline);
+        (attributes, inline)
     });
     let depth = ANCESTORS.with_borrow_mut(|ancestors| {
         let depth = ancestors.len();
@@ -612,6 +616,76 @@ impl Rule {
 }
 
 type Variables = BTreeMap<String, String>;
+
+#[derive(Clone, Default)]
+pub(crate) struct MessageTheme {
+    attributes: Variables,
+    inline: Variables,
+}
+
+impl MessageTheme {
+    pub(crate) fn for_row(channel: u64, message: u64) -> Option<Self> {
+        if !MESSAGE_ATTRIBUTES.load(Ordering::Acquire)
+            || !super::surface_refs::drawing()
+            || !crate::api::settings_model::get_or("plugins.ThemeAttributes.enabled", false)
+        {
+            return None;
+        }
+        let (author, own) = crate::api::state::message_author_details(channel, message)?;
+        let id = author["id"].as_str()?.parse::<u64>().ok()?;
+        let mut theme = Self::default();
+        theme.attributes.insert("data-author-id".into(), id.to_string());
+        theme.attributes.insert("data-is-self".into(), own.to_string());
+        if let Some(name) = author["username"].as_str() {
+            theme.attributes.insert("data-author-username".into(), name.to_owned());
+        }
+        if MESSAGE_AVATARS.load(Ordering::Acquire) {
+            let path = match author["avatar"].as_str() {
+                Some(hash) if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+                    let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+                    format!("avatars/{id}/{hash}.{ext}")
+                }
+                _ => {
+                    let index = author["discriminator"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|n| *n > 0)
+                        .map_or((id >> 22) % 6, |n| n % 5);
+                    format!("embed/avatars/{index}.png")
+                }
+            };
+            for size in [128, 256, 512, 1024, 2048, 4096] {
+                theme.inline.insert(
+                    format!("--avatar-url-{size}"),
+                    format!(r#"url("https://cdn.discordapp.com/{path}?size={size}")"#),
+                );
+            }
+        }
+        Some(theme)
+    }
+
+    pub(crate) fn attach(self, div: &super::Div) {
+        let Some(&(_, offset)) = super::OVERLAY.get() else {
+            return;
+        };
+        let Some(bytes) = div.0.get(offset..).and_then(|bytes| bytes.first_chunk()) else {
+            return;
+        };
+        let identity = usize::from_ne_bytes(*bytes);
+        if identity != 0 {
+            super::surface_refs::register_message(identity, self);
+        }
+    }
+}
+
+fn apply_message_theme(identity: usize, attributes: &mut Variables, inline: &mut Variables) {
+    if MESSAGE_ATTRIBUTES.load(Ordering::Acquire)
+        && let Some(theme) = super::surface_refs::message_theme(identity)
+    {
+        attributes.extend(theme.attributes);
+        inline.extend(theme.inline);
+    }
+}
 
 #[derive(Default)]
 struct Stylesheet {
@@ -1335,7 +1409,16 @@ pub(crate) fn refresh(revision: u64) {
             parts |= Part::Text.bit();
         }
     }
+    let message_avatars = css
+        .split("var(")
+        .skip(1)
+        .any(|value| value.trim_start().starts_with("--avatar-url-"));
+    let message_attributes = message_avatars
+        || ["data-author-id", "data-author-username", "data-is-self"]
+            .iter()
+            .any(|name| css.contains(name));
     let needs_ancestry = parts != 0
+        || message_avatars
         || needs_position
         || scoped_variables
         || hover_requires_attributes
@@ -1364,7 +1447,7 @@ pub(crate) fn refresh(revision: u64) {
         ),
         _ => false,
     });
-    let styles_ids = sheet.styles_ids;
+    let styles_ids = sheet.styles_ids || message_attributes;
     let variables_hover = sheet.variables.iter().any(hovers);
     let translation_hover = sheet.rules.iter().filter(|rule| hovers(rule)).any(|rule| {
         rule.declarations.iter().any(|declaration| {
@@ -1387,6 +1470,8 @@ pub(crate) fn refresh(revision: u64) {
     HAS_COMPONENTS.store(components, Ordering::Release);
     ACTIVE_PARTS.store(parts, Ordering::Release);
     HAS_PICTURES.store(has_pictures, Ordering::Release);
+    MESSAGE_AVATARS.store(message_avatars, Ordering::Release);
+    MESSAGE_ATTRIBUTES.store(message_attributes, Ordering::Release);
     STYLES_IDS.store(styles_ids, Ordering::Release);
     if was_active || styles_ids {
         crate::plugin_api::surface_classes::redraw();
@@ -1768,8 +1853,9 @@ fn apply_style(identity: usize, id: &str, state: State, absolute: bool, mut appl
         return;
     }
     crate::plugin_api::surface_classes::visit_style(id, |attributes, styles| {
-        let inline = inline_variables(styles);
+        let mut inline = inline_variables(styles);
         let mut attributes = attributes;
+        apply_message_theme(identity, &mut attributes, &mut inline);
         // Mana renders a hover target and its visible content as adjacent siblings.
         if id == "el"
             && ANCESTORS.with_borrow(|path| {
@@ -2162,6 +2248,67 @@ fn surface_fixed_insets_use_viewport_edges_and_keep_auto_axes() {
         Some(style::Length::Fraction(0.5)),
     ]);
     assert_eq!(bottom_left.offset(viewport, bounds), [180.0, 185.0]);
+}
+
+#[test]
+fn theme_attributes_follow_the_message_author_for_one_frame() {
+    use super::surface_refs;
+    use crate::api::{settings_model, state, styles};
+
+    let key = "plugins.ThemeAttributes.enabled";
+    let previous = settings_model::value(key);
+    state::reset();
+    state::ingest("READY", r#"{"user":{"id":"11","username":"me"}}"#);
+    state::ingest(
+        "MESSAGE_CREATE",
+        r#"{"id":"21","channel_id":"31","author":{"id":"11","username":"me","avatar":"a_abc"}}"#,
+    );
+    state::ingest(
+        "MESSAGE_CREATE",
+        r#"{"id":"22","channel_id":"31","author":{"id":"12","username":"other","discriminator":"0007"}}"#,
+    );
+    let css = r#"
+        [data-author-id="11"][data-author-username="me"][data-is-self="true"] { opacity: .25; }
+        [data-is-self="false"] { opacity: .75; }
+        [data-author-id] #avatar { background-image: var(--avatar-url-256); }
+    "#;
+    styles::register_style("ThemeAttributes", "row-test", css).unwrap();
+    refresh(styles::theme_revision());
+    surface_refs::draw(1, false, false, || {
+        settings_model::set(key, false);
+        assert!(MessageTheme::for_row(31, 21).is_none());
+        settings_model::set(key, true);
+        assert!(MessageTheme::for_row(32, 21).is_none());
+        for (identity, message, opacity, avatar) in [
+            (1, 21, 0.25, "avatars/11/a_abc.gif"),
+            (2, 22, 0.75, "embed/avatars/2.png"),
+        ] {
+            surface_refs::register_message(identity, MessageTheme::for_row(31, message).unwrap());
+            let _row = enter(identity, "", 0, &[], BTreeMap::new);
+            let mut alpha = None;
+            apply(identity, "", State::default(), |name, value| {
+                if name == "opacity" {
+                    alpha = Some(value);
+                }
+            });
+            assert_eq!(alpha, Some(style::Value::Scalar(1, opacity)));
+            let mut url = None;
+            apply(3, "avatar", State::default(), |_, value| {
+                if let style::Value::Picture(Some(picture)) = value {
+                    url = Some(picture.url.clone());
+                }
+            });
+            assert_eq!(url, Some(format!("https://cdn.discordapp.com/{avatar}?size=256")));
+        }
+    });
+    surface_refs::draw(1, false, false, || {
+        assert!(surface_refs::message_theme(1).is_none());
+        assert!(surface_refs::message_theme(2).is_none());
+    });
+    styles::unregister_style("ThemeAttributes", "row-test");
+    refresh(styles::theme_revision());
+    settings_model::write_quiet(key, previous);
+    state::reset();
 }
 
 #[test]

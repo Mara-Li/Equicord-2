@@ -4,6 +4,7 @@ import { listThemes } from "@api/Styles";
 import { getUserSettings } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
+import { openEquicordSettings } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -78,6 +79,10 @@ definePlugin({
                 id: "quick-css", label: "QuickCSS", checked: Boolean(Settings.useQuickCss),
                 onClick() { Settings.useQuickCss = !Settings.useQuickCss; },
             }];
+            if (openEquicordSettings) themes.push(
+                { id: "edit-quick-css", label: "Edit QuickCSS", onClick() { openEquicordSettings?.("QuickCSS"); } },
+                { id: "manage-themes", label: "Manage Themes", onClick() { openEquicordSettings?.("Themes"); } },
+            );
             for (const file of listThemes().sort()) {
                 if (!file.endsWith(".css") || file === "source.theme.css") continue;
                 themes.push({
@@ -86,6 +91,19 @@ definePlugin({
                     onClick() {
                         const active: string[] = Settings.enabledThemes ?? [];
                         Settings.enabledThemes = active.includes(file) ? active.filter(id => id !== file) : [...active, file];
+                    },
+                });
+            }
+            for (const [index, link] of (Settings.themeLinks ?? []).entries()) {
+                const url = link.replace(/^@(?:light|dark)\s+/, "");
+                const name = url.split(/[?#]/)[0].split("/").pop()?.replace(/(?:\.theme)?\.css$/, "");
+                themes.push({
+                    id: "linked-theme:" + index, label: Settings.themeNames?.[url] || name || "Linked theme",
+                    checked: Settings.enabledThemeLinks?.includes(link) ?? false,
+                    onClick() {
+                        if (!Settings.themeLinks?.includes(link)) return;
+                        const active: string[] = Settings.enabledThemeLinks ?? [];
+                        Settings.enabledThemeLinks = active.includes(link) ? active.filter(id => id !== link) : [...active, link];
                     },
                 });
             }

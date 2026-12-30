@@ -320,6 +320,8 @@ function onKeyDown(event: KeyboardEvent) {
     let selected = 0;
     let expanded = page !== home;
     let actions = false;
+    let actionIndex = 0;
+    let panel: Extract<Equicord.UiNode, { type: "button" }>[] = [];
     let alias: string | undefined;
     let recording = false;
     let query = "";
@@ -433,17 +435,19 @@ function onKeyDown(event: KeyboardEvent) {
         }
         const id = results[selected]?.id;
         const footer: Equicord.UiNode[] = [];
+        panel = [];
         if (id && page === home) {
             footer.push({ type: "button", id: "actions", action: "actions", label: "Actions", variant: "secondary" });
-            if (actions && results[selected].custom) footer.push(
+            if (actions && results[selected].custom) panel.push(
                 { type: "button", id: "edit", action: "edit", label: "Edit Command" },
                 { type: "button", id: "delete", action: "delete", label: "Delete Command" },
             );
-            if (actions) footer.push(
+            if (actions) panel.push(
                 { type: "button", id: "pin", action: "pin", label: pins.includes(id) ? "Unpin Command" : "Pin Command" },
                 { type: "button", id: "set-alias", action: "set-alias", label: "Set Alias" },
                 { type: "button", id: "hotkey", action: "hotkey", label: hotkeys[id] ? "Change Hotkey" : "Record Hotkey" },
             );
+            footer.push(...panel.map((button, index) => ({ ...button, active: index === actionIndex })));
         }
         return {
             type: "stack",
@@ -549,6 +553,7 @@ function onKeyDown(event: KeyboardEvent) {
                 return;
             }
             actions = action === "actions" && !actions;
+            actionIndex = 0;
             recording = action === "hotkey";
             if (action === "pin") {
                 pins = pins.includes(id) ? pins.filter(pin => pin !== id) : [...pins, id];
@@ -737,8 +742,13 @@ function onKeyDown(event: KeyboardEvent) {
             return true;
         }
         if (combo.length > 1) return false;
-        if (actions && key === "Escape") {
-            void onAction("cancel");
+        if (actions) {
+            if (key === "Escape") void onAction("cancel");
+            else if (key === "Enter" && panel[actionIndex]) void onAction(panel[actionIndex].action);
+            else if (key === "ArrowDown" || key === "ArrowUp") {
+                actionIndex = Math.max(0, Math.min(panel.length - 1, actionIndex + (key === "ArrowDown" ? 1 : -1)));
+                palette?.update({ body: render() });
+            }
             return true;
         }
         if (key === "ArrowDown" && page === home && !expanded && !query.trim()) {

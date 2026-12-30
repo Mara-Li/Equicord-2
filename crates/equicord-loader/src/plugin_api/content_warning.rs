@@ -22,6 +22,7 @@ struct Rules {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Display {
     Original,
+    Revealed,
     Hovered(u64),
     Cover { key: u64, click: bool },
 }
@@ -32,7 +33,7 @@ pub(crate) fn set(args: &Value) -> Result<Value, String> {
         Value::Array(words) => words
             .iter()
             .filter_map(Value::as_str)
-            .filter(|word| !word.trim().is_empty())
+            .filter(|word| !word.is_empty())
             .map(str::to_owned)
             .collect(),
         _ => return Err("Expected a list of trigger words or null".into()),
@@ -66,7 +67,7 @@ pub(crate) fn display(id: u64, content: impl FnOnce() -> Option<String>) -> Disp
     // An edit to the message must not inherit the previous reveal.
     let key = fnv1a_64(FNV1A_64_OFFSET ^ id, text.as_bytes()).max(1);
     if rules.click && rules.revealed.get(&id) == Some(&key) {
-        Display::Original
+        Display::Revealed
     } else if !rules.click && HOVERED.load(Ordering::Acquire) == key {
         Display::Hovered(key)
     } else {
@@ -93,20 +94,34 @@ pub(super) fn hover(g: &Gpui, row: Div, key: u64) -> Div {
     g.attach_hover_id(row, key, &HOVERED, |_, _, app| Gpui::notify_current_view(app))
 }
 
-pub(super) fn cover(g: &Gpui, original: Div, id: u64, key: u64, click: bool) -> Div {
+pub(super) fn cover(g: &Gpui, original: [u64; 4], id: u64, key: u64, click: bool) -> Div {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let blurred = crate::patches::content_warning::blur(original);
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let blurred: Option<[u64; 4]> = None;
     let row = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
+        if click {
+            style.put(style.layout.mouse_cursor, 5u8);
+        }
+        if blurred.is_some() {
+            return;
+        }
         style.px::<4>(style.layout.padding, 10.0);
         style.put(style.layout.align_items, 4u8);
         style.background([0.63, 0.08, 0.22, 1.0]);
     });
-    let row = g.child(row, original);
-    let label = if click {
-        "Content warning · Click to reveal"
+    let row = if let Some(element) = blurred {
+        g.push_any(row, element)
     } else {
-        "Content warning · Hover to reveal"
+        let row = g.child(row, super::message_decorations::hidden_wrapper(g, original));
+        let label = if click {
+            "Content warning · Click to reveal"
+        } else {
+            "Content warning · Hover to reveal"
+        };
+        g.child(row, g.text(label, 14.0, 500.0, [0.0, 0.0, 1.0, 1.0]))
     };
-    let row = g.child(row, g.text(label, 14.0, 500.0, [0.0, 0.0, 1.0, 1.0]));
     if click {
         g.attach_left_click_ids(row, [id, key], reveal)
     } else {
@@ -135,9 +150,12 @@ fn hover_and_click_reveals_are_specific_to_the_message_and_text() {
 
     set(&json!([["a.b"], true])).unwrap();
     reveal([1, key], std::ptr::null_mut());
-    assert_eq!(row(1, "a.b"), Display::Original);
+    assert_eq!(row(1, "a.b"), Display::Revealed);
     assert!(matches!(row(1, "a.b edited"), Display::Cover { click: true, .. }));
     assert!(matches!(row(2, "a.b"), Display::Cover { click: true, .. }));
+    set(&json!([["", "  "], false])).unwrap();
+    assert_eq!(row(1, "a b"), Display::Original);
+    assert!(matches!(row(1, "a  b"), Display::Cover { .. }));
     set(&json!([null, false])).unwrap();
     assert_eq!(
         display(1, || panic!("disabled warnings read content")),

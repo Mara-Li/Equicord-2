@@ -5,14 +5,24 @@ import { PresenceStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
+const nativeTimeout = equicord.native.hasNativeIdleTimeout?.() === true;
+
 const settings = definePluginSettings({
     idleTimeout: {
         description: "Minutes before Discord goes idle (0 to disable auto-idle)",
         type: OptionType.SLIDER,
         markers: [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60],
         stickToMarkers: false,
-        default: 10,
         restartNeeded: true,
+        default: 10,
+        onChange(minutes) {
+            if (nativeTimeout) return;
+            if (!minutes) return resetIdle();
+            if (!pendingIdle) return;
+            clearTimeout(pendingIdle.timer);
+            const remaining = pendingIdle.since + minutes * 60_000 - Date.now();
+            pendingIdle.timer = setTimeout(pendingIdle.expire, Math.max(0, remaining));
+        },
     },
     remainInIdle: {
         description: "When you come back to Discord, remain idle until you confirm you want to go online",
@@ -36,10 +46,10 @@ const BACK_ONLINE_MESSAGE = "Welcome back! Click the button to go online. Click 
 let manualOnlineConfirmed = false;
 let idleSince: number | null = null;
 let remainNoticeId: string | null = null;
-let pendingIdle: number | undefined;
+let pendingIdle: { timer: number; since: number; expire: () => void; } | undefined;
 
 function resetIdle() {
-    clearTimeout(pendingIdle);
+    clearTimeout(pendingIdle?.timer);
     pendingIdle = undefined;
     if (remainNoticeId) dismissNotice(remainNoticeId);
     remainNoticeId = null;
@@ -71,6 +81,7 @@ definePlugin({
     tags: ["Activity", "Customisation"],
     authors: [Devs.newwares],
     isVencord: true,
+    requiresRestart: true,
     settings,
 
     stop: resetIdle,
@@ -83,7 +94,7 @@ definePlugin({
         PRESENCE_UPDATE(d: Record<string, any>) {
             if (!d || typeof d !== "object") return;
             const timeoutMinutes = Number(settings.store.idleTimeout ?? 10);
-            if (timeoutMinutes === 0) {
+            if (!nativeTimeout && timeoutMinutes === 0) {
                 resetIdle();
                 if (d.status !== "idle" || (d.afk !== true && d.since == null)) return;
                 d.status = "online";
@@ -96,16 +107,17 @@ definePlugin({
                 return;
             }
 
-            clearTimeout(pendingIdle);
+            clearTimeout(pendingIdle?.timer);
             pendingIdle = undefined;
             if (d.status === "idle") {
                 const now = Date.now();
                 const since = typeof d.since === "number" && d.since > 0 && d.since <= now ? d.since : null;
                 const remaining = since === null ? 0 : since + timeoutMinutes * 60_000 - now;
-                if (since !== null && remaining > 0) {
+                if (!nativeTimeout && since !== null && remaining > 0) {
                     const idle = { ...d };
                     const account = UserStore.getCurrentUser()?.id;
-                    pendingIdle = setTimeout(() => {
+                    const expire = () => {
+                        if (pendingIdle?.expire !== expire) return;
                         pendingIdle = undefined;
                         if (!account || UserStore.getCurrentUser()?.id !== account) return;
                         const current = PresenceStore.getStatus();
@@ -115,7 +127,8 @@ definePlugin({
                             idleSince = since;
                             manualOnlineConfirmed = false;
                         } catch {}
-                    }, remaining);
+                    };
+                    pendingIdle = { timer: setTimeout(expire, remaining), since, expire };
                     d.status = "online";
                     d.since = null;
                     return d;
@@ -125,7 +138,6 @@ definePlugin({
                 return;
             }
 
-            // Remain in idle until confirmed
             if (idleSince !== null && d.status === "online") {
                 if (!settings.store.remainInIdle) {
                     idleSince = null;

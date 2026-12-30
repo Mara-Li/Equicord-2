@@ -6,10 +6,22 @@ import { openModal } from "@utils/modal";
 import { openChannel, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
-const filters = [
-    "includeNsfw", "repliedToMessageId", "repliedToUserId", "mentionsRoleId", "mentionEveryone",
-    "embedType", "embedProvider", "commandId", "commandName", "slop",
-];
+const id = /^\d{17,20}\b/;
+const boolean = /^(true|false)/i;
+const word = /^\S+/;
+const answers: Record<string, RegExp> = {
+    includeNsfw: boolean,
+    repliedToMessageId: id,
+    repliedToUserId: id,
+    mentionsRoleId: id,
+    mentionEveryone: boolean,
+    embedType: word,
+    embedProvider: word,
+    commandId: id,
+    commandName: word,
+    slop: /^(?:[0-9]|[1-9][0-9]|100)\b/,
+};
+const filters = Object.keys(answers);
 const pageSize = 25;
 
 const filterValues: Record<string, string[]> = {
@@ -17,20 +29,38 @@ const filterValues: Record<string, string[]> = {
     embedType: ["image", "video", "gif", "sound", "article"],
 };
 
-function suggestions(input: string) {
-    const token = input.split(/\s/).at(-1)?.toLowerCase();
-    if (!token) return [];
-    const [prefix, value] = token.split(":");
-    if (value === undefined) return filters.filter(key => key.toLowerCase().startsWith(prefix)).map(key => key + ":");
-    const key = filters.find(key => key.toLowerCase() === prefix);
-    if (!key) return [];
-    return (filterValues[key] ?? []).filter(item => item.startsWith(value) && item !== value).map(item => key + ":" + item);
+const searchTokens = /"(?:\\.|[^"\\])*"?|\S+/g;
+
+function completionToken(input: string) {
+    const tokens = [...input.matchAll(searchTokens)];
+    const last = tokens.at(-1)?.[0] ?? "";
+    if (last.startsWith('"')) return "";
+    const value = /\s$/.test(input) ? "" : last;
+    const previous = tokens.at(value ? -2 : -1);
+    if (previous && filters.some(key => previous[0].toLowerCase() === key.toLowerCase() + ":")) {
+        return input.slice(previous.index);
+    }
+    return value;
 }
 
-function parseSearch(text: string) {
-    const query: Record<string, string | boolean | number> = {};
+function suggestions(input: string) {
+    const token = completionToken(input).replace(/\s+/g, "").toLowerCase();
+    if (!token) return [];
+    const colon = token.indexOf(":");
+    if (colon < 0) return filters.filter(key => key.toLowerCase().startsWith(token)).map(key => key + ":");
+    const key = filters.find(key => key.toLowerCase() === token.slice(0, colon));
+    if (!key) return [];
+    const value = token.slice(colon + 1);
+    return (filterValues[key] ?? []).filter(item => answers[key] === boolean || item.startsWith(value)).map(item => key + ":" + item);
+}
+
+function parseSearch(text: string, strict: boolean) {
+    const params: [string, string | boolean | number][] = [];
+    const seen = new Set<string>();
     const content: string[] = [];
-    for (const token of text.trim().split(/\s+/)) {
+    const tokens = text.match(searchTokens) ?? [];
+    for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i];
         const separator = token.indexOf(":");
         const name = separator > 0 && filters.find(key => key.toLowerCase() === token.slice(0, separator).toLowerCase());
         if (!name) {
@@ -38,21 +68,29 @@ function parseSearch(text: string) {
             continue;
         }
         const key = name.replace(/[A-Z]/g, c => "_" + c.toLowerCase());
-        const raw = token.slice(separator + 1);
-        if (!raw) throw new Error("Missing value for " + name);
-        if (name === "includeNsfw" || name === "mentionEveryone") {
-            if (!/^(true|false)$/i.test(raw)) throw new Error(name + " requires true or false.");
-            query[key] = raw.toLowerCase() === "true";
-        } else if (name === "slop") {
-            if (!/^(?:[0-9]|[1-9][0-9]|100)$/.test(raw)) throw new Error("Slop must be between 0 and 100.");
-            query[key] = Number(raw);
-        } else {
-            if (name.endsWith("Id") && !/^\d{17,20}$/.test(raw)) throw new Error(name + " requires a Discord ID.");
-            query[key] = raw;
+        const inline = token.slice(separator + 1);
+        const raw = inline || tokens[i + 1] || "";
+        const answer = answers[name];
+        const match = answer.exec(raw)?.[0];
+        if (!match) {
+            if (strict) {
+                if (!raw) throw new Error("Missing value for " + name);
+                if (answer === boolean) throw new Error(name + " requires true or false.");
+                if (answer === id) throw new Error(name + " requires a Discord ID.");
+                throw new Error("Slop must be between 0 and 100.");
+            }
+            content.push(token);
+            continue;
         }
+        if (!inline) i++;
+        if (match.length < raw.length) content.push(raw.slice(match.length));
+        const value = answer === boolean ? match === "true" : name === "slop" ? Number(match) : match;
+        const pair = key + ":" + value;
+        if (seen.has(pair)) continue;
+        seen.add(pair);
+        params.push([key, value]);
     }
-    if (content.join(" ")) query.content = content.join(" ");
-    return query;
+    return { content: content.join(" "), params };
 }
 
 interface Hit {
@@ -92,9 +130,7 @@ function search(channelId?: string | null) {
             })) : []),
             { type: "select", id: "filter", action: "filter", value: "", options: [
                 { label: "Add filter", value: "" }, ...filters.map(value => ({ label: value, value })),
-                ...["includeNsfw:true", "includeNsfw:false", "mentionEveryone:true", "mentionEveryone:false",
-                    "embedType:image", "embedType:video", "embedType:gif", "embedType:sound", "embedType:article"]
-                    .map(value => ({ label: value, value })),
+                ...Object.keys(filterValues).flatMap(key => suggestions(key + ":")).map(value => ({ label: value, value })),
             ] },
             { type: "row", gap: 6, children: [
                 { type: "button", id: "search", action: "search", label: "Search", variant: "primary", disabled: busy },
@@ -131,7 +167,7 @@ function search(channelId?: string | null) {
             if (action.startsWith("complete:")) {
                 const choice = action.slice(9);
                 if (!suggestions(input).includes(choice)) return;
-                input = input.replace(/\S+$/, choice + (choice.endsWith(":") ? "" : " "));
+                input = input.slice(0, -completionToken(input).length) + choice + (choice.endsWith(":") ? "" : " ");
                 completing = true;
                 modal.update({ body: body() });
                 return;
@@ -152,10 +188,10 @@ function search(channelId?: string | null) {
             if (action !== "search" && input.trim() !== submitted) return;
             if (start < 0 || start > 5000 || (start && start >= total)) return;
             const text = action === "search" ? input.trim() : submitted;
-            let query;
+            let parsed;
             try {
                 if (!text) throw new Error("Enter a search term or filter.");
-                query = parseSearch(text);
+                parsed = parseSearch(text, true);
             } catch (error) {
                 showToast?.(String(error), "warning");
                 return;
@@ -167,8 +203,16 @@ function search(channelId?: string | null) {
             busy = true;
             modal.update({ body: body() });
             try {
+                const query: Record<string, string | boolean | number> = {};
+                if (parsed.content) query.content = parsed.content;
+                const repeated: string[] = [];
+                for (const [key, value] of parsed.params) {
+                    if (typeof query[key] === "string") repeated.push(key + "=" + encodeURIComponent(query[key]));
+                    query[key] = value;
+                }
                 const { body: results, status: code } = await RestAPI.get<{ messages?: Hit[][]; total_results?: number }>({
-                    url, query: { ...query, ...(guild ? { channel_id: channel.id } : {}), offset: start, limit: pageSize },
+                    url: repeated.length ? url + "?" + repeated.join("&") : url,
+                    query: { ...query, ...(guild ? { channel_id: channel.id } : {}), offset: start, limit: pageSize },
                 });
                 if (panel !== modal) return;
                 if (code === 202) {
@@ -195,42 +239,11 @@ function search(channelId?: string | null) {
     panel = modal;
 }
 
-const id = /^\d{17,20}$/;
-const boolean = /^(true|false)$/i;
-const word = /^\S+$/;
-const nativeFilters = new Map<string, [string, RegExp]>([
-    ["includensfw", ["include_nsfw", boolean]],
-    ["repliedtomessageid", ["replied_to_message_id", id]],
-    ["repliedtouserid", ["replied_to_user_id", id]],
-    ["mentionsroleid", ["mentions_role_id", id]],
-    ["mentioneveryone", ["mention_everyone", boolean]],
-    ["embedtype", ["embed_type", word]],
-    ["embedprovider", ["embed_provider", word]],
-    ["commandid", ["command_id", id]],
-    ["commandname", ["command_name", word]],
-    ["slop", ["slop", /^(?:0|[1-9]\d?|100)$/]],
-]);
-
 definePlugin({
     gatewayBefore: {
         "equicord:search-filters"({ content }: { content: string; }) {
-            const tokens = content.match(/"(?:\\.|[^"\\])*"?|\S+/g) ?? [];
-            const text: string[] = [];
-            const params: [string, string][] = [];
-            for (let i = 0; i < tokens.length; i++) {
-                const token = tokens[i];
-                const colon = token.indexOf(":");
-                const filter = colon > 0 && nativeFilters.get(token.slice(0, colon).toLowerCase());
-                const inline = token.slice(colon + 1);
-                const value = inline || tokens[i + 1];
-                if (!filter || !value || !filter[1].test(value)) {
-                    text.push(token);
-                    continue;
-                }
-                if (!inline) i++;
-                params.push([filter[0], filter[1] === boolean ? value.toLowerCase() : value]);
-            }
-            if (params.length) return { content: text.join(" "), filters: params };
+            const parsed = parseSearch(content, false);
+            if (parsed.params.length) return { content: parsed.content, filters: parsed.params.map(([key, value]) => [key, String(value)]) };
         },
     },
 

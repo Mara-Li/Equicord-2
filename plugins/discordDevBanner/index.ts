@@ -8,33 +8,25 @@ const DEFAULT_FMT = "{equicordIcon} Equicord {equicordVersion} ({equicordHash})"
 let formatError: string | null = null;
 let active = false;
 
-function formatBanner(template: string, keepIconTokens = false): string {
+function formatBanner(template: string): string {
     const info = getDebugInfo?.();
     const shortHash = info?.gitHash ? info.gitHash.slice(0, 9) : "unknown";
     const channel = info?.buildChannel || "Phoenix";
-    const formatted = template
+    return template
         .replace(/\{buildChannel\}/g, channel === "ptb" ? "PTB" : channel[0].toUpperCase() + channel.slice(1))
         .replace(/\{buildNumber\}/g, info?.clientVersion?.split(".").pop() || "Unknown")
         .replace(/\{buildHash\}/g, info?.buildId?.split("-")[0].slice(0, 9) || "Unknown")
         .replace(/\{equicordName\}/g, "Equicord")
         .replace(/\{equicordVersion\}/g, info?.equicordVersion || "dev")
         .replace(/\{equicordHash\}/g, shortHash)
-        .replace(/\{equicordPlatform\}/g, info ? `${info.os}/${info.arch}` : "Phoenix")
+        .replace(/\{equicordPlatform\}/g, info?.debugBuild ? "Dev Build" : "Standalone")
         .replace(/\{clientName\}/g, "Discord Phoenix")
-        .replace(/\{clientVersion\}/g, info?.clientVersion ? `v${info.clientVersion}` : "Unknown")
+        .replace(/\{clientVersion\}/g, `v${info?.clientVersion ?? "0.0.0"}`)
         .replace(/\{equibopHash\}/g, "Not Supported")
-        .replace(/\{equibopPlatform\}/g, "Phoenix")
+        .replace(/\{equibopPlatform\}/g, "vStandalone")
         .replace(/\{electronVersion\}/g, "N/A (GPUI)")
         .replace(/\{chromiumVersion\}/g, "N/A (GPUI)")
         .replace(/\\n|\{newline\}/g, "\n");
-    if (keepIconTokens) return formatted;
-    return formatted
-        .replace(/\{discordIcon\}/g, "◈")
-        .replace(/\{devbannerIcon\}/g, "⚙")
-        .replace(/\{equicordIcon\}/g, "◆")
-        .replace(/\{clientIcon\}/g, "▣")
-        .replace(/\{electronIcon\}/g, "⚛")
-        .replace(/\{chromiumIcon\}/g, "◎");
 }
 
 const settingVariables = [
@@ -90,12 +82,23 @@ const settings = definePluginSettings({
                         color: "muted",
                     },
                     { type: "text", text: "Preview:", color: "muted" },
-                    { type: "text", text: formatBanner(current), color: "text" },
+                    ...formatBanner(current).split("\n").map((line): Equicord.UiNode => ({
+                        type: "row",
+                        gap: 5,
+                        align: "center",
+                        wrap: true,
+                        children: line.split(/\{(discord|devbanner|equicord|client|electron|chromium)Icon\}/)
+                            .flatMap((part, index): Equicord.UiNode[] => {
+                                if (index % 2) return [{ type: "icon", icon: `equicord/devbanner/${part}.svg`, size: 14 }];
+                                return part.trim() ? [{ type: "text", text: part.trim(), weight: 600 }] : [];
+                            }),
+                    })),
                     {
                         type: "input",
                         id: "dev-banner-fmt",
                         value: current,
-                        placeholder: DEFAULT_FMT,
+                        multiline: true,
+                        placeholder: "{buildChannel} {buildNumber} ({buildHash}) | {equicordName} {equicordVersion} ({equicordHash})",
                         action: "set-format",
                     },
                     ...(formatError
@@ -119,7 +122,7 @@ const settings = definePluginSettings({
 
 function showBanner() {
     active = true;
-    setDevBanner?.(formatBanner(settings.store.format, true));
+    setDevBanner?.(formatBanner(settings.store.format));
 }
 
 definePlugin({

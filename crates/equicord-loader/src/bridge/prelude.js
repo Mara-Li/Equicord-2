@@ -138,7 +138,7 @@
         return false;
     };
 
-    const decorationFields = ["icon", "text", "color", "background", "size", "tooltip", "belowName"];
+    const decorationFields = ["icon", "text", "color", "background", "size", "tooltip", "belowName", "colorDmName"];
     const decorationKey = (row, identifier) => `${row.type}:${row.guildId}:${row.channelId}:${row.userId}:${identifier}`;
     const decorate = row => {
         const dm = row.type === "dm";
@@ -161,6 +161,7 @@
                 identifier,
                 items: items.map(item => ({
                     ...Object.fromEntries(decorationFields.filter(field => item[field] != null).map(field => [field, item[field]])),
+                    activityUserId: dm && item.belowName && item.showActivityIcons ? userId : undefined,
                     clickable: typeof item.onClick === "function",
                 })),
             });
@@ -598,7 +599,7 @@
     };
     const cloudRequest = (op, payload) => new Promise((resolve, reject) => {
         const id = host.requestId();
-        requests.set(id, { resolve, reject, cloud: true });
+        requests.set(id, { resolve, reject, valueOnly: true });
         host.cloudRequest(op, id, JSON.stringify(payload ?? {}));
     });
     const settingsSync = Object.freeze({
@@ -1303,6 +1304,29 @@
         });
     }
 
+    // Phoenix leaves the user settings proto out of READY, so it is fetched once over REST.
+    const userSettingsListeners = new Set();
+    const userSettingsProto = () => JSON.parse(host.userSettingsOp("getProto", "{}")).value ?? null;
+    let userSettingsLoading;
+    let userSettingsFailedAt = 0;
+    const loadUserSettings = () => {
+        if (userSettingsProto()) return Promise.resolve();
+        if (Date.now() - userSettingsFailedAt < 10000) return Promise.reject(new Error("User settings are not loaded yet"));
+        return userSettingsLoading ??= new Promise((resolve, reject) => {
+            const id = host.requestId();
+            requests.set(id, { resolve, reject, valueOnly: true });
+            host.userSettingsOp("loadProto", String(id));
+        })
+            .then(loaded => {
+                if (!loaded) return;
+                for (const handler of userSettingsListeners) {
+                    try { handler({}, "USER_SETTINGS_PROTO_UPDATE"); } catch { }
+                }
+            })
+            .catch(error => { userSettingsFailedAt = Date.now(); throw error; })
+            .finally(() => { userSettingsLoading = undefined; });
+    };
+
     const equicord = Object.freeze({
         name: manifest.name,
         manifest: Object.freeze(manifest),
@@ -1405,6 +1429,7 @@
         }),
         images: Object.freeze({
             decode: bytes => imageJob("decode", [bytes]),
+            thumbnail: (bytes, maxSide) => imageJob("thumbnail", [bytes], maxSide),
             async text(width, text, { font = "sans-serif", size = 16, padding = 0, color = 0x000000ff, background = 0 } = {}) {
                 if (typeof text !== "string" || text.length > 2048) throw new RangeError("Invalid image text.");
                 return (await imageJob("text", [{ text, font, size, padding, color, background }], width))[0];
@@ -1671,6 +1696,8 @@
                 const menu = menuItems(items).map(item => ({
                     id: String(item.id),
                     label: String(item.label ?? item.id),
+                    ...(typeof item.icon === "string" ? { icon: item.icon } : {}),
+                    ...(item.danger ? { danger: true } : {}),
                     ...(typeof item.checked === "boolean" ? { checked: item.checked } : {}),
                     ...(item.disabled ? { disabled: true } : {}),
                     ...(item.dontCloseOnAction ? { dontCloseOnAction: true } : {}),
@@ -1998,10 +2025,14 @@
             };
             const messagePopover = Object.freeze({
                 ...popoverSlot,
-                addMessagePopoverButton(id, render, icon) {
+                addMessagePopoverButton(id, render, icon, requiresMessage = false) {
                     if (typeof render !== "function") throw new TypeError("expected a message popover button renderer");
                     const key = String(id);
-                    popoverSlot.add(key, { messagePopoverFactory: true, ...(typeof icon === "string" ? { icon } : {}) });
+                    popoverSlot.add(key, {
+                        messagePopoverFactory: true,
+                        ...(typeof icon === "string" ? { icon } : {}),
+                        ...(requiresMessage ? { requiresMessage: true } : {}),
+                    });
                     popoverFactories.set(key, render);
                     if (!stopRenderingPopover) {
                         const stops = [
@@ -2201,6 +2232,8 @@
                     navId: data.navId,
                     isSearchResult: data.isSearchResult,
                     selectedText: data.selectedText,
+                    folderId: data.folderId,
+                    folderColor: data.folderColor,
                     activityId: data.activityId,
                     applicationId: data.applicationId,
                     roleId: data.roleId,
@@ -2239,6 +2272,8 @@
                     navId: data.navId,
                     isSearchResult: data.isSearchResult,
                     selectedText: data.selectedText,
+                    folderId: data.folderId,
+                    folderColor: data.folderColor,
                     activityId: data.activityId,
                     applicationId: data.applicationId,
                     roleId: data.roleId,
@@ -2674,6 +2709,9 @@
             listThemes() {
                 return JSON.parse(host.styleOp("listThemes", "{}")).value ?? [];
             },
+            colorTokens() {
+                return JSON.parse(host.styleOp("colorTokens", "{}")).value ?? [];
+            },
             readTheme(name) {
                 const res = JSON.parse(host.styleOp("readTheme", JSON.stringify({ name: String(name) })));
                 if (res.error !== undefined) throw new Error(res.error);
@@ -2732,9 +2770,11 @@
                 return JSON.parse(host.userSettingsOp("definitions", "{}")).value ?? [];
             },
             getSetting(group, name) {
+                if (!userSettingsProto()) void loadUserSettings().catch(() => { });
                 return JSON.parse(host.userSettingsOp("getSetting", JSON.stringify({ group: String(group), name: String(name) }))).value ?? undefined;
             },
             async updateSetting(group, name, value) {
+                if (!userSettingsProto()) await loadUserSettings();
                 const op = next => JSON.parse(host.userSettingsOp("updateSetting", JSON.stringify({ group: String(group), name: String(name), value: next ?? null })));
                 const old = equicord.userSettings.getSetting(group, name);
                 const res = op(typeof value === "function" ? value(old) : value);
@@ -2749,7 +2789,8 @@
             onChange(handler) {
                 const off1 = listen("after")("USER_SETTINGS_UPDATE", data => handler(data, "USER_SETTINGS_UPDATE"));
                 const off2 = listen("after")("USER_SETTINGS_PROTO_UPDATE", data => handler(data, "USER_SETTINGS_PROTO_UPDATE"));
-                return () => { off1(); off2(); };
+                userSettingsListeners.add(handler);
+                return () => { off1(); off2(); userSettingsListeners.delete(handler); };
             },
         }),
         audio: (() => {
@@ -2812,7 +2853,8 @@
                         const ask = () => {
                             const request = nextRequest++;
                             audioRequests.set(request, state => resolve(state[key]));
-                            send("state", p.id, request);
+                            if (key === "samples") send("samples", p.id, { request, count: options?.sampleCount });
+                            else send("state", p.id, request);
                         };
                         if (p.ready) ask();
                         else p.waiting.push({ ask, reject });
@@ -2946,7 +2988,16 @@
             const message = typeof args[0] === "string" ? args[0] : "";
             const source = /^\[([^\]]+)\]/.exec(message)?.[1] ?? manifest.name;
             if (filter.disableSpotifyLogger !== false && source === "Spotify") return;
-            if (/^(?:Window state not initialized|AppCrashedFatalReport: getLastCrash not supported\.|Tried getting Dispatch instance before instantiated|Slow dispatch on |\[analytics\] failed to send analytics events query: )/.test(message)) return;
+            const text = message.replace(/^\[[^\]]+\]\s*/, "");
+            if (level === "warn" && (message === "Unable to determine render window for element"
+                || message === "Window state not initialized"
+                || text === "Tried getting Dispatch instance before instantiated"
+                || message === 'react-spring: The "interpolate" function is deprecated in v10 (use "to" instead)')) return;
+            if (level === "error" && (source === "RPCServer:WSS" && text.startsWith("Error: ") && text.includes("EADDRINUSE")
+                || /^\S+ is not a valid locale\.$/.test(text)
+                || message.startsWith("[analytics] failed to send analytics events query: "))) return;
+            if (level === "log" && message === "AppCrashedFatalReport: getLastCrash not supported.") return;
+            if (level === "debug" && text.startsWith("Slow dispatch on ")) return;
             if (filter.disableLoggers && !(filter.allowLevel?.[level] ?? (level === "error"))) {
                 const allowed = filter.whitelistedLoggers ?? "GatewaySocket; Routing/Utils";
                 if (!allowed.split(";").some(name => name.trim() === source)) return;
@@ -3102,10 +3153,23 @@
             toolboxActions.clear();
             const rows = [];
             for (const [label, item] of Object.entries((typeof source === "function" ? source() : source) ?? {})) {
+                if (!label.trim() || label.startsWith("\x1f")) continue;
+                if (Array.isArray(item?.choices)) {
+                    const choices = [];
+                    for (const choice of item.choices) {
+                        if (typeof choice?.id !== "string" || typeof choice.label !== "string" || typeof choice.action !== "function") continue;
+                        const key = "\x1f" + JSON.stringify([label, choice.id]);
+                        if (toolboxActions.has(key)) continue;
+                        toolboxActions.set(key, choice.action);
+                        choices.push([key, choice.label, !!choice.checked]);
+                    }
+                    if (choices.length) rows.push([label, null, choices]);
+                    continue;
+                }
                 const run = typeof item === "function" ? item : item?.action;
-                if (!label.trim() || typeof run !== "function") continue;
+                if (typeof run !== "function") continue;
                 toolboxActions.set(label, run);
-                rows.push([label, typeof item.checked === "boolean" ? item.checked : null]);
+                rows.push([label, typeof item.checked === "boolean" ? item.checked : null, []]);
             }
             return JSON.stringify(rows);
         },
@@ -3172,8 +3236,8 @@
                 equicord.ui.messageDecorations.addMessageDecoration(manifest.name, plugin.renderMessageDecoration.bind(plugin));
             }
             if (plugin.messagePopoverButton) {
-                const { render, icon } = plugin.messagePopoverButton;
-                equicord.ui.messagePopover.addMessagePopoverButton(manifest.name, render.bind(plugin), icon);
+                const { render, icon, requiresMessage } = plugin.messagePopoverButton;
+                equicord.ui.messagePopover.addMessagePopoverButton(manifest.name, render.bind(plugin), icon, requiresMessage);
             }
             if (plugin.renderNicknameIcon) {
                 equicord.ui.nicknameIcons.addNicknameIcon(manifest.name, plugin.renderNicknameIcon.bind(plugin));
@@ -3314,12 +3378,12 @@
             else request?.resolve(result);
         },
         settled(id, json) {
-            const { resolve, reject, url, file, cloud } = requests.get(id) ?? {};
+            const { resolve, reject, url, file, valueOnly } = requests.get(id) ?? {};
             requests.delete(id);
             if (!resolve) return;
             const parsed = JSON.parse(json);
             const { error, status, headers, text } = parsed;
-            if (cloud) return error === undefined ? resolve(parsed.value ?? undefined) : reject(new Error(error));
+            if (valueOnly) return error === undefined ? resolve(parsed.value ?? undefined) : reject(new Error(error));
             if (file) {
                 if (error !== undefined) return reject(new Error(error));
                 if (file === "pick") return resolve(parsed.cancelled ? null : (text ?? null));

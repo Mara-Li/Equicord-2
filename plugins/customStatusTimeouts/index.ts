@@ -63,7 +63,7 @@ function presets() {
         for (const part of values.split(",")) {
             const n = Number(part.trim());
             const ms = n * scale;
-            if (!Number.isSafeInteger(n) || n <= 0 || !Number.isSafeInteger(Date.now() + ms)) continue;
+            if (ms <= 0 || !Number.isSafeInteger(ms) || !Number.isSafeInteger(Date.now() + ms)) continue;
             choices.set(ms, "For " + n + " " + unit + (n === 1 ? "" : "s"));
         }
     }

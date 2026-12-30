@@ -54,6 +54,9 @@ struct Frame {
     targets: Option<TargetFrame>,
     own: HashSet<usize>,
     generated: HashMap<usize, std::rc::Rc<super::surface_css::GeneratedStyle>>,
+    messages: HashMap<usize, super::surface_css::MessageTheme>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    wiggles: Option<HashMap<u64, super::surface_layers::wiggly_text::Wiggle>>,
     generated_drawables: HashSet<usize>,
 }
 
@@ -178,11 +181,20 @@ impl Drop for Restore {
 }
 
 pub(super) fn draw<T>(window: usize, focus_available: bool, cache_refs: bool, draw: impl FnOnce() -> T) -> T {
-    if window == 0 || !surface_classes::active() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let wiggles = crate::api::settings_model::get_or("plugins.WigglyText.enabled", false);
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let wiggles = false;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let counter = focus_available && crate::patches::character_counter::enabled();
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let counter = false;
+    if window == 0 || (!surface_classes::active() && !wiggles && !counter) {
         return draw();
     }
     let tracks_transitions = super::surface_css::needs_transitions();
-    let tracks_focus = focus_available && (surface_classes::has_focus() || super::surface_css::needs_focus());
+    let tracks_focus =
+        counter || focus_available && (surface_classes::has_focus() || super::surface_css::needs_focus());
     #[cfg(windows)]
     let tracks_mouse = surface_classes::has_mouse() && surface_targets::available();
     #[cfg(not(windows))]
@@ -190,6 +202,8 @@ pub(super) fn draw<T>(window: usize, focus_available: bool, cache_refs: bool, dr
     let restore = Restore(
         CURRENT.replace(Some(Frame {
             window,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            wiggles: wiggles.then(HashMap::new),
             native_window: if cfg!(windows) { 0 } else { window },
             provider_budget: Duration::from_millis(4),
             focus: tracks_focus.then(FocusFrame::default),
@@ -227,6 +241,35 @@ impl Frame {
 
 pub(super) fn generated_style(identity: usize) -> Option<std::rc::Rc<super::surface_css::GeneratedStyle>> {
     CURRENT.with_borrow(|current| current.as_ref()?.generated.get(&identity).cloned())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn register_wiggle(id: u64, content: impl FnOnce() -> Option<String>) {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(wiggles) = current.as_mut().and_then(|frame| frame.wiggles.as_mut())
+            && let Some(text) = content()
+            && let Some(wiggle) = super::surface_layers::wiggly_text::Wiggle::parse(&text)
+        {
+            wiggles.insert(id, wiggle);
+        }
+    });
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn take_wiggle(id: u64) -> Option<super::surface_layers::wiggly_text::Wiggle> {
+    CURRENT.with_borrow_mut(|current| current.as_mut()?.wiggles.as_mut()?.remove(&id))
+}
+
+pub(super) fn register_message(identity: usize, theme: super::surface_css::MessageTheme) {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(frame) = current {
+            frame.messages.insert(identity, theme);
+        }
+    });
+}
+
+pub(super) fn message_theme(identity: usize) -> Option<super::surface_css::MessageTheme> {
+    CURRENT.with_borrow(|current| current.as_ref()?.messages.get(&identity).cloned())
 }
 
 pub(super) fn register_generated(identity: usize, drawable: usize, style: super::surface_css::GeneratedStyle) {
@@ -812,6 +855,25 @@ pub(super) fn composer_focus_root() -> MountedSurface {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+fn editor_focused(focus: Option<&FocusTarget>) -> bool {
+    focus.and_then(|focus| focus.element.as_ref()).is_some_and(|target| {
+        std::iter::once(target)
+            .chain(target.ancestors())
+            .any(|node| node.native_id == "composer-field")
+    })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn composer_focused() -> bool {
+    CURRENT.with_borrow(|frame| {
+        let Some(frame) = frame.as_ref().filter(|frame| frame.focus.is_some()) else {
+            return false;
+        };
+        WINDOWS.with_borrow(|windows| editor_focused(windows.get(&frame.window).and_then(|w| w.focused.as_ref())))
+    })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn composer_controls_open(window: &Window) -> bool {
     window.composer_popup.is_some()
         || window.focused.as_ref().is_some_and(|focus| {
@@ -965,6 +1027,35 @@ fn focused_ids(focus: Option<&FocusTarget>) -> impl Iterator<Item = ElementId> +
             .chain(element.ancestors())
             .map(|ancestor| ancestor.id)
     })
+}
+
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn character_counter_selection_follows_editor_focus() {
+    let field = PointerTarget {
+        id: ElementId::Surface(13),
+        native_id: "composer-field".into(),
+        native_key: None,
+        suppresses_hitbox: false,
+        hover_actor: false,
+        surface: "composerField",
+        bounds: [0.0; 4],
+        parent: None,
+    };
+    let mut focus = FocusTarget {
+        key: [2, 3],
+        element: Some(PointerTarget {
+            id: ElementId::Descendant(19),
+            native_id: "editor".into(),
+            parent: Some(std::sync::Arc::new(field.clone())),
+            ..field
+        }),
+        focus_visible: false,
+    };
+    assert!(editor_focused(Some(&focus)));
+    focus.element.as_mut().unwrap().parent = None;
+    assert!(!editor_focused(Some(&focus)));
+    assert!(!editor_focused(None));
 }
 
 #[test]
@@ -1145,6 +1236,10 @@ fn publish(window: usize, frame: Frame) -> bool {
         let focus_changed = super::surface_css::needs_focus()
             && (!super::surface_css::focus_requires_attributes() || previous_style_scope || current.focus_style_scope)
             && focused_ids(previous.as_ref()).ne(focused_ids(current.focused.as_ref()));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let focus_changed = focus_changed
+            || crate::patches::character_counter::enabled()
+                && editor_focused(previous.as_ref()) != editor_focused(current.focused.as_ref());
         if let Some(target) = current
             .focused
             .as_ref()

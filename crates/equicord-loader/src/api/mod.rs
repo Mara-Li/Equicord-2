@@ -63,17 +63,25 @@ impl SharedString {
                 at.add(INLINE_TEXT).copy_from_nonoverlapping(text.as_ptr(), text.len());
                 return Some(string);
             }
-            let arc = crate::components::gpui::allocate(8, (ARC_DATA + text.len()).next_multiple_of(8));
-            if arc.is_null() {
-                return None;
-            }
-            arc.cast::<[usize; 2]>().write([1, 1]);
-            arc.add(ARC_DATA).copy_from_nonoverlapping(text.as_ptr(), text.len());
+            let [arc, len] = Self::owned_arc(text)?;
             at.write(ARC_TAG);
-            at.add(TEXT_PTR).cast::<*const u8>().write(arc);
-            at.add(TEXT_LEN).cast::<usize>().write(text.len());
+            at.add(TEXT_PTR).cast::<usize>().write(arc);
+            at.add(TEXT_LEN).cast::<usize>().write(len);
         }
         Some(string)
+    }
+
+    pub(crate) fn owned_arc(text: &str) -> Option<[usize; 2]> {
+        let arc = crate::components::gpui::allocate(8, (ARC_DATA + text.len()).next_multiple_of(8));
+        if arc.is_null() {
+            return None;
+        }
+        // SAFETY: Phoenix's Arc<str> stores its strong and weak counts before the bytes.
+        unsafe {
+            arc.cast::<[usize; 2]>().write([1, 1]);
+            arc.add(ARC_DATA).copy_from_nonoverlapping(text.as_ptr(), text.len());
+        }
+        Some([arc as usize, text.len()])
     }
 
     /// The words of a second owner of the `SharedString` whose words are `words`, for a field Phoenix drops on its

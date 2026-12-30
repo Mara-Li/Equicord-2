@@ -3,6 +3,14 @@
 // `Vec<MenuEntry>::extend` (chat message right-click with quick-reactions header bar and `...`
 // More button). Uses string and call-graph anchors (no hex byte signatures).
 
+#[cfg(target_arch = "x86_64")]
+#[path = "settings_menu.rs"]
+mod better_settings;
+
+#[cfg(target_arch = "x86_64")]
+#[path = "folder_menu.rs"]
+mod folder;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ops::ControlFlow;
@@ -154,6 +162,11 @@ impl MenuDetails {
         }
         if let Some((field, id)) = self.subject {
             payload[field] = json!(id.to_string());
+            if field == "folderId"
+                && let Some(color) = crate::plugin_api::user_settings::folder_color(id)
+            {
+                payload["folderColor"] = json!(color);
+            }
         }
     }
 }
@@ -1713,6 +1726,7 @@ fn transform_menu_slice(
             None => return None,
         };
         if target == "message"
+            && search.is_none()
             && ctx.message_id != 0
             && CHAT_MSG_AUTHOR_FOR_MSG.load(Ordering::Acquire) == ctx.message_id
         {
@@ -1813,6 +1827,30 @@ fn transform_menu_slice(
             let is_submenu = ext.meta["children"].as_array().is_some_and(|c| !c.is_empty());
             let entry = if is_submenu {
                 unsafe { build_submenu_entry(item_new, cb_target, &ext.owner, &ext.id, "", 0, label, &ext.meta) }
+            } else if ext.meta["nativeAction"] == "editRole" {
+                let Some(("roleId", role)) = details.subject else {
+                    continue;
+                };
+                let Some(&vtable) = EDIT_ROLE_CALLBACK.get() else {
+                    continue;
+                };
+                if !extensions::is_snowflake(ctx.guild_id) || !extensions::is_snowflake(role) {
+                    continue;
+                }
+                let callback = gpui::allocate(8, 32).cast::<[u64; 4]>();
+                if callback.is_null() {
+                    continue;
+                }
+                let mut entry = MenuEntry([0; ENTRY_LIMIT]);
+                entry.0[..8].copy_from_slice(&2u64.to_ne_bytes());
+                entry.0[16..24].copy_from_slice(&(callback as usize).to_ne_bytes());
+                entry.0[24..32].copy_from_slice(&vtable.to_ne_bytes());
+                // SAFETY: Phoenix owns this Rc with two counts followed by the verified guild and role captures.
+                unsafe {
+                    callback.write([1, 1, ctx.guild_id, role]);
+                    build_menu_item(item_new, label, &ext.meta, entry.0[ITEM_OFFSET..].as_mut_ptr());
+                }
+                entry
             } else {
                 unsafe { build_action_entry(item_new, cb_target, &ext.owner, &ext.id, label, &ext.meta) }
             };
@@ -2526,6 +2564,107 @@ const OUTSIDE_CODE_CALLS: Callees = Callees {
 };
 
 static ROLE_CALLBACKS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+static EDIT_ROLE_CALLBACK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+#[cfg(target_arch = "x86_64")]
+fn locate_edit_role_callback(image: &Image, item_new: usize) -> Result<usize, String> {
+    use crate::patches::locate::functions_referencing;
+
+    let menus = functions_referencing(image, b"ROLE_MENTION_OPEN_IN_SERVER_SETTINGS");
+    let copy = functions_referencing(image, b"COPY_ID_ROLE");
+    let called = |op| match op {
+        Op::Call(Target::Direct(at)) => Some(at),
+        Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+        _ => None,
+    };
+    let mut candidates = HashSet::new();
+    for menu in menus {
+        let Some((start, end)) = image.function_bounds(menu) else {
+            continue;
+        };
+        let mut builders = Vec::new();
+        let mut copies_role = false;
+        flow::walk::<()>(image, start, end, |ins, state| {
+            if let Some(callee) = called(ins.op) {
+                if copy.contains(&callee) && state.argument(1) == Value::Argument(3) {
+                    copies_role = true;
+                }
+                if state.argument(4) == Value::Argument(2) && state.argument(5) == Value::Argument(3) {
+                    builders.push(callee);
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if !copies_role {
+            continue;
+        }
+        for builder in builders {
+            let Some((from, to)) = image.function_bounds(builder) else {
+                continue;
+            };
+            if !image.callees(builder, Callees::CODE_CALLS).contains(&item_new) {
+                continue;
+            }
+            let mut captures = None;
+            let mut stored = false;
+            flow::walk::<()>(image, from, to, |ins, state| {
+                match ins.op {
+                    Op::Call(_)
+                        if state.argument(0) == Value::Argument(4) && state.argument(1) == Value::Argument(5) =>
+                    {
+                        captures = called(ins.op);
+                    }
+                    Op::Store { mem, src, size: 8, .. }
+                        if mem.base.is_some_and(|reg| state.value(reg) == Value::Argument(0)) =>
+                    {
+                        let value = state.operand(src);
+                        if mem.accessed() == 16 && captures.is_some() && value == Value::Returned(captures) {
+                            stored = true;
+                        }
+                        if stored
+                            && mem.accessed() == 24
+                            && let Value::Address(vt) = value
+                        {
+                            candidates.insert(vt);
+                        }
+                    }
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            });
+        }
+    }
+    let [vt] = candidates.into_iter().collect::<Vec<_>>()[..] else {
+        return Err("no unique Edit Role callback".into());
+    };
+    let call = image.slot(vt + 40, Slots::InCode).ok_or("missing Edit Role handler")?;
+    if image.read_uint(vt, 8) != Some(0)
+        || image.read_uint(vt + 8, 8) != Some(16)
+        || image.read_uint(vt + 16, 8) != Some(8)
+        || image.slot(vt + 24, Slots::InCode) != Some(call)
+        || image.slot(vt + 32, Slots::InCode) != Some(call)
+    {
+        return Err("unexpected Edit Role capture layout".into());
+    }
+    let (start, end) = image.function_bounds(call).ok_or("missing Edit Role bounds")?;
+    let verified = flow::walk(image, start, end, |ins, state| {
+        if let Op::Call(_) | Op::Jump(Target::Slot(_)) = ins.op {
+            return ControlFlow::Break([0, 8].into_iter().enumerate().all(|(i, offset)| {
+                state.argument(i + 1)
+                    == Value::Loaded {
+                        from: Holder::Argument(0),
+                        offset,
+                        size: 8,
+                    }
+            }));
+        }
+        ControlFlow::Continue(())
+    });
+    if verified != Some(true) {
+        return Err("unrecognized Edit Role handler".into());
+    }
+    Ok(vt)
+}
 
 fn locate_role_callbacks(image: &Image, item_new: usize) -> Result<Vec<usize>, String> {
     let mut callbacks = Vec::new();
@@ -2623,7 +2762,15 @@ fn locate_selection(image: &Image, message: usize) -> Result<usize, String> {
 }
 
 #[cfg(any(test, target_arch = "x86_64"))]
-fn locate_search_menu(image: &Image, entry_size: usize) -> Result<(usize, usize), String> {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct SearchFields {
+    ids: usize,
+    author: usize,
+    author_id: usize,
+}
+
+#[cfg(any(test, target_arch = "x86_64"))]
+fn locate_search_menu(image: &Image, entry_size: usize) -> Result<(usize, SearchFields), String> {
     let mut candidates = HashSet::new();
     for at in image.locations_in_file(b"discord-desktop-search/src/nav/menus/message_search.rs") {
         for site in image.lea_refs(at) {
@@ -2641,6 +2788,8 @@ fn locate_search_menu(image: &Image, entry_size: usize) -> Result<(usize, usize)
                 continue;
             };
             let mut ids = HashSet::new();
+            let mut author_label = None;
+            let mut author_fields = HashSet::new();
             let mut returns_rows = false;
             flow::walk::<()>(image, start, end, |insn, state| {
                 let target = match insn.op {
@@ -2665,6 +2814,24 @@ fn locate_search_menu(image: &Image, entry_size: usize) -> Result<(usize, usize)
                 {
                     ids.insert(offset as usize);
                 }
+                if insn.at > author && author_label.is_none() && matches!(state.argument(0), Value::Stack(_)) {
+                    author_label = Some(state.argument(0));
+                }
+                if Some(state.argument(1)) == author_label
+                    && matches!(state.argument(0), Value::Stack(_))
+                    && let Value::Loaded {
+                        from:
+                            Holder::Loaded {
+                                from: flow::Root::Argument(1),
+                                offset: ptr,
+                            },
+                        offset,
+                        size: 8,
+                    } = state.argument(4)
+                    && [ptr, offset].iter().all(|v| (0..=0x1000).contains(v) && v % 8 == 0)
+                {
+                    author_fields.insert((ptr as usize, offset as usize));
+                }
                 if insn.at > author
                     && state.argument(0) == Value::Argument(0)
                     && let Some((a, b)) = target.and_then(|t| image.function_bounds(t))
@@ -2688,8 +2855,13 @@ fn locate_search_menu(image: &Image, entry_size: usize) -> Result<(usize, usize)
                 }
                 ControlFlow::Continue(())
             });
-            if returns_rows && ids.len() == 1 {
-                candidates.insert((start, ids.into_iter().next().unwrap()));
+            if returns_rows
+                && ids.len() == 1
+                && author_fields.len() == 1
+                && let Some(ids) = ids.into_iter().next()
+                && let Some((author, author_id)) = author_fields.into_iter().next()
+            {
+                candidates.insert((start, SearchFields { ids, author, author_id }));
             }
         }
     }
@@ -3706,7 +3878,7 @@ type Rows = *mut RawVecMenuEntry;
 #[cfg(target_arch = "x86_64")]
 static SEARCH_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
-static SEARCH_IDS: AtomicUsize = AtomicUsize::new(0);
+static SEARCH_FIELDS: std::sync::OnceLock<SearchFields> = std::sync::OnceLock::new();
 
 #[cfg(target_arch = "x86_64")]
 extern "C-unwind" fn search_menu(
@@ -3718,33 +3890,47 @@ extern "C-unwind" fn search_menu(
     d: usize,
     e: usize,
 ) -> Rows {
-    let offset = SEARCH_IDS.load(Ordering::Acquire);
-    let ids = (offset != 0 && !message.is_null()).then(|| {
-        // SAFETY: the Copy Message ID row reads adjacent channel and message IDs from the second argument.
-        unsafe { message.add(offset).cast::<[u64; 2]>().read_unaligned() }
-    });
+    let enabled = catch_unwind(|| crate::api::settings_model::get_or("plugins.FullSearchContext.enabled", false))
+        .unwrap_or(false);
+    let ids = SEARCH_FIELDS
+        .get()
+        .filter(|_| enabled && !message.is_null())
+        .map(|fields| {
+            // SAFETY: both Copy ID rows read these fields from the live message before the builder consumes it.
+            unsafe {
+                let ids = message.add(fields.ids).cast::<[u64; 2]>().read_unaligned();
+                let author = message.add(fields.author).cast::<*const u8>().read_unaligned();
+                let user = if crate::utils::sys::is_plausible_ptr(author as usize) {
+                    author.add(fields.author_id).cast::<u64>().read_unaligned()
+                } else {
+                    0
+                };
+                (ids, user)
+            }
+        });
     let original: extern "C-unwind" fn(Rows, *const u8, usize, usize, usize, usize, usize) -> Rows =
         // SAFETY: installation checks seven arguments and publishes the trampoline before patching.
         unsafe { core::mem::transmute(SEARCH_TRAMP.load(Ordering::Acquire)) };
     let result = original(out, message, a, b, c, d, e);
-    if let Some([channel_id, message_id]) = ids
+    if let Some(([channel_id, message_id], author_id)) = ids
         && extensions::is_snowflake(channel_id)
         && extensions::is_snowflake(message_id)
         && !out.is_null()
         && result == out
     {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            if !crate::api::settings_model::get_or("plugins.FullSearchContext.enabled", false) {
-                return;
-            }
-            let cached = crate::api::state::query("message", &channel_id.to_string(), &message_id.to_string());
+            let user_id = if extensions::is_snowflake(author_id) {
+                author_id
+            } else {
+                crate::api::state::query("message", &channel_id.to_string(), &message_id.to_string())["author"]["id"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_default()
+            };
             let ctx = extensions::LiveUiContext {
                 channel_id,
                 message_id,
-                user_id: cached["author"]["id"]
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_default(),
+                user_id,
                 guild_id: crate::api::state::channel_guild_id(channel_id).unwrap_or_default(),
             };
             transform_menu_vec_with_context(out, Some(ctx));
@@ -3920,7 +4106,13 @@ fn leyline_id(action: LeylineAction) -> String {
     format!("{LEYLINE_ID_PREFIX}{index}")
 }
 
-fn click_leyline_row(id: &str, guild: u64) -> bool {
+enum LeylineSubject {
+    Guild(u64),
+    #[cfg(target_arch = "x86_64")]
+    Folder(u64),
+}
+
+fn click_leyline_row(id: &str, subject: LeylineSubject) -> bool {
     let Some(index) = id
         .strip_prefix(LEYLINE_ID_PREFIX)
         .and_then(|index| index.parse::<usize>().ok())
@@ -3936,9 +4128,15 @@ fn click_leyline_row(id: &str, guild: u64) -> bool {
         return false;
     };
     if let LeylineAction::Click(action) = action {
-        record_guild_menu_id(guild);
-        *LAST_MENU_CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((extensions::live_context(), MenuDetails::default()));
+        let context = match subject {
+            LeylineSubject::Guild(guild) => {
+                record_guild_menu_id(guild);
+                (extensions::live_context(), MenuDetails::default())
+            }
+            #[cfg(target_arch = "x86_64")]
+            LeylineSubject::Folder(id) => (extensions::LiveUiContext::default(), folder::details(id)),
+        };
+        *LAST_MENU_CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(context);
         // SAFETY: action is a leaked RcMenuCallback from callback_for.
         unsafe {
             on_menu_click(
@@ -4025,47 +4223,54 @@ extern "C-unwind" fn eq_guild_menu_x86(out: usize, a1: usize, guild_id: u64, a3:
     let original: extern "C-unwind" fn(usize, usize, u64, usize, usize) -> usize =
         unsafe { core::mem::transmute(GUILD_MENU_TRAMP.load(Ordering::Acquire)) };
     let ret = original(out, a1, guild_id, a3, a4);
+    append_leyline_items(out, "guild-context", MenuDetails::default());
+    ret
+}
+
+#[cfg(target_arch = "x86_64")]
+fn append_leyline_items(out: usize, target: &str, details: MenuDetails) {
     let Some(leyline) = LEYLINE.get() else {
-        return ret;
+        return;
     };
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let ctx = extensions::live_context();
-        let items: Vec<_> = select_menu_entries(extensions::all_entries(), "guild-context", MAX_INJECTED_ITEMS)
+        let ctx = if target == "guild-context" {
+            extensions::live_context()
+        } else {
+            extensions::LiveUiContext::default()
+        };
+        let items: Vec<_> = select_menu_entries(extensions::all_entries(), target, MAX_INJECTED_ITEMS)
             .into_iter()
             .filter(|ext| entry_matches_context(&ext.meta, &ctx, None))
             .collect();
-        let items = rendered_entries("guild-context", &ctx, items, &MenuDetails::default());
+        let items = rendered_entries(target, &ctx, items, &details);
         if items.is_empty() {
             return;
         }
-        *LAST_MENU_CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some((ctx, MenuDetails::default()));
+        *LAST_MENU_CONTEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some((ctx, details));
         push_leyline_row(leyline, out, None);
         for (i, ext) in items.into_iter().enumerate() {
             if i > 0 && ext.meta["separatorBefore"].as_bool() == Some(true) {
                 push_leyline_row(leyline, out, None);
             }
             let label = entry_label(&ext);
-            let target = if ext.target.is_empty() {
-                "guild-context"
+            let target = if ext.target.is_empty() { target } else { &ext.target };
+            let action = if target == "guild-context"
+                && leyline.submenu_flag.is_some()
+                && ext.meta["children"].as_array().is_some_and(|c| !c.is_empty())
+            {
+                LeylineAction::Submenu(submenu_callback_for(target, &ext.owner, &ext.id, "", 0) as usize)
             } else {
-                &ext.target
+                LeylineAction::Click(callback_for(
+                    target,
+                    &ext.owner,
+                    &ext.id,
+                    label,
+                    action_value(&ext.meta).as_deref(),
+                ) as usize)
             };
-            let action =
-                if leyline.submenu_flag.is_some() && ext.meta["children"].as_array().is_some_and(|c| !c.is_empty()) {
-                    LeylineAction::Submenu(submenu_callback_for(target, &ext.owner, &ext.id, "", 0) as usize)
-                } else {
-                    LeylineAction::Click(callback_for(
-                        target,
-                        &ext.owner,
-                        &ext.id,
-                        label,
-                        action_value(&ext.meta).as_deref(),
-                    ) as usize)
-                };
             push_leyline_row(leyline, out, Some((action, label, &ext.meta)));
         }
     }));
-    ret
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -4142,7 +4347,7 @@ extern "C-unwind" fn eq_guild_click_x86(closure: *const u8, a1: usize, a2: usize
                 closure.add(0x18).cast::<u64>().read_unaligned(),
             )
         };
-        Some(click_leyline_row(&id, guild))
+        Some(click_leyline_row(&id, LeylineSubject::Guild(guild)))
     }));
     if let Ok(Some(true)) = ours {
         return;
@@ -4249,7 +4454,7 @@ extern "C-unwind" fn eq_guild_header_click_x86(closure: *const u8, id: *const u8
                 closure.add(0x10).cast::<u64>().read_unaligned(),
             )
         };
-        Some(click_leyline_row(&id, guild))
+        Some(click_leyline_row(&id, LeylineSubject::Guild(guild)))
     }));
     if let Ok(Some(true)) = ours {
         return;
@@ -4276,7 +4481,7 @@ extern "C-unwind" fn eq_guild_header_click_arm64(
         }
         // SAFETY: the click takes the server id, then the clicked row's id as a string slice.
         let id = std::str::from_utf8(unsafe { std::slice::from_raw_parts(id, len) }).ok()?;
-        Some(click_leyline_row(id, guild))
+        Some(click_leyline_row(id, LeylineSubject::Guild(guild)))
     }));
     if let Ok(Some(true)) = ours {
         return;
@@ -4408,8 +4613,14 @@ pub fn install(image: &Image) -> String {
         }
         Err(err) => hooked.push(format!("role menu off: {err}")),
     }
-    let search = locate_search_menu(image, entry_size).map(|(target, offset)| {
-        SEARCH_IDS.store(offset, Ordering::Release);
+    match locate_edit_role_callback(image, menu_item_new) {
+        Ok(callback) => {
+            let _ = EDIT_ROLE_CALLBACK.set(callback);
+        }
+        Err(err) => hooked.push(format!("Edit Role off: {err}")),
+    }
+    let search = locate_search_menu(image, entry_size).map(|(target, fields)| {
+        let _ = SEARCH_FIELDS.set(fields);
         target
     });
     if let Ok(at) = message {
@@ -4497,6 +4708,16 @@ pub fn install(image: &Image) -> String {
             found.submenu_flag = None;
         }
         let _ = LEYLINE.set(found);
+        hooked.push(match folder::install(image, &found) {
+            Ok(at) => format!("folder={:#x}", at - image.base),
+            Err(err) => format!("folder off: {err}"),
+        });
+        if found.submenu_flag.is_some() {
+            hooked.push(match better_settings::install(image) {
+                Ok(at) => format!("settings={:#x}", at - image.base),
+                Err(err) => format!("settings off: {err}"),
+            });
+        }
     }
     if let (Ok(found), true) = (header, HEADER_CLICK_TRAMP.load(Ordering::Acquire) != 0) {
         let _ = HEADER.set(found);
@@ -4993,11 +5214,17 @@ mod tests {
             let (grow_one, menu_item_new, entry_size) =
                 locate_rows_x86(&image, message).unwrap_or_else(|err| panic!("{variable}: {err}"));
             pins.address("rows.grow_one", grow_one);
-            let (search, ids) = locate_search_menu(&image, entry_size).unwrap();
+            let (search, fields) = locate_search_menu(&image, entry_size).unwrap();
             assert!(crate::utils::arguments::forwards(&image, search, 7).is_ok());
             pins.address("builders.search", search);
-            pins.pin("search_ids_offset", Offset(ids));
+            pins.pin("search_ids_offset", Offset(fields.ids));
+            pins.pin("search_author_offset", Offset(fields.author));
+            pins.pin("search_author_id_offset", Offset(fields.author_id));
             pins.address("rows.menu_item_new", menu_item_new);
+            pins.address(
+                "edit_role_callback",
+                locate_edit_role_callback(&image, menu_item_new).unwrap(),
+            );
             for (i, callback) in locate_role_callbacks(&image, menu_item_new)
                 .unwrap()
                 .into_iter()
@@ -5027,6 +5254,13 @@ mod tests {
             }
             let guild = builders[4].1.clone().unwrap();
             let leyline = locate_leyline_x86(&image, guild, entry_size).ok();
+            #[cfg(target_arch = "x86_64")]
+            {
+                let (rows, click, offset) = folder::locate(&image, &leyline.unwrap()).unwrap();
+                pins.address("folder.rows", rows);
+                pins.address("folder.click", click);
+                pins.pin("folder.id_offset", Offset(offset));
+            }
             let guild_click = leyline.and(locate_guild_click_x86(&image).ok());
             let submenu_rows = leyline.and_then(|found| found.submenu_rows);
             for (label, target, arguments) in [

@@ -2,6 +2,7 @@ import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccesso
 import { RestAPI } from "@api/RestAPI";
 import { ChannelStore, PermissionStore, UserStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
+import { avatarUrlFor } from "@utils/mentionAccessory";
 import { openModal } from "@utils/modal";
 import { openChannel, openUserProfile } from "@utils/native";
 import definePlugin from "@utils/types";
@@ -12,12 +13,15 @@ const MAX_CACHE = 500;
 interface InviteInfo {
     guildId?: string;
     guildName: string;
+    discoverable: boolean;
+    icon?: string;
     description?: string;
     members?: number;
     online?: number;
     channel?: string;
     inviterId?: string;
     inviterName?: string;
+    inviterAvatar?: string;
     expiresAt?: string;
 }
 
@@ -29,12 +33,17 @@ function parseInviteBody(d: any): InviteInfo | null {
     return {
         guildId: typeof d.guild?.id === "string" ? d.guild.id : undefined,
         guildName: typeof d.guild?.name === "string" ? d.guild.name : "Unknown Server",
+        discoverable: Array.isArray(d.guild?.features) && d.guild.features.includes("DISCOVERABLE"),
+        icon: typeof d.guild?.icon === "string" ? d.guild.icon : undefined,
         description: typeof d.guild?.description === "string" ? d.guild.description : undefined,
         members: typeof d.approximate_member_count === "number" ? d.approximate_member_count : undefined,
         online: typeof d.approximate_presence_count === "number" ? d.approximate_presence_count : undefined,
         channel: typeof d.channel?.name === "string" ? d.channel.name : undefined,
         inviterId: typeof d.inviter?.id === "string" ? d.inviter.id : undefined,
         inviterName: d.inviter ? String(d.inviter.global_name || d.inviter.username || "") || undefined : undefined,
+        inviterAvatar: typeof d.inviter?.id !== "string" ? undefined : d.inviter.avatar
+            ? `https://cdn.discordapp.com/avatars/${d.inviter.id}/${d.inviter.avatar}.webp?size=80`
+            : avatarUrlFor(d.inviter.id, d.inviter).url,
         expiresAt: typeof d.expires_at === "string" ? d.expires_at : undefined,
     };
 }
@@ -105,25 +114,21 @@ definePlugin({
                         type: "row",
                         gap: 4,
                         align: "center",
-                        action: openUserProfile ? info.inviterId : undefined,
                         children: [
-                            { type: "avatar", userId: info.inviterId, name: info.inviterName, size: 18 },
+                            {
+                                type: "row", action: openUserProfile ? info.inviterId : undefined,
+                                children: [{ type: "avatar", userId: info.inviterId, name: info.inviterName, src: info.inviterAvatar, size: 18 }],
+                            },
                             { type: "text", text, size: 14 },
                         ],
                     });
                 }
                 if (info.expiresAt) {
-                    const expires = new Date(info.expiresAt);
-                    if (Number.isFinite(expires.getTime())) {
-                        const remaining = expires.getTime() - Date.now();
-                        const [unit, scale] = Math.abs(remaining) >= 86400000 ? ["day", 86400000] as const
-                            : Math.abs(remaining) >= 3600000 ? ["hour", 3600000] as const : ["minute", 60000] as const;
-                        const count = Math.ceil(Math.abs(remaining) / scale);
-                        const relative = `${count} ${unit}${count === 1 ? "" : "s"}`;
-                        const past = remaining <= 0;
+                    const expires = Math.round(Date.parse(info.expiresAt) / 1000);
+                    if (Number.isFinite(expires)) {
                         nodes.push({
-                            type: "text", text: `${past ? "Expired" : "Expires"} ${expires.toLocaleString()}`,
-                            tooltip: past ? `Expired ${relative} ago` : `Expires in ${relative}`, color: "muted", size: 12,
+                            type: "icon", icon: "icons/CircleInformation.svg", color: "muted", size: 18,
+                            tooltip: `This invite will expire <t:${expires}:R>`,
                         });
                     }
                 }
@@ -133,15 +138,31 @@ definePlugin({
                 });
             }
             return nodes.length ? nodes : null;
-        }, undefined, ({ action }) => {
+        }, undefined, async ({ action }) => {
             if (!action) return;
             if (!action.startsWith("preview:")) {
                 openUserProfile?.(action);
                 return;
             }
-            const info = inviteCache.get(action.slice(8));
+            const code = action.slice(8);
+            const info = inviteCache.get(code);
             if (!info) return;
+            if (info.discoverable && info.guildId && /^\d{1,20}$/.test(info.guildId)) {
+                const preview = await RestAPI.get<Record<string, any>>({ url: `/guilds/${info.guildId}/preview` })
+                    .then(response => response.body).catch(() => null);
+                if (inviteCache.get(code) !== info) return;
+                if (preview?.id === info.guildId) {
+                    info.description = preview.description ?? info.description;
+                    info.icon = preview.icon ?? info.icon;
+                    info.members = preview.approximate_member_count ?? info.members;
+                    info.online = preview.approximate_presence_count ?? info.online;
+                }
+            }
             const children: Equicord.UiNode[] = [];
+            if (info.guildId && info.icon) children.push({
+                type: "image", size: 64, radius: 16,
+                src: `https://cdn.discordapp.com/icons/${info.guildId}/${info.icon}.webp?size=128`,
+            });
             if (info.description) children.push({ type: "text", text: info.description });
             if (info.members !== undefined) {
                 const online = info.online === undefined ? "" : ` · ${info.online} online`;

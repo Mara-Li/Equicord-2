@@ -8,7 +8,8 @@ const nativeCounts = equicord.native.nativePollCounts?.() === true;
 function handlePollVoteDelta(data: { channel_id?: string; message_id?: string; answer_id?: number; user_id?: string; }, delta: 1 | -1): void {
     if (typeof data?.channel_id !== "string" || typeof data?.message_id !== "string" || typeof data?.answer_id !== "number") return;
     const msg = MessageStore.getMessage(data.channel_id, data.message_id);
-    if (!msg?.poll || !Array.isArray(msg.poll.answers)) return;
+    if (msg?.poll?.results?.is_finalized || !Array.isArray(msg?.poll?.answers)) return;
+    if (!msg.poll.answers.some((answer: any) => answer?.answer_id === data.answer_id)) return;
 
     const poll = JSON.parse(JSON.stringify(msg.poll));
     if (!poll.results) poll.results = { is_finalized: false, answer_counts: [] };
@@ -17,11 +18,13 @@ function handlePollVoteDelta(data: { channel_id?: string; message_id?: string; a
     const isMe = typeof data.user_id === "string" && String(UserStore.getCurrentUser()?.id ?? "") === data.user_id;
     const existing = poll.results.answer_counts.find((c: any) => c?.id === data.answer_id);
     if (existing) {
-        existing.count = Math.max(0, Number(existing.count ?? 0) + delta);
+        if (isMe && existing.me_voted === (delta > 0)) return;
+        const count = Number.isSafeInteger(existing.count) && existing.count > 0 ? existing.count : 0;
+        existing.count = Math.max(0, count + delta);
         if (isMe) existing.me_voted = delta > 0;
     } else if (delta > 0) {
         poll.results.answer_counts.push({ id: data.answer_id, count: 1, me_voted: isMe });
-    }
+    } else return;
 
     updateMessage(data.channel_id, data.message_id, { poll });
 }

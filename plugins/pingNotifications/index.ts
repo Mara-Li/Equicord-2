@@ -63,6 +63,7 @@ function isMuteActive(mutes: Map<string, number>, id: string): boolean {
 
 function recordChannel(ch: Record<string, any>, guildId?: string): void {
     if (!ch || typeof ch.id !== "string") return;
+    const previous = channels.get(ch.id);
     const recipients = Array.isArray(ch.recipients)
         ? ch.recipients.map((r: any) => (typeof r === "string" ? r : r?.id)).filter((id: unknown) => typeof id === "string")
         : Array.isArray(ch.recipient_ids)
@@ -70,11 +71,11 @@ function recordChannel(ch: Record<string, any>, guildId?: string): void {
             : undefined;
     channels.set(ch.id, {
         id: ch.id,
-        name: typeof ch.name === "string" ? ch.name : undefined,
-        type: typeof ch.type === "number" ? ch.type : 0,
-        guildId: typeof ch.guild_id === "string" ? ch.guild_id : guildId,
-        parentId: typeof ch.parent_id === "string" ? ch.parent_id : undefined,
-        recipientIds: recipients,
+        name: ch.name === undefined ? previous?.name : ch.name ?? undefined,
+        type: typeof ch.type === "number" ? ch.type : previous?.type ?? 0,
+        guildId: typeof ch.guild_id === "string" ? ch.guild_id : guildId ?? previous?.guildId,
+        parentId: ch.parent_id === undefined ? previous?.parentId : ch.parent_id ?? undefined,
+        recipientIds: recipients ?? previous?.recipientIds,
     });
 }
 
@@ -210,6 +211,11 @@ definePlugin({
             const ugs = Array.isArray(guilds) ? guilds : guilds?.entries;
             if (Array.isArray(ugs)) {
                 for (const entry of ugs) recordGuildSettings(entry);
+            }
+        },
+        READY_SUPPLEMENTAL(data: { lazy_private_channels?: Record<string, any>[] }) {
+            if (Array.isArray(data.lazy_private_channels)) {
+                for (const channel of data.lazy_private_channels) recordChannel(channel);
             }
         },
         SESSIONS_REPLACE(data: { status?: string }[]) {

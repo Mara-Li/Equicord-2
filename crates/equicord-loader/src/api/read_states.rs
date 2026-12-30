@@ -16,6 +16,7 @@ struct ChannelReadState {
     archived: bool,
     thread_parent: Option<u64>,
     thread_only: bool,
+    vocal: bool,
     live: bool,
 }
 
@@ -71,6 +72,7 @@ impl ReadStates {
             Some(kind) => {
                 state.eligible = Some(matches!(kind, 0..=3 | 5 | 13 | 15 | 16));
                 state.thread_only = matches!(kind, 15 | 16);
+                state.vocal = matches!(kind, 2 | 13);
             }
             None => {}
         }
@@ -228,7 +230,7 @@ impl ReadStates {
 
     pub(super) fn message_bounds(&self, channel: u64) -> Option<(u64, u64)> {
         let state = self.0.get(&channel)?;
-        (state.eligible == Some(true) && !state.archived && !state.thread_only && state.latest != 0)
+        (state.eligible == Some(true) && !state.archived && !state.thread_only && !state.vocal && state.latest != 0)
             .then_some((state.acked, state.latest))
     }
 
@@ -277,6 +279,22 @@ mod tests {
         assert_eq!(states.message_bounds(11), Some((14, 16)));
         states.channel(&json!({"id":"12","type":15,"last_message_id":"18"}), None);
         assert_eq!(states.message_bounds(12), None);
+    }
+
+    #[test]
+    fn backreading_leaves_voice_and_stage_navigation_alone_without_hiding_unreads() {
+        for kind in [2, 13] {
+            let mut states = ReadStates::default();
+            states.channel(&json!({"id":"11","type":kind,"last_message_id":"15"}), Some("90"));
+            states.channel(&json!({"id":"11","last_message_id":"16"}), Some("90"));
+            assert_eq!(states.message_bounds(11), None);
+            assert_eq!(
+                serde_json::from_str::<Value>(&states.unread("")).unwrap(),
+                json!([{"channel_id":"11","message_id":"16","guild_id":"90"}])
+            );
+            states.channel(&json!({"id":"11","type":0}), Some("90"));
+            assert_eq!(states.message_bounds(11), Some((0, 16)));
+        }
     }
 
     #[test]

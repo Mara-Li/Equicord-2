@@ -1151,7 +1151,7 @@ function recordLog(entry: CachedMessage, kind: LoggedEntry["kind"], after?: stri
     if (!settings.store.saveMessages || !selfId) return;
     const logs = pendingLogs ?? [...getLogs()];
     if (kind === "deleted" && logs.some(e => e.id === entry.id && e.kind === kind)) return;
-    const attachments = entry.attachments.map(a => ({
+    const attachments = entry.attachments.filter(a => !entry.deletedAttachmentIds.has(String(a.id))).map(a => ({
         filename: String(a.filename ?? ""), url: a.url, contentType: a.content_type, size: a.size,
     }));
     if (kind === "deleted" && settings.store.logDeletedAttachments) {
@@ -1900,31 +1900,35 @@ definePlugin({
             }
 
             if (Array.isArray(data.embeds)) prev.embedFlags = embedFlags(data.embeds);
-            if (typeof data.content === "string" || Array.isArray(data.mentions)) {
-                prev.mentionsMe = doesMentionMe({ content: prev.content, ...data, author: { id: prev.authorId } });
-            }
-            if (!ignore && settings.store.logDeletedAttachments && Array.isArray(data.attachments) && prev.attachments.length > 0) {
-                const currentIds = new Set(data.attachments.map((a: any) => a?.id));
-                const missing = prev.attachments.filter(a => a && !currentIds.has(a.id));
-                if (missing.length > 0) {
-                    const removed = missing.filter(a => a?.id && !prev.deletedAttachmentIds.has(String(a.id)));
-                    if (removed.length) {
-                        if (!visualChanged) recordLog(prev, "edited", prev.content);
-                        if (settings.store.saveMessages && selfId) {
-                            for (const file of filterAllowedAttachments(removed)) {
-                                if (file.url) files("save", file.url);
-                            }
-                        }
-                    }
-                    for (const a of missing) {
-                        if (a?.id) prev.deletedAttachmentIds.add(String(a.id));
-                    }
-                    data.attachments = [...missing, ...data.attachments];
-                    mutated = true;
-                    visualChanged = true;
-                }
+            if (typeof data.content === "string" || Array.isArray(data.mentions) || typeof data.mention_everyone === "boolean") {
+                prev.mentionsMe = doesMentionMe({ ...data, content: prev.content, author: { id: prev.authorId } });
             }
             if (Array.isArray(data.attachments)) {
+                const deleted = new Set<string>();
+                if (!ignore && settings.store.logDeletedAttachments && prev.attachments.length) {
+                    const current = new Map(data.attachments.map((a: any) => [a.id, a] as const));
+                    const merged = prev.attachments.map(old => {
+                        if (!current.has(old.id)) deleted.add(String(old.id));
+                        const file = current.get(old.id) ?? old;
+                        current.delete(old.id);
+                        return file;
+                    });
+                    if (deleted.size) {
+                        const removed = prev.attachments.filter(a => deleted.has(String(a.id)) && !prev.deletedAttachmentIds.has(String(a.id)));
+                        if (removed.length) {
+                            if (!visualChanged) recordLog(prev, "edited", prev.content);
+                            if (settings.store.saveMessages && selfId) {
+                                for (const file of filterAllowedAttachments(removed)) {
+                                    if (file.url) files("save", file.url);
+                                }
+                            }
+                        }
+                        data.attachments = merged.concat([...current.values()]);
+                        mutated = true;
+                    }
+                }
+                visualChanged ||= deleted.size > 0 || prev.deletedAttachmentIds.size > 0;
+                prev.deletedAttachmentIds = deleted;
                 prev.attachments = data.attachments.slice();
             }
 

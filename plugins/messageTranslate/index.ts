@@ -277,7 +277,7 @@ definePlugin({
             display(message.id, cached, mode !== "trans-in-subtext");
             const nodes: Equicord.UiNode[] = [];
             const text = (cached.replaced ? cached.original : cached.translated).replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]");
-            if (mode === "trans-in-subtext" || (mode === "orig-in-subtext" && cached.replaced)) {
+            if (mode === "trans-in-subtext") {
                 nodes.push({
                     type: "row", gap: 4, align: "center",
                     children: [
@@ -285,6 +285,8 @@ definePlugin({
                         { type: "text", text, size: 13, color: "muted" },
                     ],
                 });
+            } else if (mode === "orig-in-subtext" && cached.replaced) {
+                nodes.push({ type: "text", text, size: 13, color: "muted" });
             } else if (!cached.replaced) {
                 nodes.push({ type: "text", text });
             }

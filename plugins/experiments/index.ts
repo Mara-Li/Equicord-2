@@ -100,8 +100,8 @@ definePlugin({
         READY(data: Record<string, any>) {
             if (!data?.user || typeof data.user !== "object") return;
             const flags = Number(data.user.flags ?? 0);
-            if ((flags & 1) === 0) {
-                data.user.flags = flags | 1;
+            if (Number.isSafeInteger(flags) && flags >= 0 && flags % 2 === 0) {
+                data.user.flags = flags + 1;
                 return data;
             }
         },
@@ -110,8 +110,8 @@ definePlugin({
             const me = UserStore.getCurrentUser();
             if (me?.id && data.id && data.id !== me.id) return;
             const flags = Number(data.flags ?? 0);
-            if ((flags & 1) === 0) {
-                data.flags = flags | 1;
+            if (Number.isSafeInteger(flags) && flags >= 0 && flags % 2 === 0) {
+                data.flags = flags + 1;
                 return data;
             }
         },

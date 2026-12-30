@@ -959,12 +959,15 @@ pub(super) fn collection_action(action: &str) {
 
 fn dispatch_picker(entry: &ExtensionEntry, action: &str) {
     let context = extensions::live_context();
-    crate::bridge::dispatch_event(
-        "equicord:extension-action",
-        json!({
-            "slot": SLOT, "owner": entry.owner, "id": entry.id, "action": action, "channelId": context.channel_id.to_string(),
-        }),
-    );
+    let mut payload = json!({
+        "slot": SLOT, "owner": entry.owner, "id": entry.id, "action": action, "channelId": context.channel_id.to_string(),
+    });
+    if (action.starts_with("manage:") || action.starts_with("manage-folder:"))
+        && let Some(([x, y], ..)) = *gpui::LAST_PRESS.lock().unwrap_or_else(|err| err.into_inner())
+    {
+        payload["pointer"] = json!({"clientX": x, "clientY": y});
+    }
+    crate::bridge::dispatch_event("equicord:extension-action", payload);
 }
 
 fn panel_entry() -> Option<ExtensionEntry> {

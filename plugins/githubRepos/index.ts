@@ -19,7 +19,7 @@ interface LoadedProfile {
 const CACHE_TTL_MS = 5 * 60_000;
 const profileCache = new Map<string, LoadedProfile>();
 const pending = new Map<string, Promise<LoadedProfile>>();
-const tabViews = new Map<string, { group: string; sort: RepoSortMode }>();
+const tabViews = new Map<string, { key: string; group: string; sort: RepoSortMode }>();
 
 let active = false;
 const settings = definePluginSettings({
@@ -57,7 +57,9 @@ async function profileRepos(userId: string) {
             if (pending.get(key) === request) pending.delete(key);
         }
     }
-    return active ? { key, loaded } : null;
+    const current = active && githubConnection(userId);
+    if (!current || current.id !== connection.id || current.name !== connection.name) return null;
+    return { key, loaded };
 }
 
 async function loadProfileRepos(conn: GitHubConnection): Promise<LoadedProfile> {
@@ -249,10 +251,14 @@ definePlugin({
                 { type: "button", id: "retry", label: "Retry", action: `retry:${profile.key}` },
             ];
             if (!profile.loaded.groups.length) return { type: "text", text: "No public repositories.", color: "muted" };
-            const view = tabViews.get(userId);
-            const sort = view?.sort ?? "count";
+            let view = tabViews.get(userId);
+            if (view?.key !== profile.key) {
+                view = { key: profile.key, group: PERSONAL_GROUP_KEY, sort: "count" };
+                tabViews.set(userId, view);
+            }
+            const sort = view.sort;
             const groups = sortGroups(profile.loaded.groups, sort);
-            const group = groups.find(g => g.key === view?.group) ?? groups[0];
+            const group = groups.find(g => g.key === view.group) ?? groups[0];
             const rows: Equicord.UiNode[] = [];
             if (groups.length > 1) rows.push(groupSelector(groups, group, sort));
             rows.push(...group.repos.map(repo => repoCard(repo, group.label)));
@@ -303,11 +309,11 @@ definePlugin({
                     if (profileCache.get(key)?.failed) profileCache.delete(key);
                     return;
                 }
-                const view = tabViews.get(userId) ?? { group: PERSONAL_GROUP_KEY, sort: "count" };
+                const view = tabViews.get(userId);
+                if (!view) return;
                 if (action === "sort") view.sort = view.sort === "count" ? "alpha" : "count";
                 else if (action.startsWith("group:")) view.group = action.slice(6);
                 else return;
-                tabViews.set(userId, view);
                 return;
             }
             const loaded = profileCache.get(action);

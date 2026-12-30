@@ -212,9 +212,9 @@ definePlugin({
         USER_GUILD_SETTINGS_UPDATE(data: Record<string, any>) {
             recordGuildFlags(data);
         },
-        GUILD_CREATE(data: { id?: string; features?: unknown[] }) {
+        GUILD_CREATE(data: { id?: string; features?: unknown[]; lurker?: boolean; unavailable?: boolean }) {
             const id = data?.id;
-            if (typeof id !== "string" || !id) return;
+            if (typeof id !== "string" || !id || data.lurker || data.unavailable) return;
             const isNew = readyReceived && !knownGuilds.has(id);
             knownGuilds.add(id);
             if (isNew) {
@@ -232,6 +232,7 @@ definePlugin({
             if (
                 data?.status === "APPROVED" &&
                 typeof data.guild_id === "string" &&
+                !knownGuilds.has(data.guild_id) &&
                 uid &&
                 data.request?.user_id === uid
             ) {

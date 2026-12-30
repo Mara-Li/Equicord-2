@@ -1,8 +1,12 @@
+import { migratePluginSettings } from "@api/Settings";
+import { ChannelStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import { openChannel, openUserProfile, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
+
+migratePluginSettings("FullSearchContext", "SearchReply");
 
 definePlugin({
     name: "FullSearchContext",
@@ -13,13 +17,28 @@ definePlugin({
     contextMenus: {
         "message-actions": (children, { channelId, messageId, guildId, userId, isSearchResult }) => {
             if (!isSearchResult || !channelId || !messageId) return;
-            const existing = new Set(children.flat().map(item => item?.label?.toLowerCase()));
+            const items = children.flat();
+            const existing = new Set(items.map(item => item?.label?.trim().toLowerCase()));
+            const ids = new Set(items.map(item => item?.id));
+            if (ids.has(`devmode-copy-id-${messageId}`)) existing.add("copy message id");
+            if (userId && ids.has(`devmode-copy-id-${userId}`)) existing.add("copy author id");
+            const guild = guildId || ChannelStore.getChannel(channelId)?.guild_id || null;
             const target = { channelId, messageId };
             const rows: Equicord.ContextMenuRow[] = [
                 {
                     id: "vc-full-search-jump",
                     label: "Jump to Message",
-                    onClick: () => openChannel?.(channelId, guildId ?? null, messageId),
+                    onClick: () => openChannel?.(channelId, guild, messageId),
+                },
+                {
+                    id: "vc-full-search-copy-link",
+                    label: "Copy Message Link",
+                    onClick: () => copyToClipboard?.(`https://discord.com/channels/${guild ?? "@me"}/${channelId}/${messageId}`),
+                },
+                {
+                    id: "vc-full-search-copy-id",
+                    label: "Copy Message ID",
+                    onClick: () => copyToClipboard?.(messageId),
                 },
                 {
                     id: "vc-full-search-copy-text",

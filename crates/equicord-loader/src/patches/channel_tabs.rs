@@ -19,8 +19,13 @@ fn locate(image: &Image) -> Result<(usize, Vec<usize>), String> {
             let Some(variants) = image.read_uint(descriptor, 8) else {
                 continue;
             };
+            let Some(ids) = image.read_uint(name + 16, 8) else {
+                continue;
+            };
             if image.read_uint(name + 8, 8) != Some(28)
                 || image.read_uint(descriptor + 8, 8) != Some(3)
+                || image.read_uint(name + 24, 8) != Some(3)
+                || (0..3).any(|i| image.read_uint(ids + i * 8, 8) != Some(i))
                 || image.read(variants, 6) != Some(&[0, 0, 1, 0, 1, 1])
             {
                 continue;

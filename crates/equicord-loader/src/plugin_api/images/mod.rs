@@ -55,6 +55,7 @@ pub struct Layer {
 
 pub enum Job {
     Decode(Vec<u8>),
+    Thumbnail(Vec<u8>, u32),
     Canvas(u32, u32, Vec<Layer>),
     Text {
         text: String,
@@ -67,6 +68,14 @@ pub enum Job {
     },
     Gif(Vec<Frame>),
     Png(RgbaImage),
+}
+
+fn decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 << 20);
+    limits
 }
 
 fn size(width: u32, height: u32) -> Result<usize, &'static str> {
@@ -99,6 +108,9 @@ impl Job {
         let slot = Slot::acquire().map_err(invalid)?;
         if op == "decode" {
             return Ok((slot, Self::Decode(copy(ctx, args.get(0)?, 8 << 20)?)));
+        }
+        if op == "thumbnail" {
+            return Ok((slot, Self::Thumbnail(copy(ctx, args.get(0)?, 8 << 20)?, width)));
         }
         if op == "text" {
             size(width, 1).map_err(invalid)?;
@@ -216,32 +228,54 @@ impl Job {
     pub fn run(self) -> Result<Output, Box<dyn std::error::Error>> {
         let mut bytes = Vec::new();
         match self {
-            Self::Decode(data) => {
-                let mut limits = Limits::default();
-                limits.max_image_width = Some(4096);
-                limits.max_image_height = Some(4096);
-                limits.max_alloc = Some(64 << 20);
-                let mut reader = ImageReader::new(Cursor::new(&data)).with_guessed_format()?;
-                if reader.format() == Some(ImageFormat::Gif) {
-                    let mut decoder = GifDecoder::new(Cursor::new(data))?;
-                    decoder.set_limits(limits)?;
-                    let (w, h) = decoder.dimensions();
-                    let max = FRAMES.min(PIXELS / size(w, h)?);
-                    let mut frames = Vec::new();
-                    for frame in decoder.into_frames() {
-                        if frames.len() == max {
-                            return Err("GIF exceeds the frame or pixel limit.".into());
-                        }
-                        frames.push(frame?);
-                    }
-                    if frames.is_empty() {
-                        return Err("GIF has no frames.".into());
-                    }
-                    return Ok(Output::Frames(frames));
+            Self::Thumbnail(data, side) => {
+                if !(1..=512).contains(&side) {
+                    return Err("Thumbnail size must be between 1 and 512 pixels.".into());
                 }
-                reader.limits(limits);
-                let image = reader.decode()?.into_rgba8();
-                return Ok(Output::Frames(vec![Frame::new(image)]));
+                let mut reader = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+                reader.limits(decode_limits());
+                let mut image = reader.decode()?;
+                if image.width().max(image.height()) > side {
+                    image = image.thumbnail(side, side);
+                }
+                DynamicImage::ImageRgba8(image.into_rgba8())
+                    .write_to(&mut Cursor::new(&mut bytes), ImageFormat::WebP)?;
+            }
+            Self::Decode(data) => {
+                let limits = decode_limits();
+                let mut reader = ImageReader::new(Cursor::new(&data)).with_guessed_format()?;
+                let (dimensions, animation) = match reader.format() {
+                    Some(ImageFormat::Gif) => {
+                        let mut decoder = GifDecoder::new(Cursor::new(data))?;
+                        decoder.set_limits(limits)?;
+                        (decoder.dimensions(), decoder.into_frames())
+                    }
+                    Some(ImageFormat::Png) => {
+                        let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(data), limits)?;
+                        if !decoder.is_apng()? {
+                            let image = DynamicImage::from_decoder(decoder)?.into_rgba8();
+                            return Ok(Output::Frames(vec![Frame::new(image)]));
+                        }
+                        (decoder.dimensions(), decoder.apng()?.into_frames())
+                    }
+                    _ => {
+                        reader.limits(limits);
+                        let image = reader.decode()?.into_rgba8();
+                        return Ok(Output::Frames(vec![Frame::new(image)]));
+                    }
+                };
+                let max = FRAMES.min(PIXELS / size(dimensions.0, dimensions.1)?);
+                let mut frames = Vec::new();
+                for frame in animation {
+                    if frames.len() == max {
+                        return Err("Animation exceeds the frame or pixel limit.".into());
+                    }
+                    frames.push(frame?);
+                }
+                if frames.is_empty() {
+                    return Err("Animation has no frames.".into());
+                }
+                return Ok(Output::Frames(frames));
             }
             Self::Text {
                 text,
@@ -407,6 +441,42 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnails_preserve_aspect_ratio_without_enlarging_small_images() {
+        for (w, h, expected) in [(320, 120, (160, 60)), (200, 400, (80, 160)), (8, 6, (8, 6))] {
+            let Output::Bytes(input) = Job::Png(RgbaImage::new(w, h)).run().unwrap() else {
+                panic!()
+            };
+            let Output::Bytes(bytes) = Job::Thumbnail(input, 160).run().unwrap() else {
+                panic!()
+            };
+            assert_eq!(image::guess_format(&bytes).unwrap(), ImageFormat::WebP);
+            let preview = image::load_from_memory(&bytes).unwrap();
+            assert_eq!((preview.width(), preview.height()), expected);
+        }
+    }
+
+    #[test]
+    fn animated_png_preserves_sticker_frames_and_delays() {
+        let bytes = vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31,
+            21, 196, 137, 0, 0, 0, 8, 97, 99, 84, 76, 0, 0, 0, 2, 0, 0, 0, 0, 243, 141, 147, 112, 0, 0, 0, 26, 102, 99,
+            84, 76, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 3, 232, 0, 0, 46, 125, 214, 133,
+            0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0,
+            0, 26, 102, 99, 84, 76, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70, 3, 232, 0, 0,
+            147, 12, 245, 125, 0, 0, 0, 17, 102, 100, 65, 84, 0, 0, 0, 2, 120, 156, 99, 96, 248, 207, 240, 31, 0, 4, 1,
+            1, 255, 98, 231, 233, 156, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let Output::Frames(frames) = Job::Decode(bytes).run().unwrap() else {
+            panic!()
+        };
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].buffer().as_raw(), &[255, 0, 0, 255]);
+        assert_eq!(frames[1].buffer().as_raw(), &[0, 255, 0, 255]);
+        assert_eq!(frames[0].delay().numer_denom_ms(), (40, 1));
+        assert_eq!(frames[1].delay().numer_denom_ms(), (70, 1));
+    }
 
     #[test]
     fn jpeg_and_webp_decode_to_rgba() {

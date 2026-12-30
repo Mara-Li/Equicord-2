@@ -39,6 +39,7 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
     let slot = Slot::acquire()?;
     let job = match (op, items) {
         ("decode", [data]) => Job::Decode(bytes(data)?),
+        ("thumbnail", [data]) => Job::Thumbnail(bytes(data)?, width),
         ("text", [options]) => {
             size(width, 1)?;
             let text = options["text"].as_str().ok_or("Missing text.")?;

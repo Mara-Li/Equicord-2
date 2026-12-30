@@ -7,7 +7,7 @@ let selfId: string | null = null;
 function disableVideoInState(state: any) {
     if (state?.self_video !== true || !state.user_id) return;
     const me = selfId ?? UserStore.getCurrentUser()?.id;
-    if (state.user_id === me) return;
+    if (String(state.user_id) === me) return;
     state.self_video = false;
     return state;
 }
@@ -40,7 +40,7 @@ definePlugin({
 
     start() {
         const me = UserStore.getCurrentUser();
-        selfId = typeof me?.id === "string" ? me.id : null;
+        selfId = me?.id ? String(me.id) : null;
     },
 
     stop() {
@@ -49,7 +49,7 @@ definePlugin({
 
     gatewayBefore: {
         READY(data: any) {
-            if (typeof data?.user?.id === "string") selfId = data.user.id;
+            if (data?.user?.id) selfId = String(data.user.id);
             return disableSnapshotVideos(data);
         },
         READY_SUPPLEMENTAL: disableSnapshotVideos,

@@ -51,7 +51,11 @@ function openCodes() {
             type: "row", gap: 8, wrap: true, children: [
                 { type: "text", text: invite.code, weight: 600 },
                 { type: "text", text: details(invite), color: "muted" },
-                { type: "button", id: "copy-" + i, action: "copy:" + i, label: "Copy", disabled: busy },
+                {
+                    type: "button", id: "copy-" + i, action: "copy:" + i, disabled: busy,
+                    label: copyTimers.has(invite.code) ? "Copied!" : "Copy",
+                    variant: copyTimers.has(invite.code) ? "positive" : "primary",
+                },
             ],
         }));
         return { type: "stack", gap: 10, children };
@@ -83,6 +87,7 @@ function openCodes() {
         }
     }
 
+    const refresh = () => modal.update({ body: render() });
     const modal = openModal({
         title: "Your Friend Codes",
         body: render(),
@@ -99,18 +104,19 @@ function openCodes() {
             } else if (action.startsWith("copy:")) {
                 const invite = invites[Number(action.slice(5))];
                 if (!invite) return;
-                const copied = copyToClipboard?.("https://discord.gg/" + invite.code);
-                showToast?.(copied ? "Friend link copied" : "Could not copy link", copied ? "success" : "danger");
+                copyInvite(invite.code);
                 return;
             }
             modal.update({ body: render() });
         },
         onClose() {
+            panels.delete(refresh);
             if (panel === modal) panel = undefined;
         },
     });
     if (!modal.native) return;
     panel = modal;
+    panels.add(refresh);
     void request("refresh");
 }
 
@@ -125,8 +131,7 @@ let invites: FriendInvite[] = [];
 let loading = false;
 let loadedOnce = false;
 let errorText = "";
-let copied = "";
-let copyTimer: number | undefined;
+const copyTimers = new Map<string, number>();
 const panels = new Set<() => void>();
 
 function refreshPanels(): void {
@@ -199,9 +204,9 @@ function buildPanelBody(): Equicord.UiNode {
                             {
                                 type: "button",
                                 id: `fc-copy-${invite.code}`,
-                                label: copied === invite.code ? "Copied!" : "Copy",
+                                label: copyTimers.has(invite.code) ? "Copied!" : "Copy",
                                 icon: "icons/Copy.svg",
-                                variant: copied === invite.code ? "positive" : "primary",
+                                variant: copyTimers.has(invite.code) ? "positive" : "primary",
                                 size: "small",
                                 action: `copy:${invite.code}`,
                             },
@@ -283,34 +288,22 @@ function handleAction(action: string): void {
     } else if (action.startsWith("copy:")) {
         const code = action.slice(5);
         if (!invites.some(invite => invite.code === code)) return;
-        if (!copyToClipboard?.(`https://discord.gg/${code}`)) {
-            showToast?.("Could not copy friend code.", "warning");
-            return;
-        }
-        if (copyTimer !== undefined) clearTimeout(copyTimer);
-        copied = code;
-        refreshPanels();
-        copyTimer = setTimeout(() => {
-            copied = "";
-            copyTimer = undefined;
-            refreshPanels();
-        }, 1000);
+        copyInvite(code);
     }
 }
 
-function openFriendCodesModal(): void {
-    const refresh = () => modal.update({ body: buildPanelBody() });
-    const modal = openModal({
-        title: "Your Friend Codes",
-        size: "md",
-        body: buildPanelBody(),
-        onAction: handleAction,
-        onClose() {
-            panels.delete(refresh);
-        },
-    });
-    panels.add(refresh);
-    void loadInvites();
+function copyInvite(code: string): void {
+    if (!copyToClipboard?.(`https://discord.gg/${code}`)) {
+        showToast?.("Could not copy friend code.", "warning");
+        return;
+    }
+    const timer = copyTimers.get(code);
+    if (timer !== undefined) clearTimeout(timer);
+    copyTimers.set(code, setTimeout(() => {
+        copyTimers.delete(code);
+        refreshPanels();
+    }, 1000));
+    refreshPanels();
 }
 
 definePlugin({
@@ -330,9 +323,8 @@ definePlugin({
 
     stop() {
         panels.clear();
-        if (copyTimer !== undefined) clearTimeout(copyTimer);
-        copyTimer = undefined;
-        copied = "";
+        for (const timer of copyTimers.values()) clearTimeout(timer);
+        copyTimers.clear();
         invites = [];
         loading = loadedOnce = false;
         errorText = "";

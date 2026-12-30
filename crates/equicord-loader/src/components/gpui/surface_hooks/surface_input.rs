@@ -96,6 +96,7 @@ unsafe extern "C-unwind" fn mouse_dispatch(window: usize, input: usize, vtable: 
     let pointer_in_window = super::super::surface_refs::platform_window(window).map_or(has_hit, |hwnd| {
         crate::plugin_api::notifications::window_under_pointer() as usize == hwnd
     });
+    crate::patches::blur_nsfw::media::pointer(window, pointer_in_window.then_some(point));
     if super::sidebar_width_probe::update_reveal_hover(window, pointer_in_window.then_some(point)) {
         surface_classes::redraw();
     }

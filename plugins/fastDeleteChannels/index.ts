@@ -49,6 +49,7 @@ const settings = definePluginSettings({
 });
 
 const cleanups: (() => void)[] = [];
+const pending = new Set<string>();
 let removePointer: (() => void) | undefined;
 let trash: { id: string; x: number; y: number; } | undefined;
 
@@ -68,6 +69,21 @@ function modifiersHeld(event: KeyboardEvent | Equicord.SurfacePointerEvent): boo
     return (!reqCtrl || event.ctrlKey) && (!reqShift || event.shiftKey) && (!reqAlt || event.altKey);
 }
 
+async function deleteChannel(id: string): Promise<void> {
+    if (!cleanups.length || pending.has(id)) return;
+    const channel = ChannelStore.getChannel(id);
+    if (!channel?.guild_id || !PermissionStore.can(PermissionsBits.MANAGE_CHANNELS, channel)) return;
+    pending.add(id);
+    try {
+        await RestAPI.del(`/channels/${id}`);
+        showToast?.(`Deleted #${channel.name ?? id}.`, "success");
+    } catch {
+        showToast?.(`Failed to delete #${channel.name ?? id}.`, "critical");
+    } finally {
+        pending.delete(id);
+    }
+}
+
 function trashAt(event: Equicord.SurfacePointerEvent) {
     if (!removePointer || !modifiersHeld(event) || !viewport()) return;
     for (const node of event.composedPath()) {
@@ -76,8 +92,8 @@ function trashAt(event: Equicord.SurfacePointerEvent) {
         if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) continue;
         if (right - left < 32 || bottom - top < 16) continue;
         const channel = ChannelStore.getChannel(node.nativeKey);
-        if (!channel?.guild_id || !PermissionStore.can(PermissionsBits.MANAGE_CHANNELS, channel)) return;
-        return { id: node.nativeKey, x: right - 24, y: (top + bottom - 16) / 2, channel };
+        if (!channel?.guild_id || pending.has(node.nativeKey) || !PermissionStore.can(PermissionsBits.MANAGE_CHANNELS, channel)) return;
+        return { id: node.nativeKey, x: right - 24, y: (top + bottom - 16) / 2 };
     }
 }
 
@@ -99,14 +115,12 @@ function handleKeydown(event: KeyboardEvent): void {
             if (!trash || event.button !== 0 || event.defaultPrevented) return;
             const target = trashAt(event);
             if (!target || target.id !== trash.id || target.x !== trash.x || target.y !== trash.y) return clearTrash();
-            const { x, y, id, channel } = target;
+            const { x, y, id } = target;
             if (event.clientX < x || event.clientX >= x + 16 || event.clientY < y || event.clientY >= y + 16) return;
             event.preventDefault();
             event.stopPropagation();
             clearTrash();
-            void RestAPI.del(`/channels/${id}`)
-                .then(() => showToast?.(`Deleted #${channel.name ?? id}.`, "success"))
-                .catch(() => showToast?.(`Failed to delete #${channel.name ?? id}.`, "critical"));
+            void deleteChannel(id);
         },
     }));
 }
@@ -125,7 +139,7 @@ function handleDeleteContext(event: Equicord.UiClickEvent): void {
         body: `Permanently delete channel ${label}? This cannot be undone.`,
         confirmText: "Delete Channel",
         onConfirm() {
-            void RestAPI.del(`/channels/${channelId}`);
+            void deleteChannel(channelId);
         },
     });
 }

@@ -1,11 +1,12 @@
 import { addChannelToolbarButton } from "@api/HeaderBar";
 import { RestAPI } from "@api/RestAPI";
-import { ChannelStore, SelectedChannelStore } from "@api/Stores";
+import { ChannelStore, MessageStore, SelectedChannelStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { openChannel, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 let removeBtn: (() => void) | undefined;
+let request = 0;
 
 function isForumPost(ch: Record<string, any> | undefined): boolean {
     const type = Number(ch?.type);
@@ -30,12 +31,17 @@ definePlugin({
                 icon: "icons/ChevronLargeUp.svg",
                 tooltip: "Jump to Top",
                 async onClick() {
-                    const { body } = await RestAPI.get<{ id: string; }[]>({
-                        url: `/channels/${channelId}/messages`,
-                        query: { after: "0", limit: 1 },
-                    }).catch(() => ({ body: undefined }));
-                    if (!removeBtn || SelectedChannelStore.getChannelId() !== channelId) return;
-                    if (!openChannel?.(channelId, channel?.guild_id ?? null, body?.[0]?.id ?? channelId)) {
+                    const token = ++request;
+                    let target = channelId;
+                    if (!MessageStore.getMessage(channelId, channelId)) {
+                        const response = await RestAPI.get<{ id: string; }[]>({
+                            url: `/channels/${channelId}/messages`,
+                            query: { after: "0", limit: 1 },
+                        }).catch(() => undefined);
+                        if (response?.ok && response.body?.[0]?.id) target = response.body[0].id;
+                    }
+                    if (token !== request || SelectedChannelStore.getChannelId() !== channelId) return;
+                    if (!openChannel?.(channelId, channel?.guild_id ?? null, target)) {
                         showToast?.("Could not jump to the first message.", "danger");
                     }
                 },
@@ -44,6 +50,7 @@ definePlugin({
     },
 
     stop() {
+        request++;
         removeBtn?.();
         removeBtn = undefined;
     },

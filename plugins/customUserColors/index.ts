@@ -102,7 +102,7 @@ definePlugin({
         if (type === "dm" ? !settings.store.dmList : guildId && !settings.store.colorInServers) return null;
         const id = user?.id ?? channel?.id;
         const color = userColor(id);
-        return color ? { text: "●", color, tooltip: color, onClick: () => openSetColorModal(id) } : null;
+        return color ? { text: "●", color, colorDmName: type === "dm", tooltip: color, onClick: () => openSetColorModal(id) } : null;
     },
 
     async start() {

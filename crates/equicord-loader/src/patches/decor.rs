@@ -19,6 +19,7 @@ static EDITED: LazyLock<RwLock<HashMap<u64, MemberImages>>> = LazyLock::new(RwLo
 struct MemberImages {
     avatar: Option<String>,
     decoration: Option<String>,
+    prefer_server: bool,
 }
 
 fn set_edited_images(args: &Value) -> Result<Value, String> {
@@ -35,7 +36,15 @@ fn set_edited_images(args: &Value) -> Result<Value, String> {
             let avatar = url("avatar");
             let decoration = url("decoration");
             if avatar.is_some() || decoration.is_some() {
-                images.insert(user, MemberImages { avatar, decoration });
+                let prefer_server = entry["preferServer"] == true;
+                images.insert(
+                    user,
+                    MemberImages {
+                        avatar,
+                        decoration,
+                        prefer_server,
+                    },
+                );
             }
         }
     }
@@ -44,7 +53,7 @@ fn set_edited_images(args: &Value) -> Result<Value, String> {
     Ok(Value::Bool(true))
 }
 
-fn member_images(user: u64) -> MemberImages {
+fn member_images(guild: u64, user: u64) -> MemberImages {
     let mut images = MemberImages::default();
     if user == 0 {
         return images;
@@ -56,6 +65,9 @@ fn member_images(user: u64) -> MemberImages {
             .get(&user)
             .cloned()
             .unwrap_or_default();
+        if images.prefer_server && crate::api::state::has_member_avatar(guild, user) {
+            images.avatar = None;
+        }
     }
     if images.decoration.is_none() && settings_model::get_or("plugins.Decor.enabled", false) {
         images.decoration = IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&user).cloned();
@@ -64,11 +76,11 @@ fn member_images(user: u64) -> MemberImages {
 }
 
 thread_local! {
-    static MEMBER: Cell<u64> = const { Cell::new(0) };
+    static MEMBER: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
-pub(super) fn enter(user: u64) {
-    MEMBER.set(user);
+pub(super) fn enter(guild: u64, user: u64) {
+    MEMBER.set((guild, user));
 }
 
 fn locate(image: &Image, push: usize) -> Result<Vec<usize>, String> {
@@ -106,9 +118,9 @@ fn locate(image: &Image, push: usize) -> Result<Vec<usize>, String> {
 }
 
 extern "C-unwind" fn add_avatar(parent: usize, avatar: usize) -> usize {
-    let user = MEMBER.take();
+    let (guild, user) = MEMBER.take();
     let native = better_activities::native().expect("installed member row builders");
-    let images = member_images(user);
+    let images = member_images(guild, user);
     // SAFETY: the row gives this call both owned elements, and the original push consumes them.
     unsafe {
         if images.avatar.is_none() && images.decoration.is_none() {
@@ -187,23 +199,91 @@ mod tests {
             "41":{"avatar":"file:///ignored"}
         }]))
         .unwrap();
-        assert_eq!(member_images(40).avatar.as_deref(), Some("https://example.test/face"));
         assert_eq!(
-            member_images(40).decoration.as_deref(),
+            member_images(0, 40).avatar.as_deref(),
+            Some("https://example.test/face")
+        );
+        assert_eq!(
+            member_images(0, 40).decoration.as_deref(),
             Some("https://example.test/frame")
         );
-        assert!(member_images(41).avatar.is_none());
+        assert!(member_images(0, 41).avatar.is_none());
         set_edited_images(&json!([{"41":{"avatar":"https://example.test/second"}}])).unwrap();
-        assert!(member_images(40).avatar.is_none());
+        assert!(member_images(0, 40).avatar.is_none());
         assert_eq!(
-            member_images(40).decoration.as_deref(),
+            member_images(0, 40).decoration.as_deref(),
             Some("https://example.test/decor")
         );
         set_edited_images(&json!([null])).unwrap();
-        assert!(member_images(41).avatar.is_none());
+        assert!(member_images(0, 41).avatar.is_none());
         IMAGES.write().unwrap().remove(&40);
         settings_model::set("plugins.EditUsers.enabled", false);
         settings_model::set("plugins.Decor.enabled", false);
+    }
+
+    #[test]
+    fn edit_users_prefers_only_the_current_guilds_avatar() {
+        use super::{member_images, set_edited_images, settings_model};
+        use crate::api::state;
+        use serde_json::json;
+
+        let _guard = settings_model::tests::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        state::reset();
+        settings_model::set("plugins.EditUsers.enabled", true);
+        set_edited_images(&json!([{
+            "42":{"avatar":"https://example.test/face","decoration":"https://example.test/frame","preferServer":true},
+            "43":{"avatar":"https://example.test/other"}
+        }]))
+        .unwrap();
+        state::ingest(
+            "READY",
+            r#"{"guilds":[{"id":"1"},{"id":"2"}],"merged_members":[[{"user_id":"42","avatar":"a"}],[]]}"#,
+        );
+        assert!(member_images(1, 42).avatar.is_none());
+        assert_eq!(
+            member_images(1, 42).decoration.as_deref(),
+            Some("https://example.test/frame")
+        );
+        assert_eq!(
+            member_images(2, 42).avatar.as_deref(),
+            Some("https://example.test/face")
+        );
+        state::ingest(
+            "GUILD_MEMBER_LIST_UPDATE",
+            r#"{"guild_id":"2","ops":[{"op":"SYNC","items":[
+            {"member":{"user":{"id":"42"},"avatar":"b"}},{"member":{"user":{"id":"43"},"avatar":"c"}}
+        ]}]}"#,
+        );
+        assert!(member_images(2, 42).avatar.is_none());
+        assert_eq!(
+            member_images(2, 43).avatar.as_deref(),
+            Some("https://example.test/other")
+        );
+        state::ingest(
+            "GUILD_MEMBER_UPDATE",
+            r#"{"guild_id":"2","user":{"id":"42"},"nick":"New"}"#,
+        );
+        assert!(member_images(2, 42).avatar.is_none());
+        state::ingest(
+            "GUILD_MEMBER_UPDATE",
+            r#"{"guild_id":"2","user":{"id":"42"},"avatar":null}"#,
+        );
+        assert_eq!(
+            member_images(2, 42).avatar.as_deref(),
+            Some("https://example.test/face")
+        );
+        state::ingest("GUILD_MEMBER_REMOVE", r#"{"guild_id":"1","user":{"id":"42"}}"#);
+        assert!(member_images(1, 42).avatar.is_some());
+        state::ingest(
+            "GUILD_MEMBERS_CHUNK",
+            r#"{"guild_id":"1","members":[{"user":{"id":"42"},"avatar":"d"}]}"#,
+        );
+        assert!(member_images(1, 42).avatar.is_none());
+        state::ingest("READY", r#"{"guilds":[]}"#);
+        assert!(member_images(1, 42).avatar.is_some());
+        set_edited_images(&json!([null])).unwrap();
+        settings_model::set("plugins.EditUsers.enabled", false);
+        state::reset();
     }
 
     #[test]

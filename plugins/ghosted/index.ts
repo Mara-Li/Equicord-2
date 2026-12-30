@@ -453,10 +453,6 @@ definePlugin({
         resetAccount();
     },
 
-    onBeforeMessageSend(channelId: string) {
-        if (channelId) clearChannelFromGhost(channelId);
-    },
-
     gateway: {
         READY() {
             if (started) void loadAccount();

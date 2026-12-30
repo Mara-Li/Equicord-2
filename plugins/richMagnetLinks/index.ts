@@ -7,6 +7,11 @@ import definePlugin from "@utils/types";
 const MAGNET_RE = /magnet:\?[^\s<>"\x00-\x1f]+/gi;
 let generation = 0;
 
+function validMagnet(link: string) {
+    return /^magnet:\?[^\s<>"\\\x00-\x1f]+$/i.test(link)
+        && /(?:^|&)xt=urn:(?:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})|btmh:1220[a-f0-9]{64})(?:&|$)/i.test(link.slice(8));
+}
+
 function filename(link: string) {
     return new URLSearchParams(link.slice(8)).get("dn") || "unknown filename";
 }
@@ -21,7 +26,7 @@ definePlugin({
         const token = ++generation;
         addMessageAccessory("RichMagnetLinks", ({ message }) => {
             if (typeof message.content !== "string") return null;
-            const links: string[] = message.content.match(MAGNET_RE) ?? [];
+            const links: string[] = (message.content.match(MAGNET_RE) ?? []).filter(validMagnet);
             if (!links.length) return null;
             return {
                 type: "row", gap: 4, wrap: true,
@@ -31,7 +36,7 @@ definePlugin({
                 })),
             };
         }, undefined, ({ action }) => {
-            if (!action || !/^magnet:\?/i.test(action) || token !== generation) return;
+            if (!action || !validMagnet(action) || token !== generation) return;
             confirmAction({
                 title: "Open magnet link?",
                 body: "Open " + filename(action) + " in your default torrent client?",

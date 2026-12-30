@@ -23,6 +23,12 @@ pub const CHEVRON_RIGHT: &str = "equicord/settings/chevron-right.svg";
 pub const PAINTBRUSH: &str = "equicord/settings/paintbrush.svg";
 pub const GAME_CONTROLLER: &str = "equicord/user-area/game-controller.svg";
 pub const GAME_CONTROLLER_SLASH: &str = "equicord/user-area/game-controller-slash.svg";
+pub const ICON_DEV_EQUICORD: &str = "equicord/devbanner/equicord.svg";
+pub const ICON_DEV_DISCORD: &str = "equicord/devbanner/discord.svg";
+pub const ICON_DEV_BANNER: &str = "equicord/devbanner/devbanner.svg";
+pub const ICON_DEV_CLIENT: &str = "equicord/devbanner/client.svg";
+pub const ICON_DEV_ELECTRON: &str = "equicord/devbanner/electron.svg";
+pub const ICON_DEV_CHROMIUM: &str = "equicord/devbanner/chromium.svg";
 macro_rules! platform_icon {
     ($name:literal) => {
         (
@@ -42,6 +48,12 @@ macro_rules! song_logo {
 
 // Equicord SpecialCard artwork from sticker 1311070116305436712, wrapped for GPUI.
 static ASSETS: &[(&str, &[u8])] = &[
+    (ICON_DEV_EQUICORD, include_bytes!("../assets/devbanner/equicord.svg")),
+    (ICON_DEV_DISCORD, include_bytes!("../assets/devbanner/discord.svg")),
+    (ICON_DEV_BANNER, include_bytes!("../assets/devbanner/devbanner.svg")),
+    (ICON_DEV_CLIENT, include_bytes!("../assets/devbanner/client.svg")),
+    (ICON_DEV_ELECTRON, include_bytes!("../assets/devbanner/electron.svg")),
+    (ICON_DEV_CHROMIUM, include_bytes!("../assets/devbanner/chromium.svg")),
     ("equicord/ghost.svg", include_bytes!("../assets/ghost.svg")),
     ("equicord/permissions.svg", include_bytes!("../assets/permissions.svg")),
     (DONATIONS, include_bytes!("../assets/donation-pattern.svg")),
@@ -323,9 +335,10 @@ unsafe extern "C-unwind" fn eq_mana_artwork_load(
     unsafe { crate::utils::arm64::call_sret(tramp, sret.cast(), [path as usize, len, 0, 0, 0, 0, 0, 0]) }
 }
 
-#[cfg(test)]
 pub(super) fn has_runtime(path: &str) -> bool {
-    RUNTIME.read().unwrap().iter().any(|(name, _)| name == path)
+    RUNTIME
+        .read()
+        .is_ok_and(|items| items.iter().any(|(name, _)| name == path))
 }
 
 pub fn has(path: &str) -> bool {

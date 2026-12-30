@@ -13,9 +13,18 @@ function normalizeHex(raw: string, fallback: string): string {
     return fallback;
 }
 
+let reset = true;
+let shakeUntil = 0;
+
+function resetBuddy() {
+    shake();
+    reset = true;
+}
+
 const settings = definePluginSettings({
     buddy: {
         description: "Pick a cursor buddy",
+        onChange: resetBuddy,
         type: OptionType.SELECT,
         options: [
             { label: "Oneko", value: "oneko", default: true },
@@ -24,12 +33,14 @@ const settings = definePluginSettings({
     },
     speed: {
         description: "Speed of your buddy",
+        onChange: resetBuddy,
         type: OptionType.NUMBER,
         default: 10,
         isValid: (value: number) => value >= 0 || "Speed must be bigger than 0",
     },
     fps: {
         description: "Framerate of your buddy",
+        onChange: resetBuddy,
         type: OptionType.NUMBER,
         default: 24,
         isValid: (value: number) => value > 0 || "Framerate must be bigger than 0",
@@ -98,6 +109,7 @@ const settings = definePluginSettings({
     },
     furColor: {
         description: "Fur hex color for Oneko",
+        onChange: resetBuddy,
         type: OptionType.STRING,
         default: "#FFFFFF",
         hidden: true,
@@ -105,6 +117,7 @@ const settings = definePluginSettings({
     },
     outlineColor: {
         description: "Outline hex color for Oneko",
+        onChange: resetBuddy,
         type: OptionType.STRING,
         default: "#000000",
         hidden: true,
@@ -126,6 +139,7 @@ const settings = definePluginSettings({
     },
     size: {
         description: "Size of the fatass horse",
+        onChange: resetBuddy,
         type: OptionType.NUMBER,
         default: 120,
         isValid: (value: number) => value > 0 || "Size must be bigger than 0",
@@ -133,18 +147,21 @@ const settings = definePluginSettings({
     },
     fade: {
         description: "If the horse should fade when the cursor is near",
+        onChange: resetBuddy,
         type: OptionType.BOOLEAN,
         default: true,
         disabled() { return this.store.buddy !== "fathorse"; },
     },
     freeroam: {
         description: "If the horse should roam freely when idle",
+        onChange: resetBuddy,
         type: OptionType.BOOLEAN,
         default: true,
         disabled() { return this.store.buddy !== "fathorse"; },
     },
     shake: {
         description: "If the horse should shake the window when it's walking",
+        onChange: resetBuddy,
         type: OptionType.BOOLEAN,
         default: false,
         disabled() { return this.store.buddy !== "fathorse"; },
@@ -153,10 +170,21 @@ const settings = definePluginSettings({
 
 migratePluginSettings("CursorBuddy", "Oneko", "oneko");
 
+function shake(now?: number) {
+    if (!shakeUntil) return;
+    if (now == null || now > shakeUntil || !settings.store.shake || settings.store.buddy !== "fathorse") {
+        shakeUntil = 0;
+        equicord.native.setCursorBuddyOffset?.(0, 0);
+        return;
+    }
+    equicord.native.setCursorBuddyOffset?.(Math.floor(Math.random() * 4) - 2, Math.floor(Math.random() * 4) - 2);
+}
+
 definePlugin({
     name: "CursorBuddy",
     description: "Adds a sprite that follows your cursor.",
     tags: ["Appearance", "Customisation", "Fun"],
+    searchTerms: ["Oneko", "FatassHorse", "Pet"],
     authors: [Devs.Ven, Devs.adryd, EquicordDevs.nexpid, EquicordDevs.ZcraftElite],
     settings,
     start() {
@@ -164,8 +192,7 @@ definePlugin({
             [[3, 0], [3, 1]], [[5, 1], [5, 2]], [[6, 3], [7, 2]], [[5, 3], [6, 1]],
             [[4, 2], [4, 3]], [[1, 0], [1, 1]], [[1, 2], [1, 3]], [[0, 2], [0, 3]],
         ];
-        let x = settings.store.buddy === "fathorse" ? Math.min(settings.store.size, 512) / 2 : 16;
-        let y = x, targetX = 0, targetY = 0;
+        let x = 0, y = 0, targetX = 0, targetY = 0;
         let mouseX = -1, mouseY = -1, lastMove = 0, nextMove = 0, frame = 0;
         let last = 0, idle = 0, resting = 0;
         let pose: number[][] = [];
@@ -174,12 +201,20 @@ definePlugin({
         const frames = new Map<number, { x: number; y: number; fur: boolean; }[]>();
         setInterval(() => {
             const now = Date.now();
-            if (now - last < 1000 / settings.store.fps) return;
+            if (!reset && now - last < 1000 / settings.store.fps) return shake(now);
             const view = viewport();
-            if (!view) return;
+            if (!view || view.width <= 0 || view.height <= 0) return shake();
             last = now;
             const horse = settings.store.buddy === "fathorse";
-            const size = horse ? Math.min(settings.store.size, 512) : 32;
+            const size = horse ? Math.max(1, Math.min(settings.store.size, 512, view.width, view.height)) : 32;
+            if (reset) {
+                reset = false;
+                x = y = horse ? size / 2 : 32;
+                mouseX = mouseY = -1;
+                frame = idle = resting = 0;
+                pose = [];
+                previous = "";
+            }
             if (mouseX !== view.x || mouseY !== view.y || !horse || !settings.store.freeroam) {
                 targetX = mouseX = view.x;
                 targetY = mouseY = view.y;
@@ -194,6 +229,8 @@ definePlugin({
                 targetY = Math.abs((targetY + Math.cos(angle) * stride) % view.height);
                 nextMove = now + 3000;
             }
+            x = Math.max(size / 2, Math.min(view.width - size / 2, x));
+            y = Math.max(size / 2, Math.min(view.height - size / 2, y));
             const dx = targetX - x, dy = targetY - y;
             const distance = Math.hypot(dx, dy);
             const speed = roaming ? Math.min(settings.store.speed, 12) : settings.store.speed;
@@ -215,19 +252,19 @@ definePlugin({
             const horizontal = Math.abs(dx) > distance / 2 ? Math.sign(dx) : 0;
             const vertical = Math.abs(dy) > distance / 2 ? Math.sign(dy) : 0;
             const direction = distance ? (Math.round(Math.atan2(vertical, horizontal) * 4 / Math.PI) + 8) % 8 : 2;
-            frame = moving ? frame + 1 : 0;
+            frame = moving || !horse ? frame + 1 : 0;
             if (moving && !alert && (!horse || frame % 2 || distance > Math.hypot(view.width, view.height) / 2)) {
-                x += dx * speed / distance;
-                y += dy * speed / distance;
+                x = Math.max(size / 2, Math.min(view.width - size / 2, x + dx * speed / distance));
+                y = Math.max(size / 2, Math.min(view.height - size / 2, y + dy * speed / distance));
+                if (horse && !roaming && settings.store.shake) shakeUntil = now + 20;
             }
-            x = Math.max(size / 2, Math.min(view.width - size / 2, x));
-            y = Math.max(size / 2, Math.min(view.height - size / 2, y));
+            shake(now);
             let [column, row] = alert ? [7, 3] : moving ? cat[direction][frame % 2] : [3, 3];
             if (pose.length) {
                 const sleeping = pose[0][0] === 2 && pose[0][1] === 0;
                 const step = sleeping ? Math.floor(resting / 4) : resting;
                 [column, row] = sleeping && resting < 8 ? [3, 2] : pose[step % pose.length];
-                if (++resting > (sleeping ? 192 : 9)) pose = [];
+                if (resting++ > (sleeping ? 192 : 9)) pose = [];
             }
 
             const fur = settings.store.furColor;
@@ -281,4 +318,5 @@ definePlugin({
             }]);
         }, 16);
     },
+    stop: resetBuddy,
 });

@@ -6,7 +6,7 @@ import { Devs } from "@utils/constants";
 import { confirmAction, openModal } from "@utils/modal";
 import { openChannel, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
-import { loadTags, normalizeTag, STORE_KEY } from "./search";
+import { dmRecipientId, loadTags, normalizeTag, STORE_KEY } from "./search";
 
 let tagsMap: Record<string, string[]> = {};
 let draftTag = "";
@@ -38,9 +38,8 @@ function matches(query: string) {
     const friends = new Set(RelationshipStore.getFriends().map(friend => friend.id));
     const channels = new Map<string, string>();
     for (const channel of ChannelStore.getChannels()) {
-        if (channel.type !== 1) continue;
-        const id = channel.recipients?.[0]?.id ?? channel.recipient_ids?.[0];
-        if (ids.has(id)) channels.set(id, channel.id);
+        const id = dmRecipientId(channel);
+        if (id && ids.has(id)) channels.set(id, channel.id);
     }
     return [...ids].filter(id => friends.has(id) || channels.has(id)).map(id => {
         const user = UserStore.getUser(id);

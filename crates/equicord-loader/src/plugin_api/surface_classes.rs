@@ -22,6 +22,7 @@ const NATIVE_IDS: &[(&str, &str)] = &[
     ("titleBar", "app-title"),
     ("headerBar", "channel-header"),
     ("userArea", "account-row"),
+    ("gifPicker", "gif-picker-tab-panel"),
 ];
 
 type Strings = BTreeMap<String, String>;

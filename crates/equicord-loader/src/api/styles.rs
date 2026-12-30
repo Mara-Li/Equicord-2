@@ -791,7 +791,7 @@ fn styles_the_page(selectors: &str) -> bool {
         .any(|s| matches!(s, "body" | "html" | ":root" | "#app-mount") || s.starts_with(".theme-") && !s.contains(' '))
 }
 
-fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
+pub(crate) fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let l = (max + min) * 0.5;
@@ -815,7 +815,7 @@ fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
     [h, s, l, a]
 }
 
-fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+pub(crate) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
     if s <= 1e-6 {
         return [l, l, l];
     }

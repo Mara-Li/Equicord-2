@@ -157,6 +157,23 @@ pub fn gif_patch(input: &Value) -> Option<String> {
     Some(crate::api::local_net::base64_encode(&patch))
 }
 
+fn emoji_ids<'a>(fields: &[Record<'a>]) -> Vec<&'a str> {
+    fields
+        .iter()
+        .filter(|r| r.0 == 5 && r.2[0] & 7 == 2)
+        .flat_map(|r| records(r.1))
+        .filter(|r| r.0 == 1 && r.2[0] & 7 == 2)
+        .filter_map(|r| std::str::from_utf8(r.1).ok())
+        .collect()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn favorite_emojis() -> Vec<String> {
+    let Ok(guard) = PROTO.read() else { return Vec::new() };
+    let Some(bytes) = guard.as_ref() else { return Vec::new() };
+    emoji_ids(&records(bytes)).into_iter().map(str::to_owned).collect()
+}
+
 pub fn current() -> String {
     let Some(proto) = PROTO.read().ok().and_then(|g| g.clone()) else {
         return "null".to_owned();
@@ -227,13 +244,7 @@ pub fn current() -> String {
         usage.push_str(&format!(r#","{key}":{{"{collection}":{}}}"#, Value::Object(totals)));
     }
     {
-        let emojis: Vec<_> = fields
-            .iter()
-            .filter(|r| r.0 == 5)
-            .flat_map(|r| records(r.1))
-            .filter(|r| r.0 == 1)
-            .filter_map(|r| std::str::from_utf8(r.1).ok())
-            .collect();
+        let emojis = emoji_ids(&fields);
         usage.push_str(&format!(r#","favoriteEmojis":{{"emojis":{}}}"#, json!(emojis)));
     }
     let favorites: Vec<_> = fields
@@ -340,6 +351,8 @@ mod tests {
         ));
         let value: Value = serde_json::from_str(&current()).unwrap();
         assert_eq!(value["favoriteEmojis"]["emojis"], json!(["123456789012345678", "👍"]));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert_eq!(favorite_emojis(), ["123456789012345678", "👍"]);
         assert_eq!(value["emojiFrecency"]["emojis"]["👍"]["totalUses"], 5);
         assert_eq!(value["emojiReactionFrecency"]["emojis"]["👍"]["totalUses"], 9);
         ingest(
@@ -348,6 +361,8 @@ mod tests {
         );
         let value: Value = serde_json::from_str(&current()).unwrap();
         assert_eq!(value["favoriteEmojis"]["emojis"], json!([]));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert!(favorite_emojis().is_empty());
         assert_eq!(value["emojiReactionFrecency"]["emojis"]["👍"]["totalUses"], 9);
         reset();
     }

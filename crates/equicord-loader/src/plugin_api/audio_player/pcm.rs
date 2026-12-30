@@ -67,9 +67,10 @@ impl Samples {
         Some(Self { rate: 16000.0, data })
     }
 
-    pub(super) fn at(&self, time: f64) -> Option<&[i16]> {
+    pub(super) fn at(&self, time: f64, count: usize) -> Option<&[i16]> {
         let start = (time * self.rate) as usize;
-        self.data.get(start..)?.get(..128)
+        let remaining = self.data.get(start..)?;
+        (remaining.len() >= 128).then(|| &remaining[..remaining.len().min(count)])
     }
 }
 
@@ -258,9 +259,11 @@ mod tests {
             rate: 8000.0,
             data: (0..4128).collect(),
         };
-        assert_eq!(samples.at(0.5), Some(&samples.data[4000..4128]));
-        assert!(samples.at(0.51).is_none());
-        assert!(samples.at(f64::INFINITY).is_none());
+        assert_eq!(samples.at(0.0, 128), Some(&samples.data[..128]));
+        assert_eq!(samples.at(0.25, 2048), Some(&samples.data[2000..4048]));
+        assert_eq!(samples.at(0.5, 2048), Some(&samples.data[4000..4128]));
+        assert!(samples.at(0.51, 128).is_none());
+        assert!(samples.at(f64::INFINITY, 128).is_none());
     }
 
     #[test]

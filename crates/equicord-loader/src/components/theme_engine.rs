@@ -523,6 +523,10 @@ pub fn locate_palette_mix(image: &Image) -> Result<(usize, usize, ThemeLayout), 
     Err("could not resolve base_palette_for_theme and Palette::mix from theme_mix.rs".to_owned())
 }
 
+pub(crate) fn color_tokens() -> &'static [String] {
+    TOKEN_NAMES.get().map_or(&[], Vec::as_slice)
+}
+
 // Phoenix keeps its design token names in a sorted table with one name per palette slot.
 pub fn locate_token_names(image: &Image, count: usize) -> Result<Vec<String>, String> {
     const KNOWN: &str = "background-base-lowest";
@@ -914,7 +918,7 @@ fn rebuild_theme(orig: *const ManaTheme, orig_is_light: bool) -> *mut ManaTheme 
     let base_palette_fn: unsafe extern "C" fn(u8) -> *const u8 = unsafe { core::mem::transmute(base_fn_addr) };
     // SAFETY: `orig` is null or the live `&ManaTheme` returned by the trampoline.
     let orig_base = unsafe { orig.as_ref() }.map_or(u8::from(orig_is_light), |o| o.base_theme);
-    let token_names = TOKEN_NAMES.get().map_or(&[][..], Vec::as_slice);
+    let token_names = color_tokens();
     // SAFETY: caller ensures `base_palette_for_theme` accepts `u8` base enum `0..=3`.
     let Some((custom_static, base_theme)) =
         rebuild_static(orig_base, layout, token_names, |base| unsafe { base_palette_fn(base) })

@@ -329,12 +329,42 @@ function applyToMember(userId: string | undefined, member: Record<string, any> |
 function applyToMemberList(members: unknown): boolean {
     if (!Array.isArray(members)) return false;
     let changed = false;
-    for (const m of members) {
+    for (const entry of members) {
+        const m = entry?.member ?? entry;
         if (!m || typeof m !== "object") continue;
         if (applyToUserObject(m.user)) changed = true;
-        if (applyToMember(m.user?.id, m)) changed = true;
+        if (applyToMember(m.user?.id ?? m.user_id, m)) changed = true;
     }
     return changed;
+}
+
+function applySnapshot(data: Record<string, any>) {
+    if (!data || typeof data !== "object") return;
+    let changed = applyToUserObject(data.user);
+    if (Array.isArray(data.users)) {
+        for (const user of data.users) {
+            if (applyToUserObject(user)) changed = true;
+        }
+    }
+    if (Array.isArray(data.guilds)) {
+        for (const guild of data.guilds) {
+            if (applyToMemberList(guild?.members)) changed = true;
+        }
+    }
+    if (Array.isArray(data.merged_members)) {
+        for (const members of data.merged_members) {
+            if (applyToMemberList(members)) changed = true;
+        }
+    }
+    if (Array.isArray(data.private_channels)) {
+        for (const channel of data.private_channels) {
+            if (!Array.isArray(channel?.recipients)) continue;
+            for (const user of channel.recipients) {
+                if (applyToUserObject(user)) changed = true;
+            }
+        }
+    }
+    if (changed) return data;
 }
 
 function applyToMessage(data: Record<string, any>): boolean {
@@ -365,14 +395,14 @@ function syncNativeOverrides(): void {
     const users = settings.plain.users ?? {};
     const colors: Record<string, { color: string; overrideRoleColor: boolean; }> = {};
     const banners: Record<string, string> = {};
-    const images: Record<string, { avatar?: string; decoration?: string }> = {};
+    const images: Record<string, { avatar?: string; decoration?: string; preferServer: boolean; }> = {};
     for (const [userId, ov] of Object.entries(users)) {
         if (!ov || typeof ov !== "object") continue;
         const preferServer = hasFlag(ov.flags, OverrideFlags.KeepServerAvatar)
             && !hasFlag(ov.flags, OverrideFlags.DisableServerAvatars) && !hasFlag(ov.flags, OverrideFlags.UseDefaultAvatar);
-        const avatar = preferServer ? undefined : avatarOverride(userId, ov);
+        const avatar = avatarOverride(userId, ov);
         const decoration = getDecorationPreviewUrl(ov.decoration);
-        if (avatar || decoration) images[userId] = { avatar, decoration };
+        if (avatar || decoration) images[userId] = { avatar, decoration, preferServer };
         if (typeof ov.usernameColor === "string" && /^[0-9a-f]{6}$/i.test(ov.usernameColor)) {
             colors[userId] = {
                 color: ov.usernameColor.toLowerCase(),
@@ -781,27 +811,14 @@ definePlugin({
     },
 
     gatewayBefore: {
-        READY(data: Record<string, any>) {
-            if (!data || typeof data !== "object") return;
-            let changed = applyToUserObject(data.user);
-            if (Array.isArray(data.users)) {
-                for (const u of data.users) {
-                    if (applyToUserObject(u)) changed = true;
-                }
-            }
-            if (Array.isArray(data.guilds)) {
-                for (const g of data.guilds) {
-                    if (applyToMemberList(g?.members)) changed = true;
-                }
-            }
-            if (Array.isArray(data.private_channels)) {
-                for (const ch of data.private_channels) {
-                    if (Array.isArray(ch?.recipients)) {
-                        for (const u of ch.recipients) {
-                            if (applyToUserObject(u)) changed = true;
-                        }
-                    }
-                }
+        READY: applySnapshot,
+        READY_SUPPLEMENTAL: applySnapshot,
+        GUILD_MEMBER_LIST_UPDATE(data: Record<string, any>) {
+            if (!Array.isArray(data?.ops)) return;
+            let changed = false;
+            for (const op of data.ops) {
+                if (applyToMemberList(op?.items)) changed = true;
+                if (op?.item?.member && applyToMemberList([op.item.member])) changed = true;
             }
             if (changed) return data;
         },

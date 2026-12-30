@@ -1,4 +1,4 @@
-import { showNotification } from "@api/Notifications";
+import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, MessageStore, UserStore } from "@api/Stores";
@@ -102,6 +102,9 @@ function loadLog(): LoggedMessage[] {
 }
 
 function saveLog(entries: LoggedMessage[]): void {
+    const limit = Math.max(1, Math.floor(Number(settings.store.amountToKeep) || 50));
+    entries.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+    if (entries.length > limit) entries.length = limit;
     Storage.set(LOG_KEY, entries as unknown as Equicord.Json);
 }
 
@@ -115,8 +118,7 @@ function validateRegex(regex: string): string | null {
     }
 }
 
-function findMatch(msg: Record<string, any>): string | undefined {
-    const entries = loadEntries();
+function findMatch(msg: Record<string, any>, entries: KeywordEntry[]): string | undefined {
     if (entries.length === 0) return;
 
     const guildId = resolveGuildId(msg);
@@ -164,15 +166,16 @@ function findMatch(msg: Record<string, any>): string | undefined {
     }
 }
 
-function processIncomingMessage(data: Record<string, any>) {
+function processIncomingMessage(data: Record<string, any>, history?: { entries: KeywordEntry[]; logs: LoggedMessage[]; }) {
     if (!data) return;
-    const match = findMatch(data);
+    const match = findMatch(data, history?.entries ?? loadEntries());
     if (match === undefined) return;
     const currentUserId = getSelfId();
     if (currentUserId) {
         if (!Array.isArray(data.mentions)) data.mentions = [];
         if (!data.mentions.some((u: any) => String(u?.id) === currentUserId)) {
             data.mentions.push({ id: currentUserId });
+            if (history) updateMessage(data.channel_id, data.id, { mentions: data.mentions });
         }
     }
     const cached = (!data.author && data.channel_id && data.id)
@@ -184,8 +187,7 @@ function processIncomingMessage(data: Record<string, any>) {
         const author = authorObj?.global_name || authorObj?.username || "Unknown";
         const content = typeof data.content === "string" ? data.content : cached?.content ?? "";
         const preview = content && match !== content ? `${content}\n${match}` : match;
-        const limit = Math.max(1, Math.floor(Number(settings.store.amountToKeep) || 50));
-        const logs = loadLog();
+        const logs = history?.logs ?? loadLog();
         const msgId = String(data.id ?? Date.now());
         if (!logs.some(l => l.id === msgId)) {
             logs.unshift({
@@ -196,13 +198,8 @@ function processIncomingMessage(data: Record<string, any>) {
                 guildId: resolveGuildId(data),
                 timestamp: String(data.timestamp ?? cached?.timestamp ?? new Date().toISOString()),
             });
-            logs.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
-            if (logs.length > limit) logs.length = limit;
+            if (history) return data;
             saveLog(logs);
-            showNotification({
-                title: `Keyword match from ${author}`,
-                body: match.slice(0, 180) || "(embed match)",
-            });
         }
     }
     return data;
@@ -551,7 +548,18 @@ definePlugin({
     },
 
     gateway: {
+        "equicord:messages-loaded"({ channelId }) {
+            const entries = loadEntries();
+            if (!channelId || !entries.length) return;
+            const logs = loadLog();
+            const before = logs.length;
+            for (const message of MessageStore.getMessages(channelId, 256)) {
+                processIncomingMessage(message, { entries, logs });
+            }
+            if (logs.length !== before) saveLog(logs);
+        },
         READY(data: { user?: { id?: string; }; guilds?: { id?: string; channels?: { id?: string; }[]; }[]; }) {
+            channelGuilds.clear();
             if (typeof data?.user?.id === "string") selfId = data.user.id;
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) {

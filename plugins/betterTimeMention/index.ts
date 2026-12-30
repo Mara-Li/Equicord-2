@@ -132,7 +132,7 @@ const ABBR_ZONE_TOKEN = String.raw`[A-Z]{2,5}`;
 const TIME_TOKEN = String.raw`\d{1,2}(?::\d{2}|\d{2})?(?:\s*(?:am|pm)\b)?`;
 const DUR_PART = String.raw`\d+(?:\.\d+)?\s*(?:${UNIT})(?![a-z])`;
 const MENTION_RE = new RegExp(
-    String.raw`(?<![a-zA-Z0-9_])@time\s+((?:[+-]?\s*${DUR_PART}(?:\s*${DUR_PART})*)|(?:${EXPLICIT_ZONE_TOKEN}\s*${TIME_TOKEN})|(?:${TIME_TOKEN}\s*${EXPLICIT_ZONE_TOKEN})|(?:${ABBR_ZONE_TOKEN}\s+${TIME_TOKEN})|(?:${TIME_TOKEN}\s+${ABBR_ZONE_TOKEN}))`,
+    String.raw`(?<![a-zA-Z0-9_])@time\s+((?:[+-]?\s*${DUR_PART}(?:\s*${DUR_PART})*)|(?:${EXPLICIT_ZONE_TOKEN}\s*${TIME_TOKEN})|(?:${TIME_TOKEN}\s*${EXPLICIT_ZONE_TOKEN})|(?:${ABBR_ZONE_TOKEN}\s+${TIME_TOKEN})|(?:${TIME_TOKEN}\s+${ABBR_ZONE_TOKEN}))(?!\w|[:+-]\d)`,
     "gi",
 );
 
@@ -198,7 +198,7 @@ function nativeMention(draft: string) {
     if (parsed) return { ...parsed, text: match[0] };
 }
 
-function nativeButton(channelId = SelectedChannelStore.getChannelId(), draft?: string) {
+function nativeButton(channelId: string | null, draft?: string) {
     if (!replaceLastInDraft) return;
     if (!channelId || !nativeMention(draft ?? DraftStore.getDraft(channelId, DraftType.ChannelMessage))) {
         removeButton?.();
@@ -224,6 +224,7 @@ function nativeButton(channelId = SelectedChannelStore.getChannelId(), draft?: s
             const times = today !== undefined && today !== unix ? [unix, today] : [unix];
             const midnight = new Date().setHours(0, 0, 0, 0);
             const choices = new Set<string>();
+            picker?.close();
             const modal = openModal({
                 title: text,
                 body: {
@@ -245,18 +246,24 @@ function nativeButton(channelId = SelectedChannelStore.getChannelId(), draft?: s
                     }),
                 },
                 onAction(action) {
+                    if (picker !== modal) return;
                     if (choices.has(action) && SelectedChannelStore.getChannelId() === channelId) {
                         replaceLastInDraft?.(action, channelId, draft, text);
                     }
+                    picker = undefined;
                     modal.close();
                 },
+                onClose() {
+                    if (picker === modal) picker = undefined;
+                },
             });
+            if (modal.native) picker = modal;
         },
     });
 }
 
 function updateButton(channelId: string | null, draft?: string) {
-    if (replaceLastInDraft) return nativeButton(channelId ?? undefined, draft);
+    if (replaceLastInDraft) return nativeButton(channelId, draft);
     const visible = !!setDraft && !!channelId && !!lastMention(draft ?? DraftStore.getDraft(channelId, DraftType.ChannelMessage));
     if (visible === !!removeButton) return;
     if (!visible) {

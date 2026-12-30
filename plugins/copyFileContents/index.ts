@@ -33,11 +33,21 @@ function textFiles(message: FileMessage & Record<string, unknown>): TextFile[] {
 }
 
 let generation = 0;
-let preview: Equicord.CustomModalHandle | undefined;
+let nativePreview = false;
+let preview: { id: string; modal: Equicord.CustomModalHandle; } | undefined;
+let previewRequest = 0;
 const copied = new Map<string, number>();
 const pending = new Set<string>();
 
-function copyText(channelId: string, messageId: string, id: string, text: string) {
+function copyFooter(id: string): Equicord.CustomModalFooterButton[] {
+    const done = copied.has(id);
+    return [{
+        label: done ? "Copied!" : "Copy File Contents", action: "copy", variant: "primary",
+        icon: done ? "icons/CheckmarkSmall.svg" : "icons/Copy.svg", disabled: done,
+    }];
+}
+
+function copyText(messageId: string, id: string, text: string) {
     if (copied.has(id)) return;
     if (!copyToClipboard?.(text)) {
         showToast?.("Could not copy file contents.", "critical");
@@ -46,14 +56,17 @@ function copyText(channelId: string, messageId: string, id: string, text: string
     showToast?.("Copied to clipboard!", "success");
     copied.set(id, setTimeout(() => {
         copied.delete(id);
+        if (preview?.id === id) preview.modal.update({ footer: copyFooter(id) });
         refreshMessageAccessories(messageId);
     }, 2000));
+    if (preview?.id === id) preview.modal.update({ footer: copyFooter(id) });
     refreshMessageAccessories(messageId);
 }
 
 async function readFile(channelId: string, messageId: string, id: string, showPreview: boolean, cached?: FileMessage & Record<string, unknown>) {
     if (pending.has(id) || (!showPreview && copied.has(id))) return;
     const session = generation;
+    const request = showPreview ? ++previewRequest : 0;
     pending.add(id);
     try {
         const message = cached ?? await getContextMessage({ channelId, messageId });
@@ -66,26 +79,26 @@ async function readFile(channelId: string, messageId: string, id: string, showPr
         const response = await fetch(url);
         if (!response.ok) throw new Error();
         const bytes = await response.bytes();
-        if (generation !== session) return;
+        if (generation !== session || (showPreview && request !== previewRequest)) return;
         if (bytes.length > MAX_COPY_BYTES) return showToast?.("File too large to copy", "warning");
         const text = new TextDecoder().decode(bytes);
-        if (!showPreview) return copyText(channelId, messageId, id, text);
-        preview?.close();
+        if (!showPreview) return copyText(messageId, id, text);
+        preview?.modal.close();
         const modal = openModal({
             title: file.filename,
             size: "lg",
             body: { type: "scroll", id: "text-preview", maxHeight: 520, children: [{ type: "code", text }] },
-            footer: [{ label: "Copy File Contents", action: "copy", variant: "primary" }],
+            footer: copyFooter(id),
             onAction(action) {
-                if (action === "copy" && preview === modal) copyText(channelId, messageId, id, text);
+                if (action === "copy" && preview?.modal === modal) copyText(messageId, id, text);
             },
             onClose() {
-                if (preview === modal) preview = undefined;
+                if (preview?.modal === modal) preview = undefined;
             },
         });
-        if (modal.native) preview = modal;
+        if (modal.native) preview = { id, modal };
     } catch {
-        if (session === generation) showToast?.("Could not read this attachment.", "critical");
+        if (session === generation && (!showPreview || request === previewRequest)) showToast?.("Could not read this attachment.", "critical");
     } finally {
         if (session === generation) pending.delete(id);
     }
@@ -101,6 +114,7 @@ definePlugin({
     messagePopoverButton: {
         icon: "icons/Copy.svg",
         render(message) {
+            if (nativePreview) return null;
             const files = textFiles(message);
             if (message.author && files.length !== 1) return null;
             const file = files[0];
@@ -125,6 +139,8 @@ definePlugin({
     },
 
     start() {
+        nativePreview = equicord.native.setCopyFileContents?.(true) === true;
+        if (nativePreview) return;
         addMessageAccessory("CopyFileContents", ({ message, channelId, messageId }) => {
             const files = textFiles(message);
             if (!files.length) return null;
@@ -156,9 +172,14 @@ definePlugin({
     },
 
     stop() {
+        if (nativePreview) {
+            equicord.native.setCopyFileContents?.(false);
+            nativePreview = false;
+            return;
+        }
         generation++;
         removeMessageAccessory("CopyFileContents");
-        preview?.close();
+        preview?.modal.close();
         preview = undefined;
         for (const timer of copied.values()) clearTimeout(timer);
         copied.clear();

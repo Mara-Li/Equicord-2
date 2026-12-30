@@ -69,27 +69,15 @@ const MOD_TO_SETTING: Record<string, ShowModKey> = Object.fromEntries(
 let active = false;
 let fetchGeneration = 0;
 let intervalId: number | undefined;
-const rawUsers = new Map<string, RemoteBadge[]>();
 const badgeCache = new Map<string, RemoteBadge[]>();
 
-function rebuildRegisteredBadges(users?: Record<string, RemoteBadge[]>) {
-    if (users) {
-        rawUsers.clear();
-        for (const [id, list] of Object.entries(users)) {
-            if (!Array.isArray(list)) continue;
-            const badges = list.filter(b => typeof b?.badge === "string" && b.badge
-                && typeof b.mod === "string" && b.mod && !BLOCKED_MODS.has(b.mod.toLowerCase()));
-            if (badges.length) rawUsers.set(id, badges);
-        }
-    }
+function rebuildRegisteredBadges(users: Record<string, RemoteBadge[]>) {
     badgeCache.clear();
-    for (const [userId, entries] of rawUsers.entries()) {
-        const filtered = entries.flatMap(b => {
-            const mod = b.mod.toLowerCase();
-            const key = MOD_TO_SETTING[mod];
-            return key && !settings.store[key] ? [] : [{ ...b, source: SERVICE_MAP[mod] ?? b.source }];
-        });
-        if (filtered.length) badgeCache.set(userId, filtered);
+    for (const [id, list] of Object.entries(users)) {
+        if (!Array.isArray(list)) continue;
+        const badges = list.filter(b => typeof b?.badge === "string" && b.badge
+            && typeof b.mod === "string" && b.mod && !BLOCKED_MODS.has(b.mod.toLowerCase()));
+        if (badges.length) badgeCache.set(id, badges);
     }
 }
 
@@ -123,7 +111,7 @@ async function loadBadges(notify = false, restore = false): Promise<boolean> {
             throw new Error("Invalid badge list.");
 
         rebuildRegisteredBadges(parsed.users);
-        await DataStore.set(cacheKey, Object.fromEntries(rawUsers));
+        await DataStore.set(cacheKey, Object.fromEntries(badgeCache));
         if (notify && active && generation === fetchGeneration) {
             showToast?.("Successfully refetched global badges!", "success");
         }
@@ -144,7 +132,6 @@ const settings = definePluginSettings({
         restartNeeded: false,
         onChange() {
             if (!active) return;
-            rawUsers.clear();
             badgeCache.clear();
             void loadBadges(false, true);
         },
@@ -189,7 +176,6 @@ const settings = definePluginSettings({
             const opt = BADGE_OPTIONS.find(o => o.value === action);
             if (!opt) return;
             settings.store[opt.value] = value === "true";
-            if (active) rebuildRegisteredBadges();
         },
     },
     showCustom: { type: OptionType.BOOLEAN, description: "Show Custom Badges", default: true, restartNeeded: false, hidden: true },
@@ -220,14 +206,17 @@ definePlugin({
     userProfileBadges: [{
         id: "global_badges",
         position: BadgePosition.START,
-        getBadges: ({ userId }) => (badgeCache.get(userId) ?? []).map((b, idx) => ({
+        getBadges: ({ userId }) => (badgeCache.get(userId) ?? []).filter(b => {
+            const key = MOD_TO_SETTING[b.mod.toLowerCase()];
+            return !key || settings.store[key];
+        }).map((b, idx) => ({
             id: `global_badges_badge_${idx}`,
             iconSrc: b.badge,
             description: b.tooltip,
             style: "round" as const,
             contextMenu: "copy" as const,
             position: BadgePosition.START,
-            infoLabel: b.source,
+            infoLabel: SERVICE_MAP[b.mod.toLowerCase()] ?? b.source,
             rarity: b.rarity,
         })),
     }],
@@ -253,6 +242,5 @@ definePlugin({
         clearInterval(intervalId);
         intervalId = undefined;
         badgeCache.clear();
-        rawUsers.clear();
     },
 });

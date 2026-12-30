@@ -211,6 +211,7 @@ impl Engine {
             description: leak(source.manifest["description"].as_str().unwrap_or("")),
             authors: source.authors,
             tags: source.tags,
+            search_terms: source.search_terms,
             restart_needed: source.manifest["requiresRestart"] == true,
             required: source.required,
             vencord: source.vencord,
@@ -783,6 +784,7 @@ impl Engine {
                     self.call_worker(index, "imageDone", &args, TASK_LIMIT);
                 }
             }
+            Task::UserSettingsLoaded(result) => host::finish_user_settings(&self.shared, result),
             Task::Settled { plugin, id, json } => {
                 let is_file = serde_json::from_str::<Value>(&json)
                     .ok()

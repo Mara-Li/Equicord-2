@@ -43,7 +43,7 @@ const settings = definePluginSettings({
     },
 });
 
-const tokens = /https?:\/\/\S+|#[\da-f]{6}\b|#[\da-f]{3}\b|\b(?:rgb|hsl)a?\([^()\n]{1,64}\)/gi;
+const tokens = /https?:\/\/\S+|#[\da-f]{6}\b|#[\da-f]{3}\b|\b(?:rgba?|hsl)\([^()\n]{1,64}\)/gi;
 
 function parseColor(token: string) {
     if (token.startsWith("#")) {
@@ -53,16 +53,18 @@ function parseColor(token: string) {
     }
     const parts = token.slice(token.indexOf("(") + 1, -1).trim().split(/\s*[,/]\s*|\s+/);
     if (/^hsla?/i.test(token)) parts[0] = parts[0].replace(/°$/, "");
-    if (parts.length < 3 || parts.length > 4 || parts.some(p => !/^(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(p))) return;
+    if (parts.length !== (/^rgba/i.test(token) ? 4 : 3)) return;
+    if (parts.slice(0, 3).some(p => !/^\d+%?$/.test(p))) return;
     const values = parts.map(parseFloat);
     const rgb = token[0].toLowerCase() === "r";
     let channels: number[];
     if (rgb) {
-        channels = values.slice(0, 3).map((n, i) => parts[i].endsWith("%") ? n * 255 / 100 : n);
+        if (parts.slice(0, 3).some(p => p.endsWith("%"))) return;
+        channels = values.slice(0, 3);
         if (channels.some(n => n > 255)) return;
     } else {
         const [h, s, l] = values;
-        if (parts[0].endsWith("%") || !parts[1].endsWith("%") || !parts[2].endsWith("%") || s > 100 || l > 100) return;
+        if (parts[0].endsWith("%") || s > 100 || l > 100) return;
         const amplitude = s / 100 * Math.min(l, 100 - l);
         channels = [0, 8, 4].map(offset => {
             const k = (offset + h / 30) % 12;
@@ -70,9 +72,8 @@ function parseColor(token: string) {
         });
     }
     if (parts.length === 4) {
-        const alpha = values[3] / (parts[3].endsWith("%") ? 100 : 1);
-        if (alpha > 1) return;
-        channels.push(alpha * 255);
+        if (!/^[+-]?(?:\d*\.)?\d+$/.test(parts[3])) return;
+        channels.push(Math.min(1, Math.max(0, values[3])) * 255);
     }
     return channels.map(Math.round);
 }
@@ -106,7 +107,7 @@ definePlugin({
     renderMessageAccessory({ message }) {
         const content = message?.content;
         if (!content || !/[#rh]/i.test(content)) return null;
-        const visible = content.replace(/\|\|[\s\S]*?(?:\|\||$)|```[\s\S]*?(?:```|$)|`[^`\n]*`/g, " ");
+        const visible = content.replace(/\\.|\|\|[\s\S]*?(?:\|\||$)|```[\s\S]*?(?:```|$)|``[^\n]*?``|`[^`\n]*`|\[[^\[\]\n]*\]\(\s*<?https?:\/\/[^\n)]*\)/gi, " ");
         const children: Equicord.UiNode[] = [];
         const seen = new Set<string>();
         for (const [text] of visible.matchAll(tokens)) {

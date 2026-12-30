@@ -61,6 +61,7 @@ unsafe extern "C-unwind" fn draw_window(window: usize, app: usize) -> usize {
     let sidebar_frame = unsafe { super::sidebar_width_probe::begin_frame(window, app) };
     // SAFETY: this hook has the native GPUI Window rather than its platform handle.
     let token = unsafe {
+        let _offset = super::cursor_buddy_offset(window);
         super::super::surface_scene::with_native_draw(window, || {
             super::super::surface_native_hits::transform::with_draw(window, || {
                 super::super::render_with_app(app as *mut _, || original(window, app))
