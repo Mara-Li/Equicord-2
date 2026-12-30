@@ -124,6 +124,7 @@ pub mod volume_booster;
 pub mod whitelisted_emojis;
 
 // Not in Equicord. Kept apart so that merging it does not conflict.
+pub mod channel_settings;
 pub mod reply_mention;
 #[cfg(target_arch = "x86_64")]
 pub mod thread_names;

@@ -285,6 +285,8 @@ fn on_attach() {
         status.push(patches::better_sessions::install(host));
         #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
         status.push(components::gif_picker::install(host));
+        // Before clean_channel_name, which changes some of the same calls.
+        status.push(patches::channel_settings::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::clean_channel_name::install(host));
         status.push(patches::cleaner_channel_groups::install(host));
