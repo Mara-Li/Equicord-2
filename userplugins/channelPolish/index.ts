@@ -22,9 +22,9 @@ interface Known {
 }
 
 const NAMES_KEY = "ChannelPolish_originals";
-// Phoenix takes in 64 local events at a time, twice a second at worst.
+// Phoenix holds 64 local events, shared by all plugins. It takes none while it has no connection.
 const BATCH = 48;
-const BATCH_MS = 500;
+const RETRY_MS = 30_000;
 const GROUP_DM = 3;
 const THREADS = new Set([10, 11, 12]);
 const WRITTEN_TYPES = new Set([0, 5, 15, 16]);
@@ -94,6 +94,9 @@ const channels = new Map<string, Known>();
 // The servers whose channels Discord sent in full since the start.
 const complete = new Set<string>();
 const waiting = new Set<string>();
+// The channels handed to Phoenix that it has not taken in yet.
+const inFlight = new Set<string>();
+let warned = false;
 // The original names the channel settings show, where the loader can change them. Plain Equicord cannot.
 const told = new Map<string, string>();
 let untold: Record<string, string | null> = {};
@@ -203,22 +206,40 @@ function resend({ name, guildId, data }: Known) {
 }
 
 function sendWaiting() {
+    clearTimeout(sendTimer);
     sendTimer = undefined;
-    let sent = 0;
     for (const id of waiting) {
-        if (sent++ === BATCH) break;
+        if (inFlight.size >= BATCH) break;
         const known = channels.get(id);
-        if (known?.data) {
+        // One in flight gets its name from the current settings when Phoenix takes it in.
+        if (known?.data && !inFlight.has(id)) {
             try {
                 resend(known);
             } catch (error) {
-                log.warn("Phoenix does not take more channels right now:", error);
+                if (!inFlight.size && !warned) {
+                    warned = true;
+                    log.warn("Phoenix does not take more channels right now, trying again later:", error);
+                }
                 break;
             }
+            inFlight.add(id);
         }
         waiting.delete(id);
     }
-    if (waiting.size) sendTimer = setTimeout(sendWaiting, BATCH_MS);
+    // The next ones go out once Phoenix took these in, see taken. This is only for when it never says so.
+    if (waiting.size) sendTimer = setTimeout(retry, RETRY_MS);
+}
+
+function retry() {
+    inFlight.clear();
+    sendWaiting();
+}
+
+/** Phoenix took in a channel, one of ours or one Discord sent. */
+function taken({ id }: { id: string; }) {
+    if (!inFlight.delete(id)) return;
+    warned = false;
+    if (!inFlight.size && waiting.size) sendWaiting();
 }
 
 function queue(guildId: string | undefined, config: Config) {
@@ -310,7 +331,9 @@ definePlugin({
 
     stop() {
         clearTimeout(sendTimer);
+        sendTimer = undefined;
         waiting.clear();
+        inFlight.clear();
         const open = openServer();
         const changed = [...channels.values()].filter(({ name, shown, data }) => data && name !== shown);
         changed.sort((a, b) => Number(b.guildId === open) - Number(a.guildId === open));
@@ -350,6 +373,8 @@ definePlugin({
         "equicord:channel-select"({ guildId }: { guildId?: string | null; }) {
             if (guildId) void complement(guildId);
         },
+        CHANNEL_UPDATE: taken,
+        THREAD_UPDATE: taken,
         CHANNEL_DELETE: forget,
         THREAD_DELETE: forget,
         MESSAGE_CREATE: ({ channel_id, id }: { channel_id: string; id: string; }) => note(channel_id, { last_message_id: id }),
