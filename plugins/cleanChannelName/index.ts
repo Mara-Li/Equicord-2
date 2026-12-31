@@ -80,13 +80,17 @@ function computeClean(name: string, type: number): string {
 
 function cleanChannel(ch: any, ignored: Set<string>, guildId?: string, update = false): boolean {
     if (!ch || typeof ch.id !== "string") return false;
+    if (ch.name === null || ch.name === "") {
+        lastDecoratedPayloads.delete(ch.id);
+        return false;
+    }
     const previous = update && lastDecoratedPayloads.get(ch.id);
     if (previous) {
         const metadata = previous.payload.thread_metadata;
         previous.payload = { ...previous.payload, ...ch };
         if (metadata && ch.thread_metadata) previous.payload.thread_metadata = { ...metadata, ...ch.thread_metadata };
     }
-    if (typeof ch.name !== "string" || !ch.name) return false;
+    if (typeof ch.name !== "string") return false;
     const payload = previous ? previous.payload : { ...ch };
     if (guildId && !payload.guild_id) payload.guild_id = guildId;
     const cleaned = computeClean(ch.name, Number(payload.type) || 0);
@@ -158,13 +162,16 @@ definePlugin({
         READY(data: any) {
             lastDecoratedPayloads.clear();
             const ignored = getIgnored();
-            let changed = false;
+            let changed = cleanChannelList(data?.private_channels, ignored);
             if (Array.isArray(data?.guilds)) {
                 for (const g of data.guilds) {
                     if (cleanGuild(g, ignored)) changed = true;
                 }
             }
             if (changed) return data;
+        },
+        READY_SUPPLEMENTAL(data: any) {
+            if (cleanChannelList(data?.lazy_private_channels, getIgnored())) return data;
         },
         GUILD_CREATE(data: any) {
             if (cleanGuild(data, getIgnored())) return data;

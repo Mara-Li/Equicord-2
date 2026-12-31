@@ -1,0 +1,188 @@
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::patches::locate::functions_referencing;
+use crate::utils::flow::{self, Value};
+use crate::utils::image::{Callees, Image};
+use crate::utils::ops::{Op, Operand};
+
+const EVENT: &str = "equicord:notification-title";
+const CONTENT_SIZE: u64 = 176;
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+fn locate(image: &Image) -> Option<(usize, usize)> {
+    let formatters = functions_referencing(image, b"NOTIFICATION_BODY_ATTACHMENT");
+    let stickers = functions_referencing(image, b"STICKER_NOTIFICATION_BODY");
+    let mut both = formatters.intersection(&stickers);
+    let &formatter = both.next()?;
+    if both.next().is_some() || crate::utils::arguments::forwards(image, formatter, 5).is_err() {
+        return None;
+    }
+    let mut absent = false;
+    let mut content = false;
+    flow::walk::<()>(image, formatter, image.function_bounds(formatter)?.1, |i, state| {
+        if let Op::Store {
+            mem,
+            size: 8,
+            src: Operand::Imm(-1),
+            ..
+        } = i.op
+        {
+            absent |= state.address(mem, 0) == Value::Argument(0);
+        }
+        content |= matches!(i.op, Op::Call(_))
+            && state.argument(0) == Value::Argument(0)
+            && matches!(state.argument(1), Value::Stack(_))
+            && state.argument(2) == Value::Constant(CONTENT_SIZE);
+        ControlFlow::Continue(())
+    });
+    if !absent || !content {
+        return None;
+    }
+    let mut sites = functions_referencing(image, b"MISSED_CALL_NOTIFICATION")
+        .into_iter()
+        .flat_map(|dispatch| image.branches_of(dispatch, Callees::CODE_CALLS))
+        .filter_map(|(site, target)| (target == formatter).then_some(site));
+    let site = sites.next()?;
+    if sites.next().is_some() {
+        return None;
+    }
+    let (start, end) = image.function_bounds(site)?;
+    let mut output = None;
+    let mut checked = false;
+    flow::walk(image, start, end, |i, state| {
+        if i.at == site
+            && let Value::Stack(out) = state.argument(0)
+        {
+            output = Some(Value::Stack(out));
+        } else if let Some(out) = output {
+            match i.op {
+                Op::Compare {
+                    lhs: Operand::Mem(mem),
+                    rhs: Operand::Imm(-1),
+                } => checked = state.address(mem, 0) == out,
+                Op::Call(_) => {
+                    return ControlFlow::Break(
+                        checked && state.argument(1) == out && state.argument(2) == Value::Constant(CONTENT_SIZE),
+                    );
+                }
+                _ => {}
+            }
+        }
+        ControlFlow::Continue(())
+    })?
+    .then_some((site, formatter))
+}
+
+type Format = extern "C-unwind" fn(*mut [usize; 3], usize, usize, usize, u32) -> *mut [usize; 3];
+
+extern "C-unwind" fn format(
+    out: *mut [usize; 3],
+    state: usize,
+    message: usize,
+    context: usize,
+    flags: u32,
+) -> *mut [usize; 3] {
+    // SAFETY: install saves the verified five-argument formatter before replacing its call.
+    let original: Format = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+    let result = original(out, state, message, context, flags);
+    let _ = std::panic::catch_unwind(|| {
+        if out.is_null() || result != out {
+            return;
+        }
+        // SAFETY: only the first word is initialized when the formatter returns None.
+        let capacity = unsafe { out.cast::<usize>().read() };
+        if capacity > isize::MAX as usize {
+            return;
+        }
+        // SAFETY: a present result begins with a complete Phoenix String header.
+        let [_, ptr, len] = unsafe { out.read() };
+        if ptr == 0 || len > capacity {
+            return;
+        }
+        let Some(data) = super::message_alerts::current::request(EVENT) else {
+            return;
+        };
+        let Some(title) = data["title"].as_str().filter(|s| !s.is_empty() && !s.contains('\0')) else {
+            return;
+        };
+        // SAFETY: the first field of the initialized content is the owned title, before the caller moves it.
+        unsafe { crate::patches::gateway::replace_phoenix_string(out, title) };
+    });
+    result
+}
+
+pub(crate) fn install(image: &Image) -> String {
+    let Some((site, formatter)) = locate(image) else {
+        return "notification_title: message formatter not found".into();
+    };
+    match crate::utils::hook::replace_direct_call(image, site, formatter, format as *const () as usize, || {
+        ORIGINAL.store(formatter, Ordering::Release);
+        Ok(())
+    }) {
+        Ok(()) => format!("notification_title: hooked at {site:#x}"),
+        Err(err) => format!("notification_title: {err}"),
+    }
+}
+
+#[test]
+fn notification_title_only_uses_the_current_message_alert() {
+    use super::message_alerts::current::Scope;
+    use crate::api::gateway::{self, Verdict};
+    use serde_json::{Value as Json, json};
+
+    extern "C-unwind" fn original(
+        out: *mut [usize; 3],
+        state: usize,
+        message: usize,
+        context: usize,
+        flags: u32,
+    ) -> *mut [usize; 3] {
+        assert_eq!((state, message, context, flags), (1, 2, 3, 4));
+        out
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let handler = gateway::before(gateway::Owner::new(), EVENT, move |_, data| {
+        send.send(serde_json::from_str::<Json>(data).unwrap()).unwrap();
+        Verdict::Pass
+    });
+    ORIGINAL.store(original as *const () as usize, Ordering::Release);
+    let mut title = [0, 1, 0];
+    let out = &raw mut title;
+    assert_eq!(format(out, 1, 2, 3, 4), out);
+    {
+        let _outer = Scope::enter(10, 20);
+        {
+            let _inner = Scope::enter(30, 40);
+            format(&mut [usize::MAX, 0, 0], 1, 2, 3, 4);
+            format(&mut [0, 0, 0], 1, 2, 3, 4);
+            format(&mut [0, 1, 2], 1, 2, 3, 4);
+            format(out, 1, 2, 3, 4);
+        }
+        format(out, 1, 2, 3, 4);
+    }
+    format(out, 1, 2, 3, 4);
+    ORIGINAL.store(0, Ordering::Release);
+    gateway::remove(handler);
+    assert_eq!(title, [0, 1, 0]);
+    assert_eq!(
+        receive.try_iter().collect::<Vec<_>>(),
+        [
+            json!({"channelId":"30","messageId":"40"}),
+            json!({"channelId":"10","messageId":"20"})
+        ]
+    );
+}
+
+#[test]
+fn locates_notification_title_formatter() {
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        let Some((_mem, image)) = crate::utils::image::testing::load(variable) else {
+            continue;
+        };
+        let (site, formatter) = locate(&image).expect(variable);
+        let mut pins = crate::utils::pins::Pins::open(&image, "notification_title");
+        pins.address("site", site);
+        pins.address("format", formatter);
+    }
+}

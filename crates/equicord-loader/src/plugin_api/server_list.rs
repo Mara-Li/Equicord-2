@@ -108,14 +108,34 @@ fn only_loader(image: &Image, anchor: &[u8]) -> Result<usize, String> {
 }
 
 fn entry(image: &Image, anchor: &[u8], count: usize) -> Result<usize, String> {
-    let target = only_loader(image, anchor)?;
-    if !image.arm64 {
-        arguments::forwards(image, target, count).map_err(|refusal| refusal.describe("renderer"))?;
-    }
-    Ok(target)
+    let key = format!("server_list::entry::{}::{count}", String::from_utf8_lossy(anchor));
+    image.cached_locate(
+        &key,
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || {
+            let target = only_loader(image, anchor)?;
+            if !image.arm64 {
+                arguments::forwards(image, target, count).map_err(|refusal| refusal.describe("renderer"))?;
+            }
+            Ok(target)
+        },
+    )
 }
 
 fn guild_tile(image: &Image) -> Result<(usize, usize), String> {
+    image.cached_locate(
+        "server_list::guild_tile",
+        |&(target, field): &(usize, usize), w| {
+            w.code(target);
+            w.usize(field);
+        },
+        |r| Some((r.code()?, r.usize()?)),
+        || guild_tile_uncached(image),
+    )
+}
+
+fn guild_tile_uncached(image: &Image) -> Result<(usize, usize), String> {
     let start = only_loader(image, b"rail-guild")?;
     let count = match arguments::abi(image).map_err(|e| e.describe("guild tile"))? {
         arguments::Abi::Win64 => 11,
@@ -163,6 +183,29 @@ fn guild_tile(image: &Image) -> Result<(usize, usize), String> {
 }
 
 fn list(image: &Image) -> Result<List, String> {
+    image.cached_locate(
+        "server_list::list",
+        |l: &List, w| {
+            w.usize(l.field);
+            w.usize(l.kind);
+            w.usize(l.items);
+            w.code(l.remeasure);
+            w.code(l.offset_of);
+        },
+        |r| {
+            Some(List {
+                field: r.usize()?,
+                kind: r.usize()?,
+                items: r.usize()?,
+                remeasure: r.code()?,
+                offset_of: r.code()?,
+            })
+        },
+        || list_uncached(image),
+    )
+}
+
+fn list_uncached(image: &Image) -> Result<List, String> {
     let [(rebuild, rebuild_end)] = image.functions_at_column(STATE, 49)[..] else {
         return Err("list rebuild not unique".to_owned());
     };
@@ -289,6 +332,32 @@ fn list(image: &Image) -> Result<List, String> {
 }
 
 fn rail(image: &Image) -> Result<Rail, String> {
+    image
+        .cached_locate(
+            "server_list::rail",
+            |&(proof, rail): &(usize, Rail), w| {
+                w.proof_code(proof);
+                w.usize(rail.items);
+                w.usize(rail.separator as usize);
+            },
+            |r| {
+                Some((
+                    0,
+                    Rail {
+                        items: r.usize()?,
+                        separator: u32::try_from(r.usize()?).ok()?,
+                    },
+                ))
+            },
+            || {
+                let proof = only_loader(image, b"rail-guild")?;
+                Ok((proof, rail_uncached(image)?))
+            },
+        )
+        .map(|(_, rail)| rail)
+}
+
+fn rail_uncached(image: &Image) -> Result<Rail, String> {
     let renderer = only_loader(image, b"rail-home")?;
     let (start, end) = image.function_bounds(renderer).ok_or("item renderer bounds unknown")?;
     let sites: HashSet<usize> = image
@@ -408,6 +477,15 @@ fn rail(image: &Image) -> Result<Rail, String> {
 }
 
 fn face(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "server_list::face",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || face_uncached(image),
+    )
+}
+
+fn face_uncached(image: &Image) -> Result<usize, String> {
     let [(face, _)] = image.functions_at_column(RAIL_VIEW, 60)[..] else {
         return Err("rail icon face not unique".to_owned());
     };
@@ -422,6 +500,15 @@ fn face(image: &Image) -> Result<usize, String> {
 }
 
 pub(crate) fn badge_text(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "server_list::badge_text",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || badge_text_uncached(image),
+    )
+}
+
+fn badge_text_uncached(image: &Image) -> Result<usize, String> {
     image
         .choose_in_file(&[BADGE_METRICS], 47, Survivors::One, |(format, end)| {
             flow::walk_with_output(image, format, end, |insn, state| match state.test(insn) {
@@ -530,6 +617,15 @@ fn placed(position: Position) -> Vec<crate::plugin_api::extensions::ExtensionEnt
 static RAIL_RENDER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 fn locate_rail_render(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "server_list::rail_render",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || locate_rail_render_uncached(image),
+    )
+}
+
+fn locate_rail_render_uncached(image: &Image) -> Result<usize, String> {
     use crate::patches::locate::functions_referencing;
 
     let rail_scroll = functions_referencing(image, b"rail-scroll");
@@ -1283,6 +1379,8 @@ pub fn install(image: &Image) -> String {
     #[cfg(target_arch = "x86_64")]
     let detours = [item_detour as *const () as usize, add_detour as *const () as usize];
     let mut status = Vec::new();
+    // Locate rail before hooking guild_tile so rail's cached proof sees unpatched code bytes.
+    let rail_found = rail(image);
     match guild_tile(image) {
         Ok((target, field)) => {
             GUILD_FIELD.store(field, Ordering::Relaxed);
@@ -1307,7 +1405,7 @@ pub fn install(image: &Image) -> String {
         }
         Err(err) => status.push(format!("rail list fit: {err}")),
     }
-    match rail(image) {
+    match rail_found {
         Ok(found) => {
             let _ = RAIL.set(found);
         }
@@ -1326,7 +1424,6 @@ pub fn install(image: &Image) -> String {
     match badge_text(image) {
         Ok(found) => {
             let _ = BADGE_TEXT.set(found);
-            #[cfg(target_arch = "x86_64")]
             status.push(crate::patches::no_pending_count::install(image, found));
         }
         Err(err) => status.push(format!("badge count: {err}")),

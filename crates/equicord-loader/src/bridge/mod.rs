@@ -111,6 +111,10 @@ pub enum Task {
         event: String,
         data: String,
     },
+    LocalActivity {
+        id: String,
+        activity: Value,
+    },
     // Carries nothing. The engine taking it shows the JS thread runs again.
     Alive,
     RefreshSurface {
@@ -522,6 +526,10 @@ pub fn dispatch_event(event: &str, data: Value) {
     try_dispatch_event(event, data);
 }
 
+pub(crate) fn queue_local_activity(id: String, activity: Value) -> bool {
+    send(Task::LocalActivity { id, activity })
+}
+
 pub(crate) fn try_dispatch_event(event: &str, data: Value) -> bool {
     send_after(event, &data.to_string())
 }
@@ -820,10 +828,18 @@ fn sources() -> Vec<Source> {
     sources
 }
 
+fn has_patch_header(code: &str) -> bool {
+    code.lines()
+        .map(str::trim)
+        .take_while(|line| line.is_empty() || line.starts_with("//"))
+        .any(|line| line.trim_start_matches('/').trim().starts_with("@patch "))
+}
+
 // Built-ins patch here, before Phoenix runs. User plugins patch when they load, which is too late for code that only runs at startup.
 pub fn patch_builtins(image: &Image) -> Vec<String> {
     BUILTIN
         .iter()
+        .filter(|&&(_, code)| has_patch_header(code))
         .filter_map(|&(_, code)| parse_static(code).ok())
         .filter(|source| !source.patches.is_empty())
         .filter_map(|source| declared::load(image, &source.name, &source.patches, source.enabled()))

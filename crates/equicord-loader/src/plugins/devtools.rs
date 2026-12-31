@@ -360,6 +360,20 @@ fn locate(image: &Image) -> Result<DevToolsSites, String> {
 // bitfield getter.
 #[cfg(target_arch = "aarch64")]
 fn locate_arm64(image: &Image) -> Result<(usize, usize, usize), String> {
+    image.cached_locate(
+        "devtools::arm64",
+        |&(readiness, getter, resolver): &(usize, usize, usize), w| {
+            w.code(readiness);
+            w.code(getter);
+            w.code(resolver);
+        },
+        |r| Some((r.code()?, r.code()?, r.code()?)),
+        || locate_arm64_uncached(image),
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+fn locate_arm64_uncached(image: &Image) -> Result<(usize, usize, usize), String> {
     let refs: Vec<usize> = image
         .find(b"DISCORD_DESKTOP_DEVTOOLS_OPEN")
         .into_iter()

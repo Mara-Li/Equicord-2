@@ -527,6 +527,12 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
                     }
                     data
                 };
+                #[cfg(target_os = "macos")]
+                let modifiers = {
+                    let mut data = modifiers;
+                    appkit_key_code(&mut data, super::macos_appkit::KEY_CODE.get());
+                    data
+                };
                 gateway::emit("equicord:modifiers", &modifiers.to_string());
                 return false;
             }
@@ -547,6 +553,8 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
             data["textInputFocused"] = text_input_focused().into();
             data["key"] = key.into();
             data["keyChar"] = text(0x20).into();
+            #[cfg(target_os = "macos")]
+            appkit_key_code(&mut data, super::macos_appkit::KEY_CODE.get());
             if kind == KEY_UP {
                 gateway::emit("equicord:keyup", &data.to_string());
                 return false;
@@ -848,6 +856,46 @@ fn passive_keyboard_entry(image: &Image) -> Result<usize, String> {
     Err("unrecognized PlatformInput key layout".into())
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn appkit_key_code(data: &mut serde_json::Value, code: Option<u16>) {
+    let Some(code) = code else { return };
+    if data.get("key").is_none() {
+        let flag = match code {
+            0x36 => "meta",
+            0x3c => "shift",
+            0x3d => "alt",
+            0x3e => "ctrl",
+            _ => return,
+        };
+        if data[flag] == true {
+            data["right"][flag] = true.into();
+        }
+        return;
+    }
+    let name = match code {
+        0x41 => "NumpadDecimal",
+        0x43 => "NumpadMultiply",
+        0x45 => "NumpadAdd",
+        0x47 => "NumLock",
+        0x4b => "NumpadDivide",
+        0x4c => "NumpadEnter",
+        0x4e => "NumpadSubtract",
+        0x51 => "NumpadEqual",
+        0x52 => "Numpad0",
+        0x53 => "Numpad1",
+        0x54 => "Numpad2",
+        0x55 => "Numpad3",
+        0x56 => "Numpad4",
+        0x57 => "Numpad5",
+        0x58 => "Numpad6",
+        0x59 => "Numpad7",
+        0x5b => "Numpad8",
+        0x5c => "Numpad9",
+        _ => return,
+    };
+    data["code"] = name.into();
+}
+
 #[cfg(windows)]
 fn numpad_code(key: &str, held: impl Fn(i32) -> bool) -> Option<String> {
     let (vk, code) = match key {
@@ -869,6 +917,43 @@ fn numpad_code(key: &str, held: impl Fn(i32) -> bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appkit_keyboard_distinguishes_right_modifiers_and_keypad_events() {
+        use serde_json::json;
+        for (left, right, flag) in [
+            (0x37, 0x36, "meta"),
+            (0x38, 0x3c, "shift"),
+            (0x3a, 0x3d, "alt"),
+            (0x3b, 0x3e, "ctrl"),
+        ] {
+            let mut event = json!({(flag):true});
+            appkit_key_code(&mut event, Some(left));
+            assert!(event.get("right").is_none());
+            appkit_key_code(&mut event, Some(right));
+            assert_eq!(event["right"][flag], true);
+            let mut release = json!({(flag):false});
+            appkit_key_code(&mut release, Some(right));
+            assert!(release.get("right").is_none());
+        }
+        for (code, key, name) in [
+            (0x52, "0", "Numpad0"),
+            (0x59, "7", "Numpad7"),
+            (0x5b, "8", "Numpad8"),
+            (0x5c, "9", "Numpad9"),
+            (0x4b, "/", "NumpadDivide"),
+            (0x41, ",", "NumpadDecimal"),
+        ] {
+            let mut event = json!({"key":key});
+            appkit_key_code(&mut event, Some(code));
+            assert_eq!(event["code"], name);
+        }
+        for code in [None, Some(0x1a), Some(0x5a)] {
+            let mut event = json!({"key":"7"});
+            appkit_key_code(&mut event, code);
+            assert!(event.get("code").is_none());
+        }
+    }
 
     #[cfg(windows)]
     #[test]

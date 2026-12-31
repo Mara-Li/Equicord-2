@@ -41,7 +41,7 @@ function addWaiter(key: string, channelId?: string, messageId?: string): void {
     }
 }
 
-function prefetchReply(channelId: string, messageId: string, parentChannelId?: string, parentMessageId?: string): void {
+function fetchReply(channelId: string, messageId: string, parentChannelId?: string, parentMessageId?: string): void {
     const key = `${channelId}:${messageId}`;
     if (msgCache.has(key) || deletedReplies.has(key)) return;
     addWaiter(key, parentChannelId, parentMessageId);
@@ -51,9 +51,9 @@ function prefetchReply(channelId: string, messageId: string, parentChannelId?: s
     RestAPI.get<any>({ url: `/channels/${channelId}/messages?limit=1&around=${messageId}` })
         .then(res => {
             if (run !== generation || deletedReplies.has(key)) return;
-            const list = Array.isArray(res.body) ? res.body : [];
-            const found = list.find((m: any) => m?.id === messageId && m.channel_id === channelId);
-            if (found) {
+            const found = Array.isArray(res.body) && res.body[0];
+            if (!found?.id || found.channel_id !== channelId) return;
+            if (found.id === messageId) {
                 rememberMessage(found);
                 const pending = waiters.get(key);
                 if (pending) {
@@ -78,7 +78,7 @@ function prefetchReply(channelId: string, messageId: string, parentChannelId?: s
         });
 }
 
-function hydrateReply(msg: Record<string, any>, fetchMissing = true): boolean {
+function hydrateReply(msg: Record<string, any>, fetchMissing = false): boolean {
     if (!msg?.message_reference?.message_id || msg.referenced_message) return false;
     if (msg.message_reference.type === 1) return false;
     const chId = String(msg.message_reference.channel_id ?? msg.channel_id ?? "");
@@ -91,7 +91,7 @@ function hydrateReply(msg: Record<string, any>, fetchMissing = true): boolean {
         msg.referenced_message = cached;
         return true;
     }
-    if (fetchMissing) prefetchReply(chId, refId, msg.channel_id, msg.id);
+    if (fetchMissing) fetchReply(chId, refId, msg.channel_id, msg.id);
     return false;
 }
 
@@ -100,7 +100,7 @@ function loadReply(messageId?: string) {
     const channelId = sources.get(messageId);
     if (!channelId) return;
     const source = MessageStore.getMessage(channelId, messageId);
-    if (source && hydrateReply(source)) updateMessage(channelId, messageId, { referenced_message: source.referenced_message });
+    if (source && hydrateReply(source, true)) updateMessage(channelId, messageId, { referenced_message: source.referenced_message });
 }
 
 definePlugin({
@@ -120,7 +120,7 @@ definePlugin({
                 return { type: "text", text: "Original message deleted", color: "muted", size: 12 };
             }
             const copy = { ...message };
-            if (hydrateReply(copy, false)) {
+            if (hydrateReply(copy)) {
                 updateMessage(channelId, messageId, { referenced_message: copy.referenced_message });
                 return null;
             }

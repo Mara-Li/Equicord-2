@@ -82,11 +82,12 @@ function persistRules() {
     void DataStore.set(APP_IDS_KEY, rules);
 }
 
-function patchActivities(presence?: Record<string, any>): boolean {
+function patchActivities(presence?: Record<string, any>, local = false): boolean {
     if (!Array.isArray(presence?.activities) || !rules.length) return false;
     let changed = false;
     for (const activity of presence.activities) {
         if (!activity || typeof activity !== "object" || activity.application_id == null) continue;
+        if (!local && equicord.native.isLocalActivity?.(activity)) continue;
         for (const app of rules) {
             if (!app.enabled || !app.appId || String(activity.application_id) !== app.appId.trim()) continue;
             const oldActivity = {
@@ -283,6 +284,12 @@ definePlugin({
     stop() {
         running = false;
         rules = [];
+    },
+
+    gatewayBefore: {
+        "equicord:local-activity"(activity: Record<string, any>) {
+            if (patchActivities({ activities: [activity] }, true)) return activity;
+        },
     },
 
     gatewaySendBefore: {

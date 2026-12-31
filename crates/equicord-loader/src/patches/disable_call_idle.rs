@@ -14,6 +14,15 @@ static CALL_IDLE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 // The "CallIdleManager" experiment gate or its caller arms the 180 second idle disconnect timer.
 pub fn locate_disable_call_idle(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "disable_call_idle",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || locate_disable_call_idle_uncached(image),
+    )
+}
+
+fn locate_disable_call_idle_uncached(image: &Image) -> Result<usize, String> {
     let gates = functions_referencing(image, b"CallIdleManager");
     let callers: BTreeSet<usize> = gates
         .iter()

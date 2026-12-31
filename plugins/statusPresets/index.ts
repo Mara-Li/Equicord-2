@@ -24,10 +24,20 @@ function parseEmojiInput(raw: string): DiscordStatus["emojiInfo"] {
     return { animated: false, id: null, name: trimmed };
 }
 
-function getExpirationMs(expiration: "TODAY" | number) {
-    if (expiration !== "TODAY") return Date.now() + expiration;
-    const now = new Date();
+function nextMidnight(timestamp: number) {
+    const now = new Date(timestamp);
     return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+}
+
+function statusLabel({ emojiInfo, text }: DiscordStatus) {
+    if (!emojiInfo) return text;
+    const emoji = emojiInfo.id ? `:${emojiInfo.name || emojiInfo.id}:` : emojiInfo.name;
+    return `${emoji} ${text}`.trim();
+}
+
+function keepStatus(status: DiscordStatus) {
+    settings.store.StatusPresets = { ...settings.store.StatusPresets, [status.text]: status };
+    showToast?.("Successfully Saved Status", "success");
 }
 
 function hasNitro() {
@@ -36,12 +46,14 @@ function hasNitro() {
 
 function setStatus(status: DiscordStatus): void {
     if (status.emojiInfo?.id != null && !hasNitro()) return;
+    const now = Date.now();
+    const expires = status.clearAfter === "TODAY" ? nextMidnight(now) : status.clearAfter == null ? 0 : now + status.clearAfter;
     void getUserSettingLazy("status", "customStatus").updateSetting({
         text: status.text.trim(),
-        expiresAtMs: status.clearAfter == null ? "0" : String(getExpirationMs(status.clearAfter)),
+        expiresAtMs: String(expires),
         emojiId: status.emojiInfo?.id ?? "0",
         emojiName: status.emojiInfo?.name ?? "",
-        createdAtMs: String(Date.now()),
+        createdAtMs: String(now),
     });
 }
 
@@ -87,13 +99,12 @@ const settings = definePluginSettings({
             ];
             for (const [name, p] of entries) {
                 if (!p) continue;
-                const emojiPrefix = p.emojiInfo?.name && !p.emojiInfo.id ? `${p.emojiInfo.name} ` : "";
                 children.push({
                     type: "row",
                     gap: 8,
                     justify: "between",
                     children: [
-                        { type: "text", text: `${emojiPrefix}${p.text}`, size: 13 },
+                        { type: "text", text: statusLabel(p), size: 13 },
                         {
                             type: "row",
                             gap: 4,
@@ -111,17 +122,15 @@ const settings = definePluginSettings({
             if (action === "draftText") draftText = value ?? "";
             else if (action === "draftEmoji") draftEmoji = (value ?? "").trim();
             else if (action === "draftClearAfter" && value) draftClearAfter = value;
-            else if (action === "save" && draftText.trim()) {
-                const status: DiscordStatus = {
+            else if (action === "save" && (draftText.trim() || draftEmoji)) {
+                keepStatus({
                     emojiInfo: parseEmojiInput(draftEmoji),
                     text: draftText.trim(),
                     clearAfter: draftClearAfter === "NEVER" ? null : draftClearAfter === "TODAY" ? "TODAY" : Number(draftClearAfter),
-                };
-                settings.store.StatusPresets = { ...settings.store.StatusPresets, [status.text]: status };
+                });
                 draftText = "";
                 draftEmoji = "";
                 draftClearAfter = "NEVER";
-                showToast?.("Successfully Saved Status", "success");
             } else if (action.startsWith("apply:")) {
                 const preset = settings.store.StatusPresets[action.slice("apply:".length)];
                 if (preset) setStatus(preset);
@@ -149,22 +158,22 @@ definePlugin({
                 if (index < 0) continue;
                 const current = getUserSettingLazy("status", "customStatus").getSetting();
                 const items: Equicord.ContextMenuRow[] = [];
-                const text = current?.text?.trim();
-                if (text) items.push({
+                const text = current?.text?.trim() ?? "";
+                const id = current?.emojiId && current.emojiId !== "0" ? current.emojiId : null;
+                if (current && (text || id || current.emojiName)) items.push({
                     id: "status-presets-keep", label: "Keep Current Status",
                     onClick() {
-                        const id = current.emojiId && current.emojiId !== "0" ? current.emojiId : null;
                         const emojiInfo = id || current.emojiName ? { id, name: current.emojiName || "", animated: false } : null;
                         const expires = Number(current.expiresAtMs);
                         const created = Number(current.createdAtMs) || Date.now();
-                        const clearAfter = expires > created ? expires - created : null;
-                        settings.store.StatusPresets = { ...settings.store.StatusPresets, [text]: { text, emojiInfo, clearAfter } };
+                        const clearAfter = expires === nextMidnight(created) ? "TODAY" : expires > created ? expires - created : null;
+                        keepStatus({ text, emojiInfo, clearAfter });
                     },
                 });
                 const remove: Equicord.ContextMenuRow[] = [];
                 for (const [key, status] of Object.entries(settings.store.StatusPresets)) {
                     if (!status) continue;
-                    const label = status.emojiInfo?.name && !status.emojiInfo.id ? status.emojiInfo.name + " " + status.text : status.text;
+                    const label = statusLabel(status);
                     items.push({
                         id: "status-presets-apply-" + remove.length, label,
                         disabled: status.emojiInfo?.id != null && !hasNitro(),

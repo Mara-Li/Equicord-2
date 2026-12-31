@@ -23,7 +23,7 @@ static COPY_TRAMPS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static LABEL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static PLAIN_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static NOTICE_TRAMP: AtomicUsize = AtomicUsize::new(0);
-static GROW_ONE: AtomicUsize = AtomicUsize::new(0);
+pub(super) static GROW_ONE: AtomicUsize = AtomicUsize::new(0);
 static HERE_TEXT: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -33,7 +33,7 @@ thread_local! {
 const MENTION: &str = "@someone";
 const DESCRIPTION: &str = "Mention someone randomly";
 
-const ROW: usize = 0x130;
+pub(super) const ROW: usize = 0x130;
 const ROW_LABEL: usize = 0x10;
 const ROW_TEXT: usize = 0x28;
 const ROW_DESCRIPTION: usize = 0x40;
@@ -76,10 +76,10 @@ pub struct Markup {
 }
 
 #[repr(C)]
-struct Rows {
-    capacity: usize,
-    rows: *mut [u8; ROW],
-    len: usize,
+pub(super) struct Rows {
+    pub(super) capacity: usize,
+    pub(super) rows: *mut [u8; ROW],
+    pub(super) len: usize,
 }
 
 #[repr(C)]
@@ -109,6 +109,23 @@ fn named(image: &Image, (start, end): (usize, usize), text: &[u8]) -> Vec<(usize
 }
 
 pub fn locate_suggestions(image: &Image) -> Result<Suggestions, String> {
+    image.cached_locate(
+        "at_someone::suggestions",
+        |s: &Suggestions, w| {
+            w.code(s.rows);
+            w.code(s.grow_one);
+        },
+        |r| {
+            Some(Suggestions {
+                rows: r.code()?,
+                grow_one: r.code()?,
+            })
+        },
+        || locate_suggestions_uncached(image),
+    )
+}
+
+fn locate_suggestions_uncached(image: &Image) -> Result<Suggestions, String> {
     choose(
         functions_referencing(image, b"everyone")
             .into_iter()
@@ -216,6 +233,35 @@ fn check_rows(image: &Image, (start, end): (usize, usize)) -> Result<(), String>
 }
 
 pub fn locate_markup(image: &Image) -> Result<Markup, String> {
+    image.cached_locate(
+        "at_someone::markup",
+        |m: &Markup, w| {
+            w.code(m.matcher);
+            w.code(m.builder);
+            w.code(m.push_text);
+            w.addr(m.here_text);
+            w.code_slice(&m.copies);
+            w.code(m.label);
+            w.code(m.plain_text);
+            w.code(m.notice_text);
+        },
+        |r| {
+            Some(Markup {
+                matcher: r.code()?,
+                builder: r.code()?,
+                push_text: r.code()?,
+                here_text: r.addr()?,
+                copies: r.code_slice()?,
+                label: r.code()?,
+                plain_text: r.code()?,
+                notice_text: r.code()?,
+            })
+        },
+        || locate_markup_uncached(image),
+    )
+}
+
+fn locate_markup_uncached(image: &Image) -> Result<Markup, String> {
     let here = functions_referencing(image, b"@here");
     let mut both = functions_referencing(image, b"@everyone");
     both.retain(|f| here.contains(f));
@@ -452,7 +498,9 @@ extern "C-unwind" fn suggest_detour(
 ) -> Rows {
     // SAFETY: set before the entry is patched.
     let original: Suggest = unsafe { std::mem::transmute(SUGGEST_TRAMP.load(Ordering::Acquire)) };
-    let mut rows = original(store, channel, query, query_len, limit, options);
+    let mut rows = super::universal_mention::search(query, query_len, limit, || {
+        original(store, channel, query, query_len, limit, options)
+    });
     if !enabled() || channel_guild_id(channel).is_none() {
         return rows;
     }
@@ -646,8 +694,10 @@ fn install_suggestions(image: &Image) -> Result<String, String> {
     // as the detour does.
     unsafe { Hook::install(found.rows, suggest_detour as *const () as usize, &SUGGEST_TRAMP) }
         .map_err(|e| format!("mention suggestions hook failed: {e}"))?;
+    let users = super::universal_mention::install(image, found.rows)
+        .unwrap_or_else(|reason| format!("UniversalMention unavailable: {reason}"));
     Ok(format!(
-        "AtSomeone: hooked the mention suggestions at {:#x}",
+        "AtSomeone: hooked the mention suggestions at {:#x}, {users}",
         found.rows - image.base
     ))
 }

@@ -109,6 +109,7 @@ definePlugin({
     description: "Message forward utilities including NSFW bypass and UI improvements.",
     authors: [Devs.thororen, Devs.sadan, Devs.nin0dev, EquicordDevs.VillainsRule, Devs.Davri],
     tags: ["Chat", "Utility"],
+    searchTerms: ["selfForward", "betterForwardMeta"],
     settings,
 
     start() {
@@ -134,6 +135,7 @@ definePlugin({
                     const id = typeof recipient === "string" ? recipient : recipient?.id;
                     if (!id) continue;
                     const user = UserStore.getUser(id) ?? (typeof recipient === "object" ? recipient : undefined);
+                    if (!group && !user) continue;
                     const label = RelationshipStore.getRelationship(id)?.nickname || user?.global_name || user?.username;
                     if (label) names.push(label);
                     if (!group) {
@@ -145,7 +147,9 @@ definePlugin({
             }
             const sent = new Date(timestampFromSnowflake(ref.message_id));
             const children: Equicord.UiNode[] = [];
-            const arrow: Equicord.UiNode = { type: "icon", icon: "icons/ChevronSmallRight.svg", size: 12, color: "muted" };
+            const element = { type: "row", align: "center", gap: 2, paddingLeft: 2, paddingY: 1, radius: 4 } as const;
+            const label = { type: "text", size: 14, weight: 400, color: "theme:text-muted" } as const;
+            const arrow: Equicord.UiNode = { type: "icon", icon: "icons/ChevronSmallRight.svg", size: 12, color: label.color };
             if (guildId && guildId !== targetGuild) {
                 const icon = guild?.icon;
                 const server: Equicord.UiNode[] = [];
@@ -154,24 +158,26 @@ definePlugin({
                     server.push({ type: "image", src, size: 16, radius: 4 });
                 } else if (typeof guild?.name === "string" && guild.name) {
                     const acronym = guild.name.replace(/'s /g, " ").replace(/\w+/g, word => word[0]).replace(/\s/g, "");
-                    server.push({ type: "text", text: acronym, size: 10, width: 16 });
+                    server.push({
+                        type: "row", justify: "center", width: 16, height: 16, radius: 4, overflowHidden: true,
+                        background: "theme:background-base-lower",
+                        children: [{ type: "text", text: acronym, size: 9.6, color: "theme:text-default" }],
+                    });
                 }
-                server.push({ type: "text", text: guild?.name || "View server", size: 14, color: "muted" }, arrow);
-                children.push({ type: "row", align: "center", gap: 2, action: `server:${guildId}`, children: server });
+                server.push({ ...label, text: guild?.name || "View server" }, arrow);
+                children.push({ ...element, action: `server:${guildId}`, children: server });
             }
-            children.push({
-                type: "row", align: "center", gap: 2, action: `${guildId ?? ""}:${ref.channel_id}:${ref.message_id}`,
-                children: [
-                    image ? { type: "image", src: image, size: 16, radius: 8 }
-                        : { type: "icon", icon: `icons/${icon}.svg`, size: 16, color: "muted" },
-                    { type: "text", text: name, size: 14, color: "muted" },
-                    arrow,
-                ],
-            });
-            children.push({ type: "text", text: sent.toLocaleString(), size: 14, color: "muted" });
+            const origin: Equicord.UiNode[] = [];
+            if (image) origin.push({ type: "image", src: image, size: 16, radius: 8 });
+            else if (!source || guildId) origin.push({ type: "icon", icon: `icons/${icon}.svg`, size: 16, color: label.color });
+            origin.push({ ...label, text: name }, arrow);
+            children.push({ ...element, action: `${guildId ?? ""}:${ref.channel_id}:${ref.message_id}`, children: origin });
+            children.push({ ...element, children: [{ ...label, text: sent.toLocaleString() }] });
             return {
                 type: "row",
-                gap: 6,
+                marginTop: 3,
+                marginLeft: -2,
+                gap: 0,
                 align: "center",
                 wrap: true,
                 children,

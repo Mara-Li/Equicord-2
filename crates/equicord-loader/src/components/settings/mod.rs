@@ -534,6 +534,15 @@ fn render_when_ready(g: &gpui::Gpui, title: &'static str, render: fn(&gpui::Gpui
 /// The outer content renderer references `"user-settings-content"` without `"user-settings-content-anchor"`
 /// and receives `x1 = &gpui::ScrollHandle`.
 pub fn locate_settings_content_scroll(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "settings::content_scroll",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || locate_settings_content_scroll_uncached(image),
+    )
+}
+
+fn locate_settings_content_scroll_uncached(image: &Image) -> Result<usize, String> {
     let mut with_content: Vec<usize> = image
         .find(b"user-settings-content")
         .into_iter()

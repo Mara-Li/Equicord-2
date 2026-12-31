@@ -41,7 +41,7 @@ const SOCKET_IDS: Record<ServiceKey, string> = {
 
 let selectedTab: ServiceKey = "abs";
 let running = false;
-type Poll = { timer?: number; };
+type Poll = { timer?: number; warned?: boolean; };
 const polls = new Map<ServiceKey, Poll>();
 let socketGeneration = 0;
 let lastActivitySummary = "";
@@ -422,11 +422,15 @@ async function pollJellyfin(report?: (message: string, success?: boolean) => voi
 }
 
 // --- Service 4: Plex ---
-async function pollPlex(): Promise<Record<string, any> | null> {
+async function pollPlex(poll: Poll): Promise<Record<string, any> | null> {
     const baseUrl = normalizeUrl(settings.store.px_serverUrl);
     const token = settings.store.px_token.trim();
     const username = settings.store.px_username.trim();
-    if (!baseUrl || !token || !username) return null;
+    if (!baseUrl || !token || !username) {
+        if (!poll.warned) showToast?.("Plex RPC is not configured.", "critical");
+        poll.warned = true;
+        return null;
+    }
 
     const res = await fetch(`${baseUrl}/status/sessions?X-Plex-Token=${encodeURIComponent(token)}`, {
         headers: { Accept: "application/json" },
@@ -470,12 +474,14 @@ async function pollPlex(): Promise<Record<string, any> | null> {
         state = [state, time].filter(Boolean).join(" - ") || "Paused";
     }
 
+    const appId = "1571314810077843628";
+    const icons = await namedAssets(appId);
     return {
-        application_id: "1571314810077843628",
+        application_id: appId,
         name: privacy || isTrack ? "Plex" : isEpisode ? session.grandparentTitle || name : name,
         details,
         state: state || "Plex",
-        assets: { large_text: privacy ? undefined : session.parentTitle },
+        assets: { large_image: icons.get("plex"), large_text: privacy ? undefined : session.parentTitle },
         timestamps: !isPaused && duration
             ? { start: Date.now() - position, end: Date.now() + duration - position }
             : undefined,
@@ -717,7 +723,7 @@ async function pollAudioBookShelf(poll: Poll, retried = false): Promise<Record<s
         details: media.title || "Unknown",
         state,
         assets: {
-            large_image: await resolveAudiobookCover(baseUrl, token, media),
+            large_image: await resolveAudiobookCover(baseUrl, token, media) ?? (await namedAssets(ABS_APP_ID)).get("audiobookshelf"),
             large_text: series || author || undefined,
         },
         timestamps,

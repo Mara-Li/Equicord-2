@@ -161,9 +161,12 @@ pub(crate) fn update(owner: &str, frame: &str) -> String {
     let Some(items) = values.iter().map(Item::parse).collect::<Option<Vec<_>>>() else {
         return "false".into();
     };
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(
+        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     if owner == "CursorBuddy" && items.is_empty() {
-        gpui::surface_hooks::set_cursor_buddy_offset(0, 0);
+        gpui::surface_offset::set_cursor_buddy_offset(0, 0);
     }
     {
         let mut frames = FRAMES.lock().unwrap_or_else(|e| e.into_inner());

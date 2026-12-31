@@ -1,8 +1,10 @@
 import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { addGatewayListener, sendGatewayPayload } from "@api/Gateway";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { avatarUrlFor } from "@utils/mentionAccessory";
 import { openModal, showAlert } from "@utils/modal";
 import { openUserProfile } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -120,17 +122,36 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
 
     const members: Record<string, any>[] = Array.isArray(cachedGuild?.members) ? cachedGuild.members : [];
     const memberIds = new Set(members.map(identifyMember).filter(Boolean));
+    const ownerMember = members.find(member => identifyMember(member) === ownerId);
+    const ownerAvatar = ownerId && avatarUrlFor(ownerId, { ...owner, member: ownerMember }, guildId).url;
+    const relationships = {
+        friends: RelationshipStore.getFriends(),
+        blocked: RelationshipStore.getBlocked(),
+        ignored: getIgnoredRelationships(),
+    };
+    const requested = new Set<string>();
+    const missing: string[] = [];
+    const users = new Map<string, Record<string, any>>();
+    let timer: number | undefined;
+
+    function requestMembers() {
+        timer = undefined;
+        if (!missing.length) return;
+        const user_ids = missing.splice(0, 100);
+        try {
+            sendGatewayPayload(8, { guild_id: guildId, user_ids });
+        } catch {
+            for (const id of user_ids) requested.delete(id);
+        }
+        if (missing.length) timer = setTimeout(requestMembers, 1000);
+    }
 
     const matchRelationships = (rels: Record<string, any>[]) =>
         sortUsers(
             rels
                 .filter(rel => memberIds.has(String(rel.id)))
-                .map(rel => UserStore.getUser(String(rel.id)) ?? rel.user ?? rel),
+                .map(rel => users.get(String(rel.id)) ?? UserStore.getUser(String(rel.id)) ?? rel.user ?? rel),
         );
-
-    const friendsList = matchRelationships(RelationshipStore.getFriends());
-    const blockedList = matchRelationships(RelationshipStore.getBlocked());
-    const ignoredList = matchRelationships(getIgnoredRelationships());
 
     const meId = UserStore.getCurrentUser()?.id ? String(UserStore.getCurrentUser()!.id) : "";
     const shared = new Map<string, Record<string, any>[]>();
@@ -144,10 +165,10 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
             shared.set(uid, guilds);
         }
     }
-    const mutualMembers = [...shared]
+    const mutualMembers = sortUsers([...shared]
         .filter(([, guilds]) => guilds.length > 1)
         .sort(([, a], [, b]) => b.length - a.length)
-        .map(([id]) => UserStore.getUser(id) ?? { id });
+        .map(([id]) => UserStore.getUser(id) ?? { id }));
 
     type TabId = "info" | "friends" | "mutual" | "blocked" | "ignored";
     let currentTab: TabId = "info";
@@ -216,6 +237,9 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
     };
 
     const buildBody = (): Equicord.UiNode => {
+        const friendsList = matchRelationships(relationships.friends);
+        const blockedList = matchRelationships(relationships.blocked);
+        const ignoredList = matchRelationships(relationships.ignored);
         const tabContent: Equicord.UiNode = currentTab === "info"
             ? {
                 type: "scroll",
@@ -232,12 +256,14 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
                         padding: 10,
                         radius: 8,
                         background: "surface",
-                        action: ownerId ? `user:${ownerId}` : undefined,
                         border: true,
                         children: [
-                            { type: "avatar", userId: ownerId, name: ownerName, size: 36 },
+                            { type: "row", action: ownerAvatar ? "owner-avatar" : undefined, children: [
+                                { type: "avatar", src: ownerAvatar || undefined, name: ownerName, size: 36 },
+                            ] },
                             {
                                 type: "stack",
+                                action: ownerId ? `user:${ownerId}` : undefined,
                                 gap: 2,
                                 flexGrow: 1,
                                 children: [
@@ -339,20 +365,36 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
         };
     };
 
+    const unsubscribe = addGatewayListener("GUILD_MEMBERS_CHUNK", ({ guild_id, members }) => {
+        if (guild_id !== guildId || !Array.isArray(members)) return;
+        let changed = false;
+        for (const member of members) {
+            const id = identifyMember(member);
+            if (!requested.has(id) || memberIds.has(id)) continue;
+            memberIds.add(id);
+            if (member.user) users.set(id, member.user);
+            changed = true;
+        }
+        if (changed) modal.update({ body: buildBody() });
+    });
     const modal = openModal({
         size: "lg",
         body: buildBody(),
+        onClose() {
+            unsubscribe();
+            clearTimeout(timer);
+        },
         onAction(action) {
             if (action.startsWith("user:")) {
                 openUserProfile?.(action.slice(5));
                 return;
             }
-            const src = action === "icon" ? iconUrl : action === "banner" ? bannerUrl : undefined;
+            const src = action === "icon" ? iconUrl : action === "banner" ? bannerUrl : action === "owner-avatar" ? ownerAvatar : undefined;
             if (src) {
                 openModal({
-                    title: name,
+                    title: action === "owner-avatar" ? ownerName : name,
                     size: "lg",
-                    body: { type: "image", src: src.replace(/size=\d+$/, "size=2048"), height: action === "icon" ? 512 : 384 },
+                    body: { type: "image", src: src.replace(/size=\d+$/, "size=2048"), height: action === "banner" ? 384 : 512 },
                 });
                 return;
             }
@@ -361,6 +403,14 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
                 if (next !== currentTab) {
                     currentTab = next;
                     modal.update({ body: buildBody() });
+                    if (next === "info" || next === "mutual") return;
+                    for (const rel of relationships[next]) {
+                        const id = String(rel.id);
+                        if (!/^\d+$/.test(id) || memberIds.has(id) || requested.has(id)) continue;
+                        requested.add(id);
+                        missing.push(id);
+                    }
+                    if (timer === undefined) requestMembers();
                 }
             }
         },

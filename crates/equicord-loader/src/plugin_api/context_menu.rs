@@ -2052,6 +2052,7 @@ fn menu_subject(target: &str, entries: &[MenuEntry], role_callbacks: &[usize]) -
         "message" => &[
             ("attachment", "attachmentId"),
             ("attachment-link-context", "attachmentId"),
+            ("sticker", "stickerId"),
         ][..],
         "dev-context" => &[("role", "roleId")][..],
         "activity-context" => &[
@@ -2081,7 +2082,7 @@ fn menu_subject(target: &str, entries: &[MenuEntry], role_callbacks: &[usize]) -
                 ("activity-context", Some("Copy Application ID")) => "applicationId",
                 ("dev-context", Some("Copy Role ID")) => "roleId",
                 ("expression-picker" | "image-context", Some("Copy Emoji ID")) => "emojiId",
-                ("expression-picker", Some("Copy Sticker ID")) => "stickerId",
+                ("expression-picker" | "message", Some("Copy Sticker ID")) => "stickerId",
                 ("sound-button-context", Some("Copy Sound ID")) => "soundId",
                 ("image-context" | "message", Some("Copy Attachment ID")) => "attachmentId",
                 _ => continue,
@@ -2518,11 +2519,51 @@ fn locate_arm64(image: &Image) -> Result<Targets, String> {
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub fn locate(image: &Image) -> Result<Targets, String> {
-    if image.arm64 {
-        locate_arm64(image)
-    } else {
-        Err("Menu::from_entries locator reads only arm64 code".to_owned())
+    if !image.arm64 {
+        return Err("Menu::from_entries locator reads only arm64 code".to_owned());
     }
+    image.cached_locate(
+        "context_menu::arm64",
+        |t: &Targets, w| {
+            w.code(t.menu_from_entries);
+            match &t.menu_extend {
+                Ok((ext, sites)) => {
+                    w.usize(1);
+                    w.code(*ext);
+                    w.code_slice(sites);
+                }
+                Err(err) => {
+                    w.usize(0);
+                    w.str(err);
+                }
+            }
+            w.bool(t.extend_takes_iter);
+            w.opt_code(t.chat_message_menu);
+            w.code(t.join_menu_groups);
+            w.code(t.grow_one);
+            w.code(t.menu_item_new);
+            w.usize(t.entry_size);
+        },
+        |r| {
+            let menu_from_entries = r.code()?;
+            let menu_extend = match r.usize()? {
+                1 => Ok((r.code()?, r.code_slice()?)),
+                0 => Err(r.str()?),
+                _ => return None,
+            };
+            Some(Targets {
+                menu_from_entries,
+                menu_extend,
+                extend_takes_iter: r.bool()?,
+                chat_message_menu: r.opt_code()?,
+                join_menu_groups: r.code()?,
+                grow_one: r.code()?,
+                menu_item_new: r.code()?,
+                entry_size: r.usize()?,
+            })
+        },
+        || locate_arm64(image),
+    )
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -2566,12 +2607,12 @@ const OUTSIDE_CODE_CALLS: Callees = Callees {
 static ROLE_CALLBACKS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
 static EDIT_ROLE_CALLBACK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
-#[cfg(target_arch = "x86_64")]
 fn locate_edit_role_callback(image: &Image, item_new: usize) -> Result<usize, String> {
     use crate::patches::locate::functions_referencing;
 
     let menus = functions_referencing(image, b"ROLE_MENTION_OPEN_IN_SERVER_SETTINGS");
     let copy = functions_referencing(image, b"COPY_ID_ROLE");
+    let first = usize::from(!image.arm64);
     let called = |op| match op {
         Op::Call(Target::Direct(at)) => Some(at),
         Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
@@ -2584,12 +2625,12 @@ fn locate_edit_role_callback(image: &Image, item_new: usize) -> Result<usize, St
         };
         let mut builders = Vec::new();
         let mut copies_role = false;
-        flow::walk::<()>(image, start, end, |ins, state| {
+        flow::walk_with_output::<()>(image, start, end, |ins, state| {
             if let Some(callee) = called(ins.op) {
-                if copy.contains(&callee) && state.argument(1) == Value::Argument(3) {
+                if copy.contains(&callee) && state.argument(first) == Value::Argument(2) {
                     copies_role = true;
                 }
-                if state.argument(4) == Value::Argument(2) && state.argument(5) == Value::Argument(3) {
+                if state.argument(first + 3) == Value::Argument(1) && state.argument(first + 4) == Value::Argument(2) {
                     builders.push(callee);
                 }
             }
@@ -2607,25 +2648,38 @@ fn locate_edit_role_callback(image: &Image, item_new: usize) -> Result<usize, St
             }
             let mut captures = None;
             let mut stored = false;
-            flow::walk::<()>(image, from, to, |ins, state| {
+            flow::walk_with_output::<()>(image, from, to, |ins, state| {
                 match ins.op {
                     Op::Call(_)
-                        if state.argument(0) == Value::Argument(4) && state.argument(1) == Value::Argument(5) =>
+                        if state.argument(0) == Value::Argument(3) && state.argument(1) == Value::Argument(4) =>
                     {
                         captures = called(ins.op);
                     }
-                    Op::Store { mem, src, size: 8, .. }
-                        if mem.base.is_some_and(|reg| state.value(reg) == Value::Argument(0)) =>
-                    {
-                        let value = state.operand(src);
-                        if mem.accessed() == 16 && captures.is_some() && value == Value::Returned(captures) {
-                            stored = true;
-                        }
-                        if stored
-                            && mem.accessed() == 24
-                            && let Value::Address(vt) = value
-                        {
-                            candidates.insert(vt);
+                    Op::Store {
+                        mem,
+                        src,
+                        pair,
+                        size: 8,
+                    } => {
+                        for (src, extra) in [(Some(src), 0), (pair.map(Operand::Reg), 8)] {
+                            let Some(src) = src else { continue };
+                            let Value::Offset {
+                                from: Holder::Output,
+                                offset,
+                            } = state.address(mem, extra)
+                            else {
+                                continue;
+                            };
+                            let value = state.operand(src);
+                            if offset == 16 {
+                                stored = captures.is_some() && value == Value::Returned(captures);
+                            }
+                            if stored
+                                && offset == 24
+                                && let Value::Address(vt) = value
+                            {
+                                candidates.insert(vt);
+                            }
                         }
                     }
                     _ => {}
@@ -2638,35 +2692,66 @@ fn locate_edit_role_callback(image: &Image, item_new: usize) -> Result<usize, St
         return Err("no unique Edit Role callback".into());
     };
     let call = image.slot(vt + 40, Slots::InCode).ok_or("missing Edit Role handler")?;
+    let once = image
+        .slot(vt + 24, Slots::InCode)
+        .ok_or("missing Edit Role FnOnce handler")?;
     if image.read_uint(vt, 8) != Some(0)
         || image.read_uint(vt + 8, 8) != Some(16)
         || image.read_uint(vt + 16, 8) != Some(8)
-        || image.slot(vt + 24, Slots::InCode) != Some(call)
+        || (!image.arm64 && once != call)
         || image.slot(vt + 32, Slots::InCode) != Some(call)
     {
         return Err("unexpected Edit Role capture layout".into());
     }
-    let (start, end) = image.function_bounds(call).ok_or("missing Edit Role bounds")?;
-    let verified = flow::walk(image, start, end, |ins, state| {
-        if let Op::Call(_) | Op::Jump(Target::Slot(_)) = ins.op {
-            return ControlFlow::Break([0, 8].into_iter().enumerate().all(|(i, offset)| {
+    let handler = |at| {
+        let (start, end) = image.function_bounds(at)?;
+        flow::walk(image, start, end, |ins, state| {
+            let target = match ins.op {
+                Op::Call(target) | Op::Jump(target @ Target::Slot(_)) => target,
+                Op::Jump(target @ Target::Direct(_)) if image.arm64 => target,
+                _ => return ControlFlow::Continue(()),
+            };
+            let verified = [0, 8].into_iter().enumerate().all(|(i, offset)| {
                 state.argument(i + 1)
                     == Value::Loaded {
                         from: Holder::Argument(0),
                         offset,
                         size: 8,
                     }
-            }));
-        }
-        ControlFlow::Continue(())
-    });
-    if verified != Some(true) {
+            });
+            ControlFlow::Break(verified.then_some(target))
+        })?
+    };
+    let target = handler(call).ok_or("unrecognized Edit Role handler")?;
+    if once != call && handler(once) != Some(target) {
         return Err("unrecognized Edit Role handler".into());
     }
     Ok(vt)
 }
 
 fn locate_role_callbacks(image: &Image, item_new: usize) -> Result<Vec<usize>, String> {
+    image.cached_locate(
+        "context_menu::role_callbacks",
+        |list: &Vec<usize>, w| {
+            w.proof_code(item_new);
+            w.usize(list.len());
+            for &vt in list {
+                w.addr(vt);
+            }
+        },
+        |r| {
+            let len = r.count()?;
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                out.push(r.addr()?);
+            }
+            Some(out)
+        },
+        || locate_role_callbacks_uncached(image, item_new),
+    )
+}
+
+fn locate_role_callbacks_uncached(image: &Image, item_new: usize) -> Result<Vec<usize>, String> {
     let mut callbacks = Vec::new();
     for site in image
         .find(b"COPY_ID_ROLE")
@@ -2719,6 +2804,18 @@ fn locate_role_callbacks(image: &Image, item_new: usize) -> Result<Vec<usize>, S
 }
 
 fn locate_selection(image: &Image, message: usize) -> Result<usize, String> {
+    image.cached_locate(
+        "context_menu::selection",
+        |&offset, w| {
+            w.proof_code(message);
+            w.usize(offset);
+        },
+        |r| r.usize(),
+        || locate_selection_uncached(image, message),
+    )
+}
+
+fn locate_selection_uncached(image: &Image, message: usize) -> Result<usize, String> {
     const URL: &[u8] = b"https://www.google.com/search?q=";
     let search = gpui::anchor(image, b"search-google")?;
     let (_, end) = image.function_bounds(message).ok_or("no message menu bounds")?;
@@ -3054,6 +3151,19 @@ fn locate_extend_iter(image: &Image, message: usize, entry_size: usize) -> Resul
 }
 
 fn locate_textarea(image: &Image, grow_one: usize) -> Result<(usize, usize), String> {
+    image.cached_locate(
+        "context_menu::textarea",
+        |&(a, b): &(usize, usize), w| {
+            w.proof_code(grow_one);
+            w.code(a);
+            w.code(b);
+        },
+        |r| Some((r.code()?, r.code()?)),
+        || locate_textarea_uncached(image, grow_one),
+    )
+}
+
+fn locate_textarea_uncached(image: &Image, grow_one: usize) -> Result<(usize, usize), String> {
     let builder = unique_intersection(image, b"TEXTAREA_ACTIONS_SUBMIT_BUTTON", b"paste-as-plain-text")
         .ok_or("text area menu builder not unique")?;
     let (start, end) = image
@@ -3366,6 +3476,31 @@ fn header_anchors(image: &Image) -> Result<(usize, usize), String> {
 }
 
 fn locate_header(image: &Image) -> Result<Header, String> {
+    image.cached_locate(
+        "context_menu::header",
+        |h: &Header, w| {
+            w.code(h.rows);
+            w.code(h.click);
+            w.code(h.reserve);
+            w.code(h.row_new);
+            w.usize(h.size);
+            w.usize(h.icon);
+        },
+        |r| {
+            Some(Header {
+                rows: r.code()?,
+                click: r.code()?,
+                reserve: r.code()?,
+                row_new: r.code()?,
+                size: r.usize()?,
+                icon: r.usize()?,
+            })
+        },
+        || locate_header_uncached(image),
+    )
+}
+
+fn locate_header_uncached(image: &Image) -> Result<Header, String> {
     let (builder, click) = header_anchors(image)?;
     let direct = |target: Target| match target {
         Target::Direct(target) => Some(target),
@@ -3826,6 +3961,12 @@ pub fn install(image: &Image) -> String {
             let _ = ROLE_CALLBACKS.set(callbacks);
         }
         Err(err) => hooked.push(format!("role menu off: {err}")),
+    }
+    match locate_edit_role_callback(image, targets.menu_item_new) {
+        Ok(callback) => {
+            let _ = EDIT_ROLE_CALLBACK.set(callback);
+        }
+        Err(err) => hooked.push(format!("Edit Role off: {err}")),
     }
     for (label, target, detour, tramp) in [
         (
@@ -4790,6 +4931,7 @@ mod tests {
         for (target, key, field) in [
             ("expression-picker", "open-emoji-444444444444444444", "emojiId"),
             ("expression-picker", "sticker-444444444444444444", "stickerId"),
+            ("message", "sticker-444444444444444444", "stickerId"),
             ("sound-button-context", "play-sound-444444444444444444", "soundId"),
             ("image-context", "save-attachment-444444444444444444", "attachmentId"),
             ("image-context", "open-emoji-444444444444444444", "emojiId"),
@@ -4856,6 +4998,11 @@ mod tests {
         );
         assert_eq!(menu_subject("image-context", &[emoji, image], &[]), None);
         assert_eq!(menu_subject("message", &[emoji], &[]), None);
+        assert_eq!(
+            menu_subject("message", &[sticker], &[]),
+            Some(("stickerId", 222222222222222222))
+        );
+        assert_eq!(menu_subject("message", &[sticker, image], &[]), None);
         assert_eq!(
             menu_subject("expression-picker", &[action("Copy Emoji ID", "copy-item-id")], &[]),
             None
@@ -5367,6 +5514,9 @@ mod tests {
         pins.address("rows.join_menu_groups", found.join_menu_groups);
         pins.address("rows.grow_one", found.grow_one);
         pins.address("rows.menu_item_new", found.menu_item_new);
+        let edit = locate_edit_role_callback(&image, found.menu_item_new).unwrap();
+        pins.address("edit_role_callback", edit);
+        assert!(locate_edit_role_callback(&image, found.menu_from_entries).is_err());
         for (i, callback) in locate_role_callbacks(&image, found.menu_item_new)
             .unwrap()
             .into_iter()

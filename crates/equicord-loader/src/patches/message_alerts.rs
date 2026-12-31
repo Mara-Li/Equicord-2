@@ -16,6 +16,43 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static APP_API: AtomicUsize = AtomicUsize::new(0);
 static FOCUSED: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub(super) mod current {
+    use crate::api::gateway::{self, Verdict};
+    use serde_json::{Value, json};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct Scope(Option<(u64, u64)>);
+
+    impl Scope {
+        pub(crate) fn enter(channel: u64, message: u64) -> Self {
+            Self(CURRENT.replace(Some((channel, message))))
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            CURRENT.set(self.0);
+        }
+    }
+
+    pub(crate) fn request(event: &str) -> Option<Value> {
+        let (channel, message) = CURRENT.get()?;
+        if !gateway::has_before(event) {
+            return None;
+        }
+        let data = json!({"channelId":channel.to_string(),"messageId":message.to_string()});
+        let Verdict::Replace(raw) = gateway::local(event, data.to_string())? else {
+            return None;
+        };
+        serde_json::from_str(&raw).ok()
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct Found {
     alert: usize,
@@ -127,7 +164,11 @@ extern "C-unwind" fn detour(
 ) -> *mut [u8; 2] {
     // SAFETY: set before the entry is patched.
     let original: Alert = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
-    let result = original(out, channel, message, notify, session, app);
+    let result = {
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+        let _scope = current::Scope::enter(channel, message);
+        original(out, channel, message, notify, session, app)
+    };
     // SAFETY: the alert just wrote its result there.
     if unsafe { out.read() } == [0, 1] {
         announce(channel, message, session, app);

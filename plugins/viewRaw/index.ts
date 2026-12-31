@@ -1,8 +1,7 @@
 import { addContextMenuItem } from "@api/ContextMenu";
 import { addMessagePopoverButton, updateMessagePopoverButton } from "@api/MessagePopover";
-import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, UserProfileStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
@@ -86,6 +85,7 @@ const settings = definePluginSettings({
 });
 
 function sanitize(value: any): any {
+    if (value instanceof Date) return value.toJSON();
     if (Array.isArray(value)) return value.map(sanitize);
     if (!value || typeof value !== "object") return value;
     const keys = Object.keys(value);
@@ -113,57 +113,34 @@ function cleanMessage(msg: Record<string, any>): Record<string, any> {
     return copy;
 }
 
-function findRoleInGuild(guildId?: string, roleId?: string): any {
-    const guild = guildId ? GuildStore.getGuild(guildId) : undefined;
-    if (!guild) return undefined;
-    const roles: any[] = Array.isArray(guild.roles)
-        ? guild.roles
-        : guild.roles && typeof guild.roles === "object"
-            ? Object.values(guild.roles)
-            : [];
-    if (roleId) {
-        return roles.find(r => String(r?.id) === roleId);
-    }
-    return roles.length ? roles : undefined;
+function renderRole({ guildId, channelId, roleId }: Equicord.ContextMenuContext) {
+    guildId ||= channelId && ChannelStore.getChannel(channelId)?.guild_id;
+    if (!guildId || !roleId) return null;
+    const roles = GuildStore.getGuild(guildId)?.roles;
+    const role = Array.isArray(roles) ? roles.find(item => String(item.id) === roleId) : roles?.[roleId];
+    return role ? { onClick: handleViewRaw("role", role) } : null;
 }
 
-function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" | "profile", popoverButton?: "left" | "right") {
+function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" | "profile", source?: "left" | "right" | object) {
     return async (event: Equicord.UiClickEvent) => {
-        let data: any;
+        let data: any = source;
         if (kind === "message") {
             data = await getContextMessage(event);
         } else if (kind === "guild") {
             data = event.guildId ? GuildStore.getGuild(event.guildId) : undefined;
         } else if (kind === "channel") {
             data = event.channelId ? ChannelStore.getChannel(event.channelId) : undefined;
-        } else if (kind === "role") {
-            const guildId = event.guildId || (event.channelId ? ChannelStore.getChannel(event.channelId)?.guild_id : undefined);
-            const roleId = typeof event.value === "string" && /^\d+$/.test(event.value) ? event.value : undefined;
-            data = findRoleInGuild(guildId, roleId);
-        } else if (kind === "profile") {
-            if (event.userId) {
-                try {
-                    const res = await RestAPI.get({
-                        url: `/users/${event.userId}/profile`,
-                        query: event.guildId ? { guild_id: event.guildId } : undefined,
-                    });
-                    data = res.body;
-                } catch {
-                    data = UserStore.getUser(event.userId);
-                }
-            }
-        } else {
+        } else if (kind === "user") {
             data = event.userId ? UserStore.getUser(event.userId) : undefined;
         }
 
         if (!data) return;
 
-        const wantsCopy = popoverButton
-            ? (popoverButton === "left" && settings.store.clickMethod === "Right")
-                || (popoverButton === "right" && settings.store.clickMethod === "Left")
-            : false;
+        const wantsCopy = (source === "left" && settings.store.clickMethod === "Right")
+            || (source === "right" && settings.store.clickMethod === "Left");
         if (kind === "message" && wantsCopy) {
-            const content = data.message_snapshots?.[0]?.message?.content ?? data.content;
+            const message = (data.messageSnapshots ?? data.message_snapshots)?.[0]?.message ?? data;
+            const content = message.content;
             if (typeof content !== "string" || !content) {
                 showToast?.("Can't copy empty message.", "critical");
                 return;
@@ -174,20 +151,18 @@ function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" |
 
         const cleaned = kind === "message" ? cleanMessage(data) : sanitize(data);
         const formatted = JSON.stringify(cleaned, null, 4);
-        const rawContent = kind === "message"
-            ? (data.message_snapshots?.[0]?.message?.content ?? data.content)
-            : undefined;
+        const rawContent = kind === "message" ? data.content : undefined;
         const typeLabel = kind.charAt(0).toUpperCase() + kind.slice(1);
 
         const children: Equicord.UiNode[] = [];
         if (typeof rawContent === "string" && rawContent) {
             children.push(
                 { type: "text", text: "Message Content", size: 12, weight: 600, color: "muted" },
-                { type: "code", text: rawContent },
+                { type: "code", text: rawContent, selectable: true },
                 { type: "text", text: `${typeLabel} Data`, size: 12, weight: 600, color: "muted" },
             );
         }
-        children.push({ type: "code", text: formatted, language: "json" });
+        children.push({ type: "code", text: formatted, language: "json", selectable: true });
 
         const footer: Equicord.CustomModalFooterButton[] = [{
             id: "viewraw-copy-json",
@@ -245,13 +220,22 @@ definePlugin({
                 onContextMenu: handleViewRaw("message", "right"),
             }),
             addContextMenuItem("guild-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-guild-raw", label: "View Raw", requires: "guild", onClick: handleViewRaw("guild") }),
-            addContextMenuItem("guild-settings-role-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-role-raw", label: "View Raw", requires: "guild", onClick: handleViewRaw("role") }),
-            addContextMenuItem("dev-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-role-raw", label: "View Raw", requires: "guild", onClick: handleViewRaw("role") }),
+            addContextMenuItem("guild-settings-role-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-role-raw", label: "View Raw", render: renderRole }),
+            addContextMenuItem("dev-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-role-raw", label: "View Raw", render: renderRole }),
             addContextMenuItem("channel-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-channel-raw", label: "View Raw", requires: "channel", onClick: handleViewRaw("channel") }),
             addContextMenuItem("thread-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-thread-raw", label: "View Raw", requires: "channel", onClick: handleViewRaw("channel") }),
             addContextMenuItem("gdm-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-gdm-raw", label: "View Raw", requires: "channel", onClick: handleViewRaw("channel") }),
             addContextMenuItem("user-context", { icon: "icons/AngleBrackets.svg", id: "vc-view-user-raw", label: "View Raw", requires: "user", onClick: handleViewRaw("user") }),
-            addContextMenuItem("user-profile-overflow-menu", { icon: "icons/AngleBrackets.svg", id: "vc-view-profile-raw", label: "View Raw", requires: "user", onClick: handleViewRaw("profile") }),
+            addContextMenuItem("user-profile-overflow-menu", {
+                icon: "icons/AngleBrackets.svg",
+                id: "vc-view-profile-raw",
+                label: "View Raw",
+                render({ userId, guildId }) {
+                    if (!userId) return null;
+                    const profile = UserProfileStore.getGuildMemberProfile(userId, guildId) ?? UserProfileStore.getUserProfile(userId);
+                    return profile ? { onClick: handleViewRaw("profile", profile) } : null;
+                },
+            }),
         );
         syncMessageContextMenu();
     },

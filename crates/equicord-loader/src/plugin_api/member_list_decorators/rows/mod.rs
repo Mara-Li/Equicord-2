@@ -25,6 +25,9 @@ use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image};
 use crate::utils::ops::{Cond, Op};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod voice;
+
 const NAME_ARGUMENTS: usize = 6;
 #[cfg(target_arch = "x86_64")]
 const DM_ARGUMENTS: usize = 14;
@@ -49,6 +52,23 @@ struct Targets {
 
 // The rows of a role's popout take other props and are no member list, so their name builder is left out.
 fn locate_member(image: &Image) -> Result<Targets, String> {
+    image.cached_locate(
+        "member_list_rows::member",
+        |t: &Targets, w| {
+            w.code(t.name);
+            w.code(t.tooltip);
+        },
+        |r| {
+            Some(Targets {
+                name: r.code()?,
+                tooltip: r.code()?,
+            })
+        },
+        || locate_member_uncached(image),
+    )
+}
+
+fn locate_member_uncached(image: &Image) -> Result<Targets, String> {
     let gradient = image.find(b"member-role-name-gradient");
     let builders: Vec<usize> = gradient
         .into_iter()
@@ -119,6 +139,15 @@ fn role_tag(image: &Image, name: usize) -> Option<usize> {
 }
 
 fn locate_dm(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "member_list_rows::dm",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || locate_dm_uncached(image),
+    )
+}
+
+fn locate_dm_uncached(image: &Image) -> Result<usize, String> {
     let mut found: Vec<usize> = image
         .find(b"dm-name-tip")
         .into_iter()
@@ -255,7 +284,7 @@ fn member_item_id(index: usize) -> Option<&'static str> {
     IDS.get(index, || format!("equicord-member-{index}"))
 }
 
-fn dm_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
+fn row_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
     let mut item = g.style(g.flex(g.div()), |style| {
         if decoration.activity_user.is_some() {
             style.px::<1>(style.layout.min_size, 0.0);
@@ -337,7 +366,7 @@ extern "C" fn eq_dm_name_post(out: *mut [u64; 4], channel: u64, app: *mut c_void
         let mut line = g.push_any(line, unsafe { out.read() });
         for (index, decoration) in decorations.iter().enumerate() {
             if !decoration.below_name {
-                line = g.child(line, dm_item(&g, index, decoration));
+                line = g.child(line, row_item(&g, index, decoration));
             }
         }
         if decorations.iter().any(|item| item.below_name) {
@@ -348,7 +377,7 @@ extern "C" fn eq_dm_name_post(out: *mut [u64; 4], channel: u64, app: *mut c_void
             line = g.child(column, line);
             for (index, decoration) in decorations.iter().enumerate() {
                 if decoration.below_name {
-                    line = g.child(line, dm_item(&g, index, decoration));
+                    line = g.child(line, row_item(&g, index, decoration));
                 }
             }
         }
@@ -472,11 +501,13 @@ pub fn install(image: &Image) -> String {
         Ok(at) => format!("{what} at {:#x}", at - image.base),
         Err(err) => format!("{what} off ({err})"),
     };
-    format!(
-        "member_list_decorators: {}, {}",
+    let installed = [
         describe("member names", install_member(image)),
         describe("DM names", install_dm(image)),
-    )
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        describe("voice users", voice::install(image)),
+    ];
+    format!("member_list_decorators: {}", installed.join(", "))
 }
 
 #[cfg(test)]

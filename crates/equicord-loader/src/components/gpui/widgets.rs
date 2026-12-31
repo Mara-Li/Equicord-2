@@ -106,14 +106,18 @@ static OPEN: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 static SELECT_CALLBACK: CallbackVtable = CallbackVtable::new(on_select as *const c_void);
 static DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_dismiss as *const c_void);
 static TOGGLE_CALLBACK: CallbackVtable = CallbackVtable::new(on_toggle as *const c_void);
-static RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<3> as *const c_void);
+static RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<3, false> as *const c_void);
+static CONTEXT_MENU_CALLBACK: CallbackVtable = CallbackVtable {
+    drop: drop_owned_arg,
+    ..CallbackVtable::new(on_button_event::<3, true> as *const c_void)
+};
 static OWNED_RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
     drop: drop_owned_arg,
     ..RIGHT_CLICK_CALLBACK
 };
-static MIDDLE_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<4> as *const c_void);
+static MIDDLE_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<4, false> as *const c_void);
 static RELEASE_CALLBACK: CallbackVtable = CallbackVtable::new(on_release as *const c_void);
-static ANY_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<ANY_BUTTON> as *const c_void);
+static ANY_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<ANY_BUTTON, false> as *const c_void);
 const ANY_BUTTON: u8 = u8::MAX;
 static LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_left_click_event as *const c_void);
 static OWNED_LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
@@ -321,7 +325,7 @@ unsafe extern "C-unwind" fn on_release(
     release(app);
 }
 
-unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8>(
+unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8, const CONTEXT_MENU: bool>(
     listener: *const [usize; 3],
     event: *const [f32; 2],
     phase: u8,
@@ -353,6 +357,23 @@ unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8>(
     // SAFETY: GPUI passes the pointer event and the listening element's Hitbox.
     if !unsafe { hits(event, hitbox) } {
         return;
+    }
+    #[cfg(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos"))]
+    if CONTEXT_MENU {
+        use crate::plugin_api::surface_classes::{PREVENT_DEFAULT, STOP_PROPAGATION};
+        #[cfg(windows)]
+        let layout = super::surface_hooks::surface_input::POINTER
+            .get()
+            .map(|sites| &sites.event);
+        #[cfg(not(windows))]
+        let layout = super::surface_native_input::sites().map(|sites| &sites.event);
+        let Some(layout) = layout else { return };
+        // SAFETY: GPUI lends the window and app to this callback and the input locator verified both flag offsets.
+        unsafe {
+            layout
+                .control
+                .apply(_window as usize, app as usize, PREVENT_DEFAULT | STOP_PROPAGATION)
+        };
     }
     // SAFETY: `listener` holds `[handler_fn, arg_ptr, arg_len]` and the arg lives as long as the listener. A
     // handler that takes a `&'static str` only gets one from `RIGHT_CLICK_CALLBACK` or `MIDDLE_CLICK_CALLBACK`.
@@ -968,7 +989,6 @@ impl Gpui {
         self.hover_background(row, SELECTED)
     }
 
-    #[cfg(windows)]
     pub(crate) fn on_menu_hover(&self, mut row: Div, id: &'static str, hover: MenuAction) -> Div {
         self.menu_hover(&mut row, [hover as usize, id.as_ptr() as usize, id.len()]);
         row
@@ -1498,6 +1518,14 @@ impl Gpui {
         )
     }
 
+    pub(crate) fn attach_context_menu_owned(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
+        let Some([down, ..]) = pointer_vectors() else {
+            return div;
+        };
+        let [arg, len] = leaked_text::leak(arg);
+        self.attach_listener(div, down, [handler as usize, arg, len], &CONTEXT_MENU_CALLBACK)
+    }
+
     pub fn attach_right_click_owned(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
         self.attach_mouse_up(
             div,
@@ -1621,7 +1649,6 @@ impl Gpui {
         self.image_listeners(div, [handler as usize, usize::from(hover), 0])
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn attach_tile_pointer(&self, div: Div, index: usize, handler: fn(usize, &str, f32, f32)) -> Div {
         self.image_listeners(div, [handler as usize, 0, index + 1])
     }
@@ -1721,7 +1748,6 @@ impl Gpui {
                 style.background(color);
             })
         };
-        let mut labels = self.style(self.div(), |style| style.px::<1>(style.layout.size + 8, 16.0));
         let mut track = self.style(self.div(), |style| style.px::<1>(style.layout.size + 8, 20.0));
         track = self.child(track, bar(1.0, [0.0, 0.0, 0.35, 1.0]));
         let fill = if disabled { [0.0, 0.0, 0.45, 1.0] } else { BRAND };
@@ -1729,13 +1755,19 @@ impl Gpui {
         if let Some(value) = value {
             track = self.child(track, bar(at(value), fill));
         }
-        for (mark, label) in marks {
-            let text = self.style(self.text(label.as_ref(), 12.0, 0.0, MUTED), |style| {
-                style.put(style.layout.white_space, 1u8);
-            });
-            labels = self.child(labels, pin(at(*mark), text));
-            track = self.child(track, pin(at(*mark), block(2.0, 16.0, 1.0, [0.0, 0.0, 0.55, 1.0])));
-        }
+        let labels = if marks.iter().any(|(_, label)| !label.as_ref().is_empty()) {
+            let mut labels = self.style(self.div(), |style| style.px::<1>(style.layout.size + 8, 16.0));
+            for (mark, label) in marks {
+                let text = self.style(self.text(label.as_ref(), 12.0, 0.0, MUTED), |style| {
+                    style.put(style.layout.white_space, 1u8);
+                });
+                labels = self.child(labels, pin(at(*mark), text));
+                track = self.child(track, pin(at(*mark), block(2.0, 16.0, 1.0, [0.0, 0.0, 0.55, 1.0])));
+            }
+            Some(labels)
+        } else {
+            None
+        };
         if let Some(value) = value {
             let mut thumb = block(16.0, 16.0, 8.0, if disabled { MUTED } else { TEXT });
             if !disabled {
@@ -1781,7 +1813,12 @@ impl Gpui {
             style.px::<1>(style.layout.padding + 8, 8.0);
             style.px::<1>(style.layout.padding + 24, 8.0);
         });
-        self.child(self.child(slider, labels), track)
+        let slider = if let Some(labels) = labels {
+            self.child(slider, labels)
+        } else {
+            slider
+        };
+        self.child(slider, track)
     }
 
     /// Track live pointer enter/leave across the full bounds of `div` into `state` via GPUI's
@@ -2273,6 +2310,7 @@ mod tests {
         let bytes = [42; size_of::<Div>()];
         let result = Gpui.attach_mouse_up(Div(bytes), || panic!("unexpected listener"), &OWNED_LEFT_CLICK_CALLBACK);
         assert_eq!(result.0, bytes);
+        assert_eq!(Gpui.attach_context_menu_owned(Div(bytes), "role", record).0, bytes);
     }
 
     #[test]

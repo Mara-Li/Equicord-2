@@ -62,15 +62,8 @@ impl Titles {
             .map_or(current.as_str(), |(title, _)| title.as_str());
         let next = if prefix.is_empty() {
             original.to_owned()
-        } else if matches!(
-            original,
-            "Discord" | "Discord Canary" | "Discord PTB" | "Discord Development" | "Discord Phoenix"
-        ) {
-            prefix.to_owned()
-        } else if let Some(rest) = original.strip_prefix("Discord | ") {
-            format!("{prefix} | {rest}")
-        } else if let Some(rest) = original.strip_prefix("Discord - ") {
-            format!("{prefix} - {rest}")
+        } else if let Some(next) = crate::patches::title::replace(original, prefix) {
+            next
         } else {
             self.applied.remove(&key);
             return;

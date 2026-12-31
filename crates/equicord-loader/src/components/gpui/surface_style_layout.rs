@@ -45,6 +45,135 @@ const SHADOW_ALIGN: u64 = align_of::<super::surface_style::NativeShadow>() as u6
 
 impl ComputedFields {
     pub(super) fn locate(image: &Image, refine: usize, layout: &Layout) -> Option<Self> {
+        image
+            .cached_locate(
+                "gpui::surface_computed_fields",
+                |f: &ComputedFields, w| {
+                    w.proof_code(refine);
+                    w.opt_usize(f.foreground);
+                    w.opt_usize(f.background);
+                    w.usize(f.border_color);
+                    w.usize(f.opacity);
+                    w.opt_usize(f.font_size);
+                    w.opt_usize(f.font_weight);
+                    w.opt_usize(f.display);
+                    w.opt_usize(f.visibility);
+                    w.opt_usize(f.position);
+                    for v in f.sizes {
+                        w.opt_usize(v);
+                    }
+                    for v in f.inset {
+                        w.opt_usize(v);
+                    }
+                    for v in f.margin {
+                        w.opt_usize(v);
+                    }
+                    w.opt_usize(f.flex_direction);
+                    w.opt_usize(f.align_self);
+                    for v in f.padding {
+                        w.opt_usize(v);
+                    }
+                    for v in f.gap {
+                        w.opt_usize(v);
+                    }
+                    for v in f.borders {
+                        w.opt_usize(v);
+                    }
+                    for v in f.radii {
+                        w.opt_usize(v);
+                    }
+                    for v in f.flex_factors {
+                        w.opt_usize(v);
+                    }
+                    w.opt_usize(f.flex_wrap);
+                    for v in f.overflow {
+                        w.opt_usize(v);
+                    }
+                    for v in f.alignment {
+                        w.opt_usize(v);
+                    }
+                    match f.box_shadow {
+                        Some(s) => {
+                            w.usize(1);
+                            w.usize(s.offset);
+                            w.code(s.allocate);
+                            w.code(s.release);
+                        }
+                        None => w.usize(0),
+                    }
+                },
+                |r| {
+                    let foreground = r.opt_usize()?;
+                    let background = r.opt_usize()?;
+                    let border_color = r.usize()?;
+                    let opacity = r.usize()?;
+                    let font_size = r.opt_usize()?;
+                    let font_weight = r.opt_usize()?;
+                    let display = r.opt_usize()?;
+                    let visibility = r.opt_usize()?;
+                    let position = r.opt_usize()?;
+                    let sizes = [
+                        r.opt_usize()?,
+                        r.opt_usize()?,
+                        r.opt_usize()?,
+                        r.opt_usize()?,
+                        r.opt_usize()?,
+                        r.opt_usize()?,
+                        r.opt_usize()?,
+                    ];
+                    let inset = [r.opt_usize()?, r.opt_usize()?, r.opt_usize()?, r.opt_usize()?];
+                    let margin = [r.opt_usize()?, r.opt_usize()?, r.opt_usize()?, r.opt_usize()?];
+                    let flex_direction = r.opt_usize()?;
+                    let align_self = r.opt_usize()?;
+                    let padding = [r.opt_usize()?, r.opt_usize()?, r.opt_usize()?, r.opt_usize()?];
+                    let gap = [r.opt_usize()?, r.opt_usize()?];
+                    let borders = [r.opt_usize()?, r.opt_usize()?, r.opt_usize()?, r.opt_usize()?];
+                    let radii = [r.opt_usize()?, r.opt_usize()?, r.opt_usize()?, r.opt_usize()?];
+                    let flex_factors = [r.opt_usize()?, r.opt_usize()?];
+                    let flex_wrap = r.opt_usize()?;
+                    let overflow = [r.opt_usize()?, r.opt_usize()?];
+                    let alignment = [r.opt_usize()?, r.opt_usize()?];
+                    let box_shadow = match r.usize()? {
+                        1 => Some(Shadows {
+                            offset: r.usize()?,
+                            allocate: r.code()?,
+                            release: r.code()?,
+                        }),
+                        0 => None,
+                        _ => return None,
+                    };
+                    Some(ComputedFields {
+                        foreground,
+                        background,
+                        border_color,
+                        opacity,
+                        font_size,
+                        font_weight,
+                        display,
+                        visibility,
+                        position,
+                        sizes,
+                        inset,
+                        margin,
+                        flex_direction,
+                        align_self,
+                        padding,
+                        gap,
+                        borders,
+                        radii,
+                        flex_factors,
+                        flex_wrap,
+                        overflow,
+                        alignment,
+                        box_shadow,
+                    })
+                },
+                || Self::locate_uncached(image, refine, layout).ok_or_else(|| "missing".to_owned()),
+            )
+            .ok()
+    }
+
+    fn locate_uncached(image: &Image, refine: usize, layout: &Layout) -> Option<Self> {
         let (start, end) = image.function_bounds(refine)?;
         let (mut tested, mut calls, mut shadowed) = (BTreeSet::new(), Vec::new(), false);
         let copied = copies(image, start, end, |insn, state| {

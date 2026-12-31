@@ -98,6 +98,7 @@ pub struct ThemePalette {
 static PLUGIN_STYLES: RwLock<Vec<PluginStyle>> = RwLock::new(Vec::new());
 static ONLINE_CACHE: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
 static THEME_REV: AtomicU64 = AtomicU64::new(1);
+static IMAGE_RELOADS: AtomicU64 = AtomicU64::new(0);
 static HOST_LIGHT_MODE: AtomicBool = AtomicBool::new(false);
 static ONLINE_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 static ONLINE_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
@@ -1383,6 +1384,19 @@ pub(crate) fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette 
     }
 }
 
+// Phoenix gives up on an image URL after a few failed tries. A new fragment makes it load again.
+pub(crate) fn image_url(url: &str) -> String {
+    match IMAGE_RELOADS.load(Ordering::Acquire) {
+        0 => url.to_owned(),
+        reloads => format!("{url}#{reloads}"),
+    }
+}
+
+pub fn reload_themes_and_images() {
+    IMAGE_RELOADS.fetch_add(1, Ordering::AcqRel);
+    reload_themes();
+}
+
 pub fn reload_themes() {
     options::reload_icons();
     themes_changed();
@@ -1716,6 +1730,19 @@ mod tests {
             read(".x { background-image: url(https://a.test/e.png) }").background_image,
             None
         );
+    }
+
+    #[test]
+    fn reloading_themes_and_images_gives_an_image_a_new_url() {
+        let _home = settings_model::tests::Home::new("image-reload");
+        let url = "https://a.test/a.png";
+        assert_eq!(image_url(url), "https://a.test/a.png");
+        reload_themes();
+        assert_eq!(image_url(url), "https://a.test/a.png");
+        reload_themes_and_images();
+        assert_eq!(image_url(url), "https://a.test/a.png#1");
+        reload_themes_and_images();
+        assert_eq!(image_url(url), "https://a.test/a.png#2");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { addContextMenuItem, findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { GuildStore, UserStore } from "@api/Stores";
@@ -65,6 +65,7 @@ const settings = definePluginSettings({
 const knownGuilds = new Set<string>();
 const guildFlags = new Map<string, number>();
 let folderTimer: ReturnType<typeof setTimeout> | undefined;
+let removeFolderItem: (() => void) | undefined;
 let readyReceived = false;
 let selfId: string | null = null;
 
@@ -115,32 +116,21 @@ const guildContextMenuPatch: NavContextMenuPatchCallback = (children, { guildId 
         label: "Apply NewGuildSettings",
         onClick: () => applyDefaultSettings(guildId),
     });
+};
 
+function folderMembers(folderId: string): string[] {
     const proto = getUserSettingLazy<Folder[]>("guildFolders", "folders").getSetting();
     const folders = proto?.length ? proto : getLegacyUserSetting<Folder[]>("guild_folders", []);
-    if (!Array.isArray(folders)) return;
+    if (!Array.isArray(folders) || folderId === "0") return [];
     for (const folder of folders) {
         const id = typeof folder?.id === "object" ? folder.id?.value : folder?.id;
         const members = folder?.guildIds ?? folder?.guild_ids;
-        if (!id || id === "0" || !Array.isArray(members) || !members.includes(guildId)) continue;
-        children.push({
-            id: "vc-newguildsettings-apply-folder",
-            label: "Apply NewGuildSettings to Folder",
-            onClick() {
-                if (folderTimer !== undefined) return;
-                const queue = [...new Set(members)].filter(member => knownGuilds.has(member));
-                function applyNext() {
-                    folderTimer = undefined;
-                    const next = queue.shift();
-                    if (next && knownGuilds.has(next)) applyDefaultSettings(next);
-                    if (queue.length) folderTimer = setTimeout(applyNext, 250);
-                }
-                applyNext();
-            },
-        });
-        break;
+        if (id == null || !/^-?\d+$/.test(String(id)) || !Array.isArray(members)) continue;
+        if (BigInt.asUintN(64, BigInt(id)).toString() === folderId)
+            return [...new Set(members.map(String))].filter(member => knownGuilds.has(member));
     }
-};
+    return [];
+}
 
 interface Folder {
     id?: { value: string } | string | number;
@@ -155,6 +145,7 @@ definePlugin({
     isVencord: true,
     isModified: true,
     tags: ["Servers", "Customisation"],
+    searchTerms: ["MuteNewGuild", "mute", "server"],
     settings,
 
     contextMenus: {
@@ -163,6 +154,26 @@ definePlugin({
     },
 
     start() {
+        removeFolderItem = addContextMenuItem("folder-context", {
+            id: "vc-newguildsettings-apply-folder",
+            label: "Apply NewGuildSettings to Folder",
+            render({ folderId }) {
+                if (!folderId || !folderMembers(folderId).length) return null;
+                return {
+                    onClick(event: Equicord.UiClickEvent) {
+                        if (event.folderId !== folderId || folderTimer !== undefined) return;
+                        const queue = folderMembers(folderId);
+                        function applyNext() {
+                            folderTimer = undefined;
+                            const next = queue.shift();
+                            if (next && knownGuilds.has(next)) applyDefaultSettings(next);
+                            if (queue.length) folderTimer = setTimeout(applyNext, 250);
+                        }
+                        applyNext();
+                    },
+                };
+            },
+        });
         knownGuilds.clear();
         guildFlags.clear();
         GuildStore.getGuildSettings().forEach(recordGuildFlags);
@@ -181,6 +192,8 @@ definePlugin({
     },
 
     stop() {
+        removeFolderItem?.();
+        removeFolderItem = undefined;
         clearTimeout(folderTimer);
         folderTimer = undefined;
         knownGuilds.clear();

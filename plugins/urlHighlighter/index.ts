@@ -15,29 +15,28 @@ const STORAGE_KEY = "patterns";
 const URL_RE = /https?:\/\/[^\s<>()*`]+/gi;
 const display = createMessageDisplay();
 
-let draftPattern = "";
-let draftColor = DEFAULT_COLOR;
-
 function loadPatterns(): PatternEntry[] {
     const raw = settings.store.patterns;
     if (!Array.isArray(raw)) return [];
     return raw.filter(
-        (x): x is PatternEntry => Boolean(x && typeof x.pattern === "string" && x.pattern.trim().length > 0),
+        (x): x is PatternEntry => Boolean(x && typeof x.pattern === "string"),
     );
 }
 
-function globToRegex(glob: string): RegExp {
-    const escaped = glob.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
-    return new RegExp(escaped, "i");
+function activePatterns() {
+    return loadPatterns().filter(entry => entry.pattern.trim()).map(({ pattern, color }) => {
+        const escaped = pattern.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+        return { regex: new RegExp(escaped, "i"), color };
+    });
 }
 
-function highlightSegment(text: string, rules: RegExp[]): string {
+function highlightSegment(text: string, rules: ReturnType<typeof activePatterns>): string {
     return text.replace(URL_RE, (url, offset: number, full: string) => {
         const before = full.slice(Math.max(0, offset - 2), offset);
         const after = full.slice(offset + url.length);
         if (before === "](" || before.endsWith("<") || (before === "__" && url.endsWith("__"))) return url;
-        for (const re of rules) {
-            if (re.test(url)) {
+        for (const rule of rules) {
+            if (rule.regex.test(url)) {
                 if ((before === "**" && after.startsWith("**")) || (before === "__" && after.startsWith("__"))) {
                     return url;
                 }
@@ -48,7 +47,7 @@ function highlightSegment(text: string, rules: RegExp[]): string {
     });
 }
 
-function highlightText(text: string, rules: RegExp[]): string {
+function highlightText(text: string, rules: ReturnType<typeof activePatterns>): string {
     const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`|\|\|[\s\S]*?(?:\|\||$))/g);
     return parts.map((part, idx) => (idx % 2 === 1 ? part : highlightSegment(part, rules))).join("");
 }
@@ -56,9 +55,8 @@ function highlightText(text: string, rules: RegExp[]): string {
 const HTTP_RE = /https?:\/\//i;
 
 function processMessage(msg: Record<string, any>): Record<string, any> | void {
-    const entries = loadPatterns();
-    if (entries.length === 0) return;
-    const rules = entries.map(e => globToRegex(e.pattern));
+    const rules = activePatterns();
+    if (!rules.length) return;
     let changed = false;
     if (typeof msg?.content === "string" && HTTP_RE.test(msg.content)) {
         const next = highlightText(msg.content, rules);
@@ -107,43 +105,34 @@ const settings = definePluginSettings({
                 bordered: true,
                 children: [
                     { type: "heading", title: "URL Patterns" },
-                    {
-                        type: "row",
-                        gap: 8,
-                        children: [
-                            { type: "input", id: "uh-pat", value: draftPattern, placeholder: "*.example.com", action: "draftPattern" },
-                            { type: "color", id: "uh-col", value: draftColor, placeholder: DEFAULT_COLOR, action: "draftColor" },
-                            { type: "button", id: "uh-add", label: "Add New", icon: "icons/PlusSmall.svg", variant: "primary", size: "small", action: "add" },
-                        ],
-                    },
                     ...list.map((entry, idx): Equicord.UiNode => ({
                         type: "row",
                         gap: 8,
-                        justify: "between",
                         children: [
-                            { type: "text", text: `${entry.pattern} (${entry.color})`, size: 13 },
-                            { type: "button", id: `uh-del-${idx}`, label: "Remove", icon: "icons/Trash.svg", variant: "danger_secondary", size: "small", action: `delete:${idx}` },
+                            { type: "input", id: `uh-pat-${idx}`, value: entry.pattern, placeholder: "*.example.com", action: `pattern:${idx}` },
+                            { type: "color", id: `uh-col-${idx}`, value: entry.color, action: `color:${idx}` },
+                            { type: "button", id: `uh-del-${idx}`, label: "", tooltip: "Remove", icon: "icons/Trash.svg", variant: "secondary", size: "small", action: `delete:${idx}` },
                         ],
                     })),
+                    { type: "button", id: "uh-add", label: "Add New", icon: "icons/PlusSmall.svg", variant: "secondary", size: "small", action: "add" },
                 ],
             };
         },
         onAction: (action, value) => {
-            if (action === "draftPattern") draftPattern = (value ?? "").trim();
-            else if (action === "draftColor") draftColor = (value ?? "").trim() || DEFAULT_COLOR;
-            else if (action === "add" && draftPattern) {
-                const color = /^#[0-9a-fA-F]{6}$/.test(draftColor) ? draftColor : DEFAULT_COLOR;
-                settings.store.patterns = [...loadPatterns(), { pattern: draftPattern, color }];
-                draftPattern = "";
-                draftColor = DEFAULT_COLOR;
-            } else if (action.startsWith("delete:")) {
-                const idx = Number(action.slice("delete:".length));
-                if (Number.isInteger(idx) && idx >= 0) {
-                    const list = loadPatterns();
-                    list.splice(idx, 1);
-                    settings.store.patterns = list;
-                }
+            const list = loadPatterns();
+            if (action === "add") {
+                settings.store.patterns = [...list, { pattern: "", color: DEFAULT_COLOR }];
+                return;
             }
+            const match = /^(pattern|color|delete):(\d+)$/.exec(action);
+            if (!match) return;
+            const idx = Number(match[2]);
+            if (!list[idx]) return;
+            if (match[1] === "delete") list.splice(idx, 1);
+            else if (match[1] === "pattern") list[idx] = { ...list[idx], pattern: value ?? "" };
+            else if (value && /^#[0-9a-f]{6}$/i.test(value)) list[idx] = { ...list[idx], color: value.toLowerCase() };
+            else return;
+            settings.store.patterns = list;
         },
     },
     boldUrls: {
@@ -177,8 +166,6 @@ definePlugin({
 
     stop() {
         display.restoreAll();
-        draftPattern = "";
-        draftColor = DEFAULT_COLOR;
     },
 
     gatewayBefore: {
@@ -188,8 +175,7 @@ definePlugin({
     gateway: display.gateway,
     renderMessageAccessory({ message, channelId, messageId }) {
         const original = typeof message.content === "string" ? message.content : "";
-        const entries = loadPatterns();
-        const rules = entries.map(entry => globToRegex(entry.pattern));
+        const rules = activePatterns();
         const text = rules.length && HTTP_RE.test(original) ? highlightText(original, rules) : original;
         display.set(channelId, messageId, original, text);
         if (!rules.length) return null;
@@ -207,7 +193,7 @@ definePlugin({
             const visible = source.replace(/```[\s\S]*?```|`[^`\n]+`|\|\|[\s\S]*?(?:\|\||$)/g, " ");
             for (const match of visible.matchAll(URL_RE)) {
                 const url = match[0].replace(/__$/, "");
-                const entry = entries[rules.findIndex(rule => rule.test(url))];
+                const entry = rules.find(rule => rule.regex.test(url));
                 if (!entry) continue;
                 try {
                     const host = new URL(url).hostname;

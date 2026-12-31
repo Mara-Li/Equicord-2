@@ -307,7 +307,7 @@ unsafe fn phoenix_string_bytes<'a>(text: *const [usize; 3]) -> &'a [u8] {
 // Replaces `*text` with a fresh Phoenix-allocated `String` containing `next` and drops
 // the old Phoenix `String` with Phoenix's own destructor.
 // SAFETY: `text` must point to a valid Phoenix `String`; alloc/drop must be initialized.
-unsafe fn replace_phoenix_string(text: *mut [usize; 3], next: &str) {
+pub(super) unsafe fn replace_phoenix_string(text: *mut [usize; 3], next: &str) {
     let alloc_addr = PHOENIX_ALLOC.load(Ordering::Acquire);
     let drop_addr = PHOENIX_DROP_STRING.load(Ordering::Acquire);
     if alloc_addr == 0 || drop_addr == 0 || next.is_empty() {
@@ -617,6 +617,15 @@ extern "C-unwind" fn encode_detour(out: *mut u8, session: *const u8, text: *mut 
 }
 
 fn frame(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "gateway::frame",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || frame_uncached(image),
+    )
+}
+
+fn frame_uncached(image: &Image) -> Result<usize, String> {
     let mut inflate: Vec<(usize, usize)> = image
         .find(b"gateway: zstd-stream failed; reconnecting with zlib-stream")
         .into_iter()
@@ -730,6 +739,24 @@ struct Wake {
 }
 
 fn wake(image: &Image, frame: usize) -> Result<Wake, String> {
+    image.cached_locate(
+        "gateway::wake",
+        |v: &Wake, w| {
+            w.proof_code(frame);
+            w.code(v.tick);
+            w.code(v.deadline);
+        },
+        |r| {
+            Some(Wake {
+                tick: r.code()?,
+                deadline: r.code()?,
+            })
+        },
+        || wake_uncached(image, frame),
+    )
+}
+
+fn wake_uncached(image: &Image, frame: usize) -> Result<Wake, String> {
     // The session loop calls the frame handler through small wrappers, one per frame form.
     let callers = starts(image, image.callers(frame))
         .into_iter()
@@ -1077,6 +1104,61 @@ fn locate_alloc_in_encode_wire(image: &Image, (start, end): (usize, usize)) -> R
 }
 
 fn locate_outbound(image: &Image, fh_start: usize) -> Result<Outbound, String> {
+    image.cached_locate(
+        "gateway::outbound",
+        |v: &Outbound, w| {
+            w.proof_code(fh_start);
+            w.code(v.encode);
+            w.opt_code(v.push_fg);
+            w.code(v.events_push);
+            w.code(v.alloc);
+            w.code(v.drop_string);
+            match &v.commands {
+                Ok(c) => {
+                    w.usize(1);
+                    w.code(c.suppress);
+                    w.opt_code(c.offline);
+                    w.code(c.serialize);
+                    w.code(c.send);
+                    w.code(c.drop_command);
+                }
+                Err(err) => {
+                    w.usize(0);
+                    w.str(err);
+                }
+            }
+        },
+        |r| {
+            let encode = r.code()?;
+            let push_fg = r.opt_code()?;
+            let events_push = r.code()?;
+            let alloc = r.code()?;
+            let drop_string = r.code()?;
+            let commands = match r.usize()? {
+                1 => Ok(Commands {
+                    suppress: r.code()?,
+                    offline: r.opt_code()?,
+                    serialize: r.code()?,
+                    send: r.code()?,
+                    drop_command: r.code()?,
+                }),
+                0 => Err(r.str()?),
+                _ => return None,
+            };
+            Some(Outbound {
+                encode,
+                push_fg,
+                events_push,
+                alloc,
+                drop_string,
+                commands,
+            })
+        },
+        || locate_outbound_uncached(image, fh_start),
+    )
+}
+
+fn locate_outbound_uncached(image: &Image, fh_start: usize) -> Result<Outbound, String> {
     // 1. "<token>" -> log_outbound_frame -> unique caller encode_outbound_message.
     let mut loggers: Vec<(usize, usize)> = image
         .find(b"<token>")

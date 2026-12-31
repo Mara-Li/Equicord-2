@@ -47,6 +47,7 @@ pub struct Sound {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Load(Sound),
+    Preview(String),
     Analyze(Sound),
     Set(Sound),
     Play { looping: bool },
@@ -274,15 +275,7 @@ fn fetch(audio: &str) -> Result<PathBuf, String> {
     if bytes.is_empty() {
         return Err("the audio is empty".to_owned());
     }
-    let extension = match &bytes[..] {
-        [b'O', b'g', b'g', b'S', ..] => "ogg",
-        [b'R', b'I', b'F', b'F', ..] => "wav",
-        [b'f', b'L', b'a', b'C', ..] => "flac",
-        [0x1a, 0x45, 0xdf, 0xa3, ..] => "webm",
-        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "m4a",
-        _ => "mp3",
-    };
-    let path = file(extension);
+    let path = file(audio_extension(&bytes));
     let staged = file(&format!(
         "{}.{}.tmp",
         std::process::id(),
@@ -300,6 +293,17 @@ fn fetch(audio: &str) -> Result<PathBuf, String> {
             }
         })?;
     Ok(path)
+}
+
+fn audio_extension(bytes: &[u8]) -> &'static str {
+    match bytes {
+        [b'O', b'g', b'g', b'S', ..] => "ogg",
+        [b'R', b'I', b'F', b'F', ..] => "wav",
+        [b'f', b'L', b'a', b'C', ..] => "flac",
+        [0x1a, 0x45, 0xdf, 0xa3, ..] => "webm",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "m4a",
+        _ => "mp3",
+    }
 }
 
 enum Command {
@@ -429,6 +433,17 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
             self.players.retain(|(other, _), _| *other != owner);
             return;
         }
+        let (op, preview) = match op {
+            Op::Preview(data) => (
+                Op::Load(Sound {
+                    audio: "blob:preview".into(),
+                    volume: 100.0,
+                    speed: 1.0,
+                }),
+                Some(data),
+            ),
+            other => (other, None),
+        };
         let analyze = matches!(op, Op::Analyze(_));
         if let Op::Load(sound) | Op::Analyze(sound) = op {
             let (commands, audio) = (self.commands.clone(), sound.audio.clone());
@@ -436,7 +451,7 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
             let spawned = std::thread::Builder::new()
                 .name("equicord-audio-open".to_owned())
                 .spawn(move || {
-                    let player = pcm::Mix::open(&audio);
+                    let player = pcm::Mix::open(&audio, preview);
                     let samples = if analyze && player.is_ok() {
                         pcm::Samples::open(&audio)
                     } else {
@@ -540,7 +555,7 @@ impl<Emit: Fn(&str, u32, &'static str, Value)> Players<Emit> {
                 });
                 (self.emit)(&key.0, request, "state", state);
             }
-            Op::Load(_) | Op::Analyze(_) | Op::Delete | Op::Clear => {}
+            Op::Load(_) | Op::Analyze(_) | Op::Preview(_) | Op::Delete | Op::Clear => {}
         }
     }
 
@@ -707,6 +722,7 @@ mod tests {
 
     #[test]
     fn a_data_uri_without_base64_is_percent_decoded() {
+        let _home = crate::api::settings_model::tests::Home::new("audio-data");
         let path = fetch("data:audio/wav,RIFF%00%2fx%zz%4").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"RIFF\x00/x%zz%4");
         assert_eq!(path.extension().unwrap(), "wav");

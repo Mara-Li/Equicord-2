@@ -376,7 +376,6 @@ pub fn mouse_input(position: [f32; 2], right_click: bool) {
 
 pub fn install(image: &Image) -> Result<(), String> {
     let found = locate(image)?;
-    #[cfg(all(windows, target_arch = "x86_64"))]
     if let Err(err) = crate::patches::better_blocked_users::install(image, found.render) {
         crate::log(&format!("BetterBlockedUsers: {err}"));
     }

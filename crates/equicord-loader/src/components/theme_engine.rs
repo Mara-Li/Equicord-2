@@ -21,9 +21,7 @@ use crate::plugin_api::notifications::card;
 use crate::utils::arm64;
 use crate::utils::flow::{self, Value};
 use crate::utils::hook::Hook;
-#[cfg(windows)]
-use crate::utils::image::Bounded;
-use crate::utils::image::{Callees, Follow, Image, Own, X86Jumps, X86Rule};
+use crate::utils::image::{Bounded, Callees, Follow, Image, Own, X86Jumps, X86Rule};
 use crate::utils::ops::{self, Compared, Flags, Op, Operand, Reg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +281,33 @@ fn hookable(image: &Image, targets: &ThemeEngineTargets) -> Result<(), String> {
 
 /// Locate `ManaTheme::current`, `base_palette_for_theme`, `Palette::mix`, and `ThemeLayout` via zero-hex anchors.
 pub fn locate_theme_engine(image: &Image) -> Result<ThemeEngineTargets, String> {
+    image.cached_locate(
+        "theme_engine::targets",
+        |t: &ThemeEngineTargets, w| {
+            w.code(t.mana_theme_current);
+            w.code(t.base_palette_for_theme);
+            w.code(t.palette_mix);
+            w.usize(t.layout.static_theme_size);
+            w.usize(t.layout.palette_offset);
+            w.usize(t.layout.palette_size);
+        },
+        |r| {
+            Some(ThemeEngineTargets {
+                mana_theme_current: r.code()?,
+                base_palette_for_theme: r.code()?,
+                palette_mix: r.code()?,
+                layout: ThemeLayout {
+                    static_theme_size: r.usize()?,
+                    palette_offset: r.usize()?,
+                    palette_size: r.usize()?,
+                },
+            })
+        },
+        || locate_theme_engine_uncached(image),
+    )
+}
+
+fn locate_theme_engine_uncached(image: &Image) -> Result<ThemeEngineTargets, String> {
     // 1. `ManaTheme::current` is the unique highest-caller function referencing `"mana_gpui::theme::ManaTheme"`.
     let theme_fns: BTreeSet<usize> = image
         .find(b"mana_gpui::theme::ManaTheme")
@@ -346,7 +371,6 @@ fn getter_inlines_scopes(image: &Image, getter: usize) -> bool {
 
 fn choose_wrapper(image: &Image, wrappers: BTreeSet<usize>) -> Result<usize, String> {
     const MIN_CALLERS: u32 = 1000;
-    #[cfg(windows)]
     {
         let mut qualified = wrappers
             .iter()
@@ -371,6 +395,29 @@ fn choose_wrapper(image: &Image, wrappers: BTreeSet<usize>) -> Result<usize, Str
 
 // The wrapper is the getter caller with the most callers, and its first call is `try_global::<Scopes>`.
 fn locate_wrapper(image: &Image, getter: usize) -> Result<Option<(usize, usize)>, String> {
+    image.cached_locate(
+        "theme_engine::wrapper",
+        |v, w| {
+            w.proof_code(getter);
+            match v {
+                Some((wrapper, scopes)) => {
+                    w.usize(1);
+                    w.code(*wrapper);
+                    w.code(*scopes);
+                }
+                None => w.usize(0),
+            }
+        },
+        |r| match r.usize()? {
+            0 => Some(None),
+            1 => Some(Some((r.code()?, r.code()?))),
+            _ => None,
+        },
+        || locate_wrapper_uncached(image, getter),
+    )
+}
+
+fn locate_wrapper_uncached(image: &Image, getter: usize) -> Result<Option<(usize, usize)>, String> {
     if getter_inlines_scopes(image, getter) {
         return Ok(None);
     }
@@ -537,30 +584,48 @@ pub fn locate_token_names(image: &Image, count: usize) -> Result<Vec<String>, St
             .ok()
             .filter(|name| name.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-')))
     };
-    for slot in image
-        .find(KNOWN.as_bytes())
-        .into_iter()
-        .flat_map(|at| image.pointer_refs(at))
-    {
-        if token(slot) != Some(KNOWN) {
-            continue;
-        }
-        let (mut first, mut last) = (slot, slot);
-        while token(first - 16).is_some_and(|previous| Some(previous) < token(first)) {
-            first -= 16;
-        }
-        while token(last + 16) > token(last) {
-            last += 16;
-        }
-        if (last - first) / 16 + 1 == count {
-            return Ok((first..=last)
-                .step_by(16)
-                .filter_map(token)
-                .map(str::to_owned)
-                .collect());
-        }
-    }
-    Err(format!("no table of {count} design token names"))
+    let first = image
+        .cached_locate(
+            "theme_engine::token_table",
+            |&(first, table_count), w| {
+                w.addr(first);
+                w.usize(table_count);
+            },
+            |r| {
+                let first = r.addr()?;
+                let table_count = r.usize()?;
+                (table_count == count).then_some((first, table_count))
+            },
+            || {
+                for slot in image
+                    .find(KNOWN.as_bytes())
+                    .into_iter()
+                    .flat_map(|at| image.pointer_refs(at))
+                {
+                    if token(slot) != Some(KNOWN) {
+                        continue;
+                    }
+                    let (mut first, mut last) = (slot, slot);
+                    while token(first - 16).is_some_and(|previous| Some(previous) < token(first)) {
+                        first -= 16;
+                    }
+                    while token(last + 16) > token(last) {
+                        last += 16;
+                    }
+                    if (last - first) / 16 + 1 == count {
+                        return Ok((first, count));
+                    }
+                }
+                Err(format!("no table of {count} design token names"))
+            },
+        )?
+        .0;
+    let last = first + (count - 1) * 16;
+    Ok((first..=last)
+        .step_by(16)
+        .filter_map(token)
+        .map(str::to_owned)
+        .collect())
 }
 
 fn read_u32_at(bytes: &[u8], byte_offset: usize) -> u32 {
@@ -1238,7 +1303,10 @@ fn add_backdrop(element: *mut [u64; 4], window: *const u8, app: *mut c_void) {
                 [h / 360.0, s, l, 1.0]
             },
         );
-        *cached = (revision, pal.background_image.map(|url| (url, shade)));
+        *cached = (
+            revision,
+            pal.background_image.map(|url| (styles::image_url(&url), shade)),
+        );
     }
     let Some((url, shade)) = cached.1.as_ref() else {
         return;
@@ -1367,6 +1435,16 @@ extern "C" fn root_rendered(element: *mut [u64; 4], window: *const u8, app: *mut
 // the root's name is the one that draws each window.
 pub fn locate_view_render(image: &Image, names: &[&[u8]]) -> Result<usize, String> {
     let view = String::from_utf8_lossy(names[names.len() - 1]).into_owned();
+    let key = format!("theme_engine::view_render::{view}");
+    image.cached_locate(
+        &key,
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || locate_view_render_uncached(image, names, &view),
+    )
+}
+
+fn locate_view_render_uncached(image: &Image, names: &[&[u8]], view: &str) -> Result<usize, String> {
     let names: Vec<usize> = names
         .iter()
         .flat_map(|name| image.find(name))
@@ -1444,6 +1522,8 @@ pub fn install(image: &Image) -> String {
     if let Err(refusal) = hookable(image, &targets) {
         return refusal;
     }
+    // Locate wrapper before hooking ManaTheme::current so it reads unpatched code bytes.
+    let wrapper = locate_wrapper(image, targets.mana_theme_current);
     BASE_PALETTE_FOR_THEME.store(targets.base_palette_for_theme, Ordering::Relaxed);
     PALETTE_MIX.store(targets.palette_mix, Ordering::Relaxed);
     set_layout(targets.layout);
@@ -1493,28 +1573,25 @@ pub fn install(image: &Image) -> String {
             if let Err(err) = overlay {
                 msg.push_str(&format!(" - game overlay left themed: {err}"));
             }
-            msg.push_str(
-                &match locate_wrapper(image, targets.mana_theme_current).and_then(|found| {
-                    let Some((wrapper, scopes)) = found else {
-                        return Ok(None);
-                    };
-                    if !image.arm64 {
-                        crate::utils::arguments::forwards(image, wrapper, 1)
-                            .map_err(|refusal| refusal.describe("the wrapper"))?;
-                    }
-                    SCOPES.store(scopes, Ordering::Relaxed);
-                    // SAFETY: the wrapper takes only the app (checked above on x86) and returns `&ManaTheme`.
-                    let hook = unsafe {
-                        Hook::install(wrapper, mana_theme_wrapper_detour as *const () as usize, &WRAPPER_TRAMP)
-                    }?;
-                    std::mem::forget(hook);
-                    Ok(Some(wrapper))
-                }) {
-                    Ok(Some(wrapper)) => format!(" - wrapper={:#x}", wrapper - image.base),
-                    Ok(None) => " - scopes inline".to_owned(),
-                    Err(err) => format!(" - wrapper off: {err}"),
-                },
-            );
+            msg.push_str(&match wrapper.and_then(|found| {
+                let Some((wrapper, scopes)) = found else {
+                    return Ok(None);
+                };
+                if !image.arm64 {
+                    crate::utils::arguments::forwards(image, wrapper, 1)
+                        .map_err(|refusal| refusal.describe("the wrapper"))?;
+                }
+                SCOPES.store(scopes, Ordering::Relaxed);
+                // SAFETY: the wrapper takes only the app (checked above on x86) and returns `&ManaTheme`.
+                let hook =
+                    unsafe { Hook::install(wrapper, mana_theme_wrapper_detour as *const () as usize, &WRAPPER_TRAMP) }?;
+                std::mem::forget(hook);
+                Ok(Some(wrapper))
+            }) {
+                Ok(Some(wrapper)) => format!(" - wrapper={:#x}", wrapper - image.base),
+                Ok(None) => " - scopes inline".to_owned(),
+                Err(err) => format!(" - wrapper off: {err}"),
+            });
             msg
         }
         Err(err) => format!("theme_engine: hook failed: {err}"),

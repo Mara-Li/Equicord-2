@@ -43,7 +43,7 @@ definePlugin({
                 if (!Number.isInteger(rgb) || !(rgb > 0 && rgb <= 0xffffff)) return;
                 color = "#" + rgb.toString(16).padStart(6, "0");
             }
-            if (color && /^#[0-9a-f]{6}$/i.test(color) && copyToClipboard?.(color)) showToast?.("Copied " + color, "success");
+            if (color && /^#[0-9a-f]{6}$/i.test(color) && copyToClipboard?.(color)) showToast?.("Copied to clipboard!", "success");
         },
     },
 });

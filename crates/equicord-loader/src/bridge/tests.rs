@@ -4,8 +4,8 @@ use std::sync::mpsc::Receiver;
 use super::engine::Engine;
 use super::*;
 
-use crate::api::settings_model::tests::LOCK;
-use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
+use crate::api::settings_model::tests::{LOCK, swap_store};
+use twox_hash::XxHash64;
 
 mod reply_mention;
 
@@ -14,6 +14,7 @@ struct Rig {
     tasks: Receiver<Task>,
     home: std::path::PathBuf,
     loaded: Vec<String>,
+    previous_settings: BTreeMap<String, Value>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -28,11 +29,14 @@ impl Rig {
         unsafe { std::env::set_var("EQUICORD_HOME", &home) };
         let (sender, tasks) = channel();
         *TASKS.lock().unwrap() = Some(sender);
+        let mut previous_settings = BTreeMap::new();
+        swap_store(&mut previous_settings);
         Rig {
             engine: Engine::new().unwrap(),
             tasks,
             home,
             loaded: Vec::new(),
+            previous_settings,
             _lock: lock,
         }
     }
@@ -208,7 +212,7 @@ fn assert_valid_ui_node(node: &Value, ctx: &str) {
             node["text"].as_str().is_some(),
             "{ctx}: `{kind}` missing `text`: {node}"
         ),
-        "input" | "select" | "switch" | "button" | "slider" | "color" => {
+        "input" | "select" | "switch" | "checkbox" | "button" | "slider" | "color" => {
             assert!(
                 node["action"].as_str().is_some_and(|a| !a.is_empty()),
                 "{ctx}: `{kind}` missing non-empty `action`: {node}"
@@ -245,6 +249,7 @@ impl Drop for Rig {
                 plugins::unregister(plugin.name);
             }
         }
+        swap_store(&mut self.previous_settings);
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
@@ -552,21 +557,18 @@ fn quick_reaction_editor_searches_native_aliases_without_duplicate_tiles() {
 }
 
 #[test]
-fn quick_reactions_use_session_counts_favorites_and_grid_limits() {
+fn quick_reactions_rank_frequent_emoji_and_limit_the_grid_and_popover() {
     let mut rig = Rig::new();
     let plugin = "MoreQuickReactions";
-    settings_model::set("plugins.SuperReactionTweaks.enabled", false);
     let (_, code) = BUILTIN
         .iter()
         .find(|(_, code)| code.starts_with("// @name MoreQuickReactions\n"))
         .unwrap();
     for (key, value) in [
         ("enabled", json!(true)),
-        ("reactionCount", json!(5)),
-        ("rows", json!(1)),
+        ("reactionCount", json!(3)),
         ("columns", json!(2)),
         ("compactMode", json!(true)),
-        ("scroll", json!(true)),
         ("frequentEmojis", json!(true)),
     ] {
         settings_model::put(&format!("plugins.{plugin}.{key}"), value);
@@ -577,80 +579,54 @@ fn quick_reactions_use_session_counts_favorites_and_grid_limits() {
             "((equicord) => {\n",
             code,
             r#"
-        })({
-            ...equicord,
-            stores: {...equicord.stores,me: () => ({id:"100", premium_type:1}),channel: () => ({type:1}),
-                message: () => ({reactions:[{me:true,emoji:{name:"⭐"}}]}),
-                loadFrecency: async () => ({favoriteEmojis:{emojis:["🍏"]}})
-            },
-            RestAPI: {
-                del: path => equicord.storage.set("removed",decodeURIComponent(path)),
-                put: path => equicord.storage.set("added",decodeURIComponent(path))
-            },
-            ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
-                equicord.storage.set("grid",options.body);
-                Promise.resolve().then(() => {
-                    if (equicord.storage.get("added")?.includes("?type=1")) options.onAction("burst","false");
-                    options.onAction("pick-0");
-                });
-                return {close: () => {}};
-            }}}
-        });
+        })((() => {
+            const data = {
+                favoriteEmojis: {emojis: ["🍏"]},
+                emojiReactionFrecency: {emojis: {"☀️": {totalUses: 1}, "⭐": {totalUses: 3}}},
+                emojiFrecency: {emojis: {"🔥": {totalUses: 2}, "🚒": {totalUses: 1}}}
+            };
+            return {
+                ...equicord,
+                stores: {...equicord.stores, frecency: () => data, loadFrecency: async () => data},
+                RestAPI: {put: ({url}) => equicord.storage.set("added", decodeURIComponent(url))},
+                ui: {...equicord.ui, modals: {...equicord.ui.modals, open() {
+                    return {native: true, close() {}, update({body}) {equicord.storage.set("grid", body);}};
+                }}}
+            };
+        })());
         "#,
         ]
         .concat(),
     );
-    rig.after("MESSAGE_REACTION_ADD", r#"{"user_id":"200","emoji":{"name":"☀️"}}"#);
-    rig.after("MESSAGE_REACTION_ADD", r#"{"user_id":"100","emoji":{"name":"⭐"}}"#);
-    let click = r#"{"slot":"context_menu","target":"message","owner":"MoreQuickReactions","id":"quick-reactions","messageId":"22","channelId":"11"}"#;
-    rig.after("equicord:context-menu-click", click);
-    rig.pump();
-    let data = rig.storage(plugin);
-    let grid = &data["grid"];
-    assert_valid_ui_node(grid, plugin);
-    assert_eq!(grid["type"], "scroll");
-    assert_eq!(grid["children"].as_array().unwrap().len(), 3);
-    assert_eq!(grid["children"][2]["children"].as_array().unwrap().len(), 1);
-    assert_eq!(grid["children"][0]["children"][0]["size"], "small");
-    assert_eq!(data["removed"], "/channels/11/messages/22/reactions/⭐/@me");
-    for setting in ["scroll", "frequentEmojis"] {
-        let key = format!("plugins.{plugin}.{setting}");
-        settings_model::set(&key, false);
-        rig.engine.handle(Task::Setting(key));
-    }
-    rig.after("equicord:context-menu-click", click);
-    rig.pump();
-    let data = rig.storage(plugin);
-    assert_eq!(data["grid"]["type"], "stack");
-    assert_eq!(data["grid"]["children"].as_array().unwrap().len(), 1);
-    assert_eq!(data["added"], "/channels/11/messages/22/reactions/🍏/@me");
-    settings_model::set("plugins.SuperReactionTweaks.superReactByDefault", true);
-    rig.builtin("SuperReactionTweaks");
-    rig.after("equicord:context-menu-click", click);
-    rig.pump();
+    let target = json!({"target":"message","messageId":"22","channelId":"11"});
+    let menu = json!({"navId":"message","navIds":["message"],"channelId":"11","messageId":"22","children":[]});
+    rig.before(crate::plugin_api::context_menu::PATCH_EVENT, &menu.to_string());
+    rig.click("context_menu", plugin, "more-quick-reactions", target.clone());
     let data = rig.storage(plugin);
     assert_valid_ui_node(&data["grid"], plugin);
-    assert_eq!(data["grid"]["children"][0]["value"], true);
-    assert_eq!(data["added"], "/channels/11/messages/22/reactions/🍏/@me?type=1");
-    rig.after("equicord:context-menu-click", click);
-    rig.pump();
+    let rows = &data["grid"]["children"][0]["children"];
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["height"], 34);
+    assert_eq!(rows[0]["children"].as_array().unwrap().len(), 2);
+    assert_eq!(rows[1]["children"].as_array().unwrap().len(), 1);
+    assert_eq!(rows[1]["children"][0]["children"][0]["text"], "🔥");
+    let buttons = crate::plugin_api::extensions::visible_for_slot("message_popover");
+    assert_eq!(buttons.iter().filter(|entry| entry.owner == plugin).count(), 2);
+    rig.click("message_popover", plugin, "quick-react-0", target.clone());
+    assert_eq!(
+        rig.storage(plugin)["added"],
+        "/channels/11/messages/22/reactions/⭐/@me"
+    );
+    let key = "plugins.MoreQuickReactions.frequentEmojis";
+    settings_model::set(key, false);
+    rig.engine.handle(Task::Setting(key.to_owned()));
+    rig.click("message_popover", plugin, "quick-react-0", target);
     assert_eq!(
         rig.storage(plugin)["added"],
         "/channels/11/messages/22/reactions/🍏/@me"
     );
-    rig.disable("SuperReactionTweaks");
-    settings_model::remove("plugins.SuperReactionTweaks.superReactByDefault");
-    settings_model::remove("plugins.SuperReactionTweaks.enabled");
     rig.disable(plugin);
-    for key in [
-        "enabled",
-        "reactionCount",
-        "rows",
-        "columns",
-        "compactMode",
-        "scroll",
-        "frequentEmojis",
-    ] {
+    for key in ["enabled", "reactionCount", "columns", "compactMode", "frequentEmojis"] {
         settings_model::remove(&format!("plugins.{plugin}.{key}"));
     }
 }
@@ -694,6 +670,115 @@ fn support_debug_reports_client_and_loader_builds() {
         assert!(info.contains(expected), "{info}");
     }
     assert!(!info.contains("/commit/"));
+}
+
+#[test]
+fn support_helper_buttons_require_a_helper_request_and_send_permission() {
+    use crate::api::state;
+    use crate::plugin_api::{extensions, message_accessories};
+
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    let channel = "1297590739911573585";
+    let guild = "1173279886065029291";
+    let helper = "1509542478905213088";
+    state::reset();
+    state::ingest("READY", r#"{"user":{"id":"11"}}"#);
+    let mut server = json!({
+        "id":guild,
+        "channels":[{"id":channel,"type":0}],
+        "roles":[{"id":guild,"permissions":"2048"}],
+        "members":[{"user":{"id":"11"},"roles":[]},{"user":{"id":"22"},"roles":[helper]}]
+    });
+    state::ingest("GUILD_CREATE", &server.to_string());
+    settings_model::set("plugins.SupportHelper.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name SupportHelper\n"))
+        .unwrap();
+    rig.load(
+        "SupportHelper",
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+        })({...equicord, PluginManager: {...equicord.PluginManager, plugins: {SupportHelper: {}}}});
+        "#,
+        ]
+        .concat(),
+    );
+    for (id, author, content, expected) in [
+        (101, "22", "try /equicord-debug", true),
+        (102, "22", "/equicord-plugins", true),
+        (103, "33", "/equicord-debug", false),
+        (104, "22", "hello", false),
+        (105, "22", "/equicord-plugins", false),
+    ] {
+        if id == 105 {
+            server["roles"][0]["permissions"] = json!("0");
+            state::ingest("GUILD_CREATE", &server.to_string());
+        }
+        let msg = json!({"id":id.to_string(),"channel_id":channel,"author":{"id":author},"content":content});
+        state::ingest("MESSAGE_CREATE", &msg.to_string());
+        let render = || {
+            message_accessories::resolve(
+                channel.parse().unwrap(),
+                id,
+                extensions::visible_for_slot("message_accessory"),
+                || None,
+            )
+        };
+        render();
+        rig.pump();
+        let row = render()
+            .into_iter()
+            .filter_map(|r| r.entry)
+            .find(|e| e.owner == "SupportHelper");
+        assert_eq!(row.is_some(), expected, "message {id}");
+        if let Some(row) = row {
+            let buttons = &row.meta["node"]["children"];
+            assert_eq!(buttons[0]["label"], "Run /equicord-debug");
+            assert_eq!(buttons[1]["label"], "Run /equicord-plugins");
+        }
+    }
+    let click = |rig: &mut Rig, id: &str, action: &str| {
+        rig.after(
+            "equicord:extension-action",
+            &json!({
+                "slot":"message_accessory", "owner":"SupportHelper", "id":"SupportHelper",
+                "action":action, "channelId":channel, "messageId":id
+            })
+            .to_string(),
+        );
+        rig.pump();
+    };
+    click(&mut rig, "101", "debug");
+    server["roles"][0]["permissions"] = json!("2048");
+    state::ingest("GUILD_CREATE", &server.to_string());
+    click(&mut rig, "103", "plugins");
+    assert!(rest.lock().unwrap().is_empty());
+    click(&mut rig, "101", "debug");
+    click(&mut rig, "102", "plugins");
+    let mut calls = rest.lock().unwrap().clone();
+    calls.retain(|req| req["method"] != "GET" || req["path"] != "/users/@me/settings-proto/1");
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert_eq!(call["method"], "POST");
+        assert_eq!(call["path"], format!("/channels/{channel}/messages"));
+    }
+    assert!(
+        calls[0]["body"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Discord Phoenix")
+    );
+    assert!(
+        calls[1]["body"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Enabled Plugins")
+    );
+    state::reset();
 }
 
 #[test]
@@ -838,7 +923,10 @@ fn sekai_stickers_switch_poses_and_save_captioned_pngs() {
                 },
                 encodePng:async () => new Uint8Array([1,2])
             },
-            files:{...equicord.files,saveBytes:async (name,bytes) => {
+            files:{...equicord.files,async attachImage(channel,bytes) {
+                equicord.storage.set("staged",[channel,...bytes]);
+                return true;
+            },saveBytes:async (name,bytes) => {
                 equicord.storage.set("saved",[name,...bytes]);
                 return true;
             }},
@@ -853,7 +941,7 @@ fn sekai_stickers_switch_poses_and_save_captioned_pngs() {
                         opts.onAction("pose","2");
                         opts.onAction("caption","Test");
                         opts.onAction("curve");
-                        opts.onAction("save");
+                        opts.onAction(equicord.storage.get("saved") ? "attach" : "save");
                     }
                 };
             }}}
@@ -867,7 +955,10 @@ fn sekai_stickers_switch_poses_and_save_captioned_pngs() {
     );
     rig.click("chat_button", plugin, "sekai-stickers", json!({"channelId":"41"}));
     rig.pump();
+    rig.click("chat_button", plugin, "sekai-stickers", json!({"channelId":"42"}));
+    rig.pump();
     let data = rig.storage(plugin);
+    assert_eq!(data["staged"], json!(["42", 1, 2]));
     assert_eq!(data["url"], "https://st.ayaka.one/img/airi/Airi_02.png");
     assert_eq!(data["caption"], json!(["Test", 28, 0xfb8aacff_u32]));
     assert_eq!(data["frame"], json!([296, 256, 20, 3, true]));
@@ -891,24 +982,44 @@ fn remix_opens_the_selected_attachment_and_exports_the_rotated_crop() {
             r#"
         })({...equicord,
             stores:{...equicord.stores,message:() => ({attachments:["a","b"].map(id => ({
-                id,filename:id+".png",url:"https://cdn.discordapp.com/"+id+".png"
+                id,filename:id+".png",content_type:id==="a"?"video/mp4":"image/png",url:"https://cdn.discordapp.com/"+id+".png"
             }))})},
             images:{
                 decode:async () => [{width:800,height:600}],
                 text:async (width,caption) => ({width,height:60,caption}),
                 canvas:async (width,height,layers) => ({width,height,layers,data:new Uint8Array(width*height*4)}),
                 encodePng:async frame => {
-                    if (frame.width===480) equicord.storage.set("result",{height:frame.height,layers:frame.layers});
+                    if (frame.width===480) {
+                        const pixel = (x,y) => Array.from(frame.data.slice(4*(y*480+x),4*(y*480+x+1)));
+                        equicord.storage.set("result",{
+                            height:frame.height,layers:frame.layers,
+                            brush:[pixel(240,310),pixel(240,329),pixel(240,330)],
+                            filled:[pixel(96,160),pixel(95,160)],
+                            erased:pixel(240,320),
+                            arrow:[pixel(377,514),pixel(377,517)],
+                            cropped:[pixel(389,120),pixel(360,160),pixel(90,120)],
+                        });
+                    }
                     return new Uint8Array([1]);
                 }
             },
             files:{...equicord.files,saveBytes:async name => equicord.storage.set("filename",name)},
             ui:{...equicord.ui,modals:{...equicord.ui.modals,open(opts) {
-                const actions = [["rotate"],["crop","10"],["flip"],["caption","Example"],["save"]];
+                const actions = [
+                    ["tool:draw"],["image-pointer","down,0.75,0.75"],["image-pointer","up,0.75,0.75"],
+                    ["clear"],["image-pointer","down,0.75,0.25"],["image-pointer","up,0.75,0.25"],
+                    ["rotate"],["crop","10"],["flip"],["caption","Example"],
+                    ["tool:draw"],["image-pointer","down,0.5,0.5"],["image-pointer","up,0.5,0.5"],
+                    ["tool:erase"],["brush","3"],["image-pointer","down,0.5,0.5"],["image-pointer","up,0.5,0.5"],
+                    ["tool:shape"],["brush","500"],["fill"],["image-pointer","down,0.2,0.2"],["image-pointer","up,0.3,0.3"],
+                    ["brush","1"],["shape:Arrow"],["image-pointer","down,0.6,0.8"],["image-pointer","up,0.8,0.8"],
+                    ["save"],
+                ];
+                const count = actions.length;
                 return {native:true,close:opts.onClose,previewPng:() => "preview.png",update({body}) {
                     const preview = body.children[0].children[0];
                     if (preview.src !== "preview.png" || body.children.at(-1).children[0].children[0].disabled) return;
-                    if (actions.length === 5) equicord.storage.set("preview",preview);
+                    if (actions.length === count) equicord.storage.set("preview",preview);
                     const action = actions.shift();
                     if (action) Promise.resolve().then(() => opts.onAction(...action));
                 }};
@@ -921,10 +1032,20 @@ fn remix_opens_the_selected_attachment_and_exports_the_rotated_crop() {
         ]
         .concat(),
     );
-    rig.before(
-        "equicord:context-menu-patch",
-        r#"{"navId":"message","navIds":["message"],"channelId":"2","messageId":"1","attachmentId":"b","children":[]}"#,
-    );
+    let event = "equicord:context-menu-patch";
+    let mut menu = json!({
+        "navId":"message","navIds":["message"],"channelId":"2","messageId":"1","attachmentId":"a",
+        "children":[[{"native":0,"id":"copy-text","label":"Copy Text"},{"native":1,"label":"Next"}]]
+    });
+    if let Some(Verdict::Replace(rows)) = rig.before(event, &menu.to_string()) {
+        assert!(!rows.contains("vc-remix"));
+    }
+    menu["attachmentId"] = json!("b");
+    let Some(Verdict::Replace(rows)) = rig.before(event, &menu.to_string()) else {
+        panic!("missing remix action")
+    };
+    let index = rows.find("vc-remix").unwrap();
+    assert!(rows.find("Copy Text").unwrap() < index && index < rows.find("Next").unwrap());
     rig.click(
         "context_menu",
         "RemixRevived",
@@ -939,6 +1060,13 @@ fn remix_opens_the_selected_attachment_and_exports_the_rotated_crop() {
     assert_eq!(saved["filename"], "remix.png");
     let result = &saved["result"];
     assert_eq!(result["height"], 640);
+    let red = [255, 0, 0, 255];
+    let clear = [0; 4];
+    assert_eq!(result["brush"], json!([red, red, clear]));
+    assert_eq!(result["filled"], json!([red, clear]));
+    assert_eq!(result["erased"], json!(clear));
+    assert_eq!(result["arrow"], json!([red, clear]));
+    assert_eq!(result["cropped"], json!([red, clear, clear]));
     let image = &result["layers"][0];
     assert_eq!(image["rotate"], 90);
     assert_eq!(image["flipX"], true);
@@ -1816,6 +1944,58 @@ fn better_image_editor_replaces_only_unpinned_crops_of_the_same_picture() {
 }
 
 #[test]
+fn better_image_editor_skips_bad_files_and_thumbnails_before_deduplication() {
+    let mut rig = Rig::new();
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name BetterImageEditor\n"))
+        .unwrap();
+    settings_model::set("plugins.BetterImageEditor.enabled", true);
+    rig.load(
+        "BetterImageEditor",
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+        })({
+            ...equicord,
+            files: {...equicord.files, async pickJson() {
+                const picture = {
+                    id:"source", name:"Photo", kind:"AVATAR", group:"original", sig:"one", added:5,
+                    file:"data:image/jpeg;base64,AQ==", thumb:"data:image/webp;base64,Ag=="
+                };
+                return JSON.stringify({format:"BetterImageEditor", version:2, pictures:[
+                    {...picture, name:"Bad file", file:"data:image/jpeg;base64,?"},
+                    {...picture, name:"Bad thumb", thumb:"data:image/webp;base64,%%%"},
+                    picture, {...picture, name:"Duplicate"},
+                    {...picture, id:"crop", name:"Crop", sig:"two", group:"cropped", from:"source"}
+                ]});
+            }},
+            dataStore: {...equicord.dataStore, createStore() {
+                return {
+                    async get() { return []; },
+                    async set(key, value) { equicord.storage.set(key, value); },
+                    async setMany(pairs) { equicord.storage.set(pairs[0][0], pairs[0][1]); }
+                };
+            }}
+        });
+        "#,
+        ]
+        .concat(),
+    );
+    rig.ui_action("BetterImageEditor", "transfer", "import", None);
+    rig.pump();
+    let state = rig.storage("BetterImageEditor");
+    let entries = state["index"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let original = entries.iter().find(|e| e["group"] == "original").unwrap();
+    assert_eq!(original["name"], "Photo");
+    let crop = entries.iter().find(|e| e["group"] == "cropped").unwrap();
+    assert_eq!(crop["from"], "one");
+    rig.disable("BetterImageEditor");
+}
+
+#[test]
 fn icon_viewer_previews_and_copies_the_selected_icon() {
     let mut rig = Rig::new();
     let (_, code) = BUILTIN
@@ -2004,20 +2184,44 @@ fn theme_library_filters_previews_and_toggles_only_the_selected_link() {
         name,
         &[
             r#"
-        const local = {themeLinks:["keep"],enabledThemeLinks:["keep"]};
+        const local = {themeLinks:["keep"],enabledThemeLinks:["keep"],plugins:{ThemeAttributes:{enabled:false}}};
+        let token, liked = false, count = 0;
+        let prompt;
+        equicord.gateway.on("test:confirm", () => prompt.onConfirm());
         equicord.gateway.on("test:links", () => equicord.storage.set("links",local));
         const rows = Array.from({length:14},(_,i)=>({
             id:String(i+1), name:"Theme " + i, description:"Description", release_date:"2024-01-01",
             author:[{discord_name:"Creator " + i}], tags:[i === 13 ? "dark" : "light"], likes:i,
+            content:i === 0 ? "" : i === 13 ? "LyoqIEBzb3VyY2UgaHR0cHM6Ly9leGFtcGxlLmludmFsaWQvdGhlbWUgKi8=" : "YQ==",
+            requiresThemeAttributes:i === 13,
             thumbnail_url:"https://example.invalid/thumb.png"
         }));
         ((equicord,fetch) => {
         "#,
             code,
             r#"
-        })({...equicord,Settings:local,ui:{...equicord.ui,modals:{...equicord.ui.modals,
+        })({...equicord,Settings:local,native:{...equicord.native,openExternal(url){equicord.storage.set("url",url)}},
+        stores:{...equicord.stores,me:()=>({id:"42"})},
+        dataStore:{...equicord.dataStore,get:async()=>token,set:async(key,value)=>{token=value}},
+        RestAPI:{post:async({query})=>{
+            equicord.storage.set("scope",query.scope);
+            return {body:{location:query.redirect_uri+"?code=mock"}};
+        }},
+        ui:{...equicord.ui,modals:{...equicord.ui.modals,
+            confirm(options) { prompt = options; equicord.storage.set("prompt",options.confirmText); },
             open(options) { equicord.storage.set("details",options.body.text); return {}; }
-        }}},async () => ({ok:true,json:async () => rows}));
+        }}},async (url, options) => {
+            if (url.endsWith("/user/auth?code=mock")) return {ok:true,json:async()=>({token:"fixture"})};
+            if (url.endsWith("/likes/get")) return {ok:true,json:async()=>({likes:[{themeId:14,likes:liked?15:14,hasLiked:liked}]})};
+            if (url.includes("/likes/")) {
+                if (options.headers.Authorization !== "Bearer fixture" || JSON.parse(options.body).themeId !== "14") return {ok:false};
+                equicord.storage.set("vote",[url.split("/").pop(),++count]);
+                if (count === 3) return {ok:false};
+                liked = url.endsWith("/add");
+                return {ok:true};
+            }
+            return {ok:true,json:async () => rows};
+        });
         "#,
         ]
         .concat(),
@@ -2044,8 +2248,40 @@ fn theme_library_filters_previews_and_toggles_only_the_selected_link() {
     );
     rig.ui_action(name, "$tab", "info:13", None);
     assert!(rig.storage(name)["details"].as_str().unwrap().contains("Creator 13"));
+    rig.ui_action(name, "$tab", "like:13", None);
+    rig.pump();
+    assert_eq!(rig.storage(name)["prompt"], "Authorize");
+    assert!(rig.storage(name)["scope"].is_null());
+    rig.after("test:confirm", "{}");
+    rig.pump();
+    assert_eq!(rig.storage(name)["scope"], "identify connections");
+    assert!(rig.storage(name)["vote"].is_null());
+    rig.ui_action(name, "$tab", "like:13", None);
+    rig.pump();
+    assert_eq!(rig.storage(name)["vote"], json!(["add", 1]));
+    assert!(rig.render_ui(name, "$tab").unwrap().to_string().contains("Unlike (15)"));
+    rig.ui_action(name, "$tab", "like:13", None);
+    rig.pump();
+    assert_eq!(rig.storage(name)["vote"], json!(["remove", 2]));
+    rig.ui_action(name, "$tab", "like:13", None);
+    rig.pump();
+    assert_eq!(rig.storage(name)["vote"], json!(["add", 3]));
+    assert!(rig.render_ui(name, "$tab").unwrap().to_string().contains("Like (14)"));
+    rig.ui_action(name, "$tab", "source:1", None);
+    assert_eq!(rig.storage(name)["url"], "https://themes.equicord.org/api/2");
+    rig.ui_action(name, "$tab", "source:13", None);
+    assert_eq!(rig.storage(name)["url"], "https://example.invalid/theme");
+    rig.ui_action(name, "$tab", "toggle:0", None);
     rig.ui_action(name, "$tab", "toggle:13", None);
     rig.after("test:links", "{}");
+    assert_eq!(rig.storage(name)["links"]["themeLinks"], json!(["keep"]));
+    assert_eq!(rig.storage(name)["prompt"], "Enable Plugin");
+    rig.after("test:confirm", "{}");
+    rig.after("test:links", "{}");
+    assert_eq!(
+        rig.storage(name)["links"]["plugins"]["ThemeAttributes"]["enabled"],
+        true
+    );
     assert_eq!(
         rig.storage(name)["links"]["themeLinks"],
         json!(["keep", "https://themes.equicord.org/api/14"])
@@ -2516,7 +2752,7 @@ fn bundled_plugins_cache_unused_migrations_and_execute_real_ones() {
 fn a_meta_entry_keyed_by_the_plugin_code_alone_is_not_used() {
     let mut rig = Rig::new();
     rig.loaded.push("TestMeta".to_owned());
-    let code_only = fnv1a_64(FNV1A_64_OFFSET, meta_code(4).as_bytes());
+    let code_only = XxHash64::oneshot(0, meta_code(4).as_bytes());
     let mut cache = BTreeMap::from([(
         "TestMeta".to_owned(),
         MetaEntry {
@@ -2999,57 +3235,74 @@ fn bundled_plugins_load_and_start() {
 }
 
 #[test]
-fn unread_count_badge_tracks_live_messages_and_partial_acks() {
+fn unread_count_badge_tracks_cached_and_live_messages_across_servers() {
     use crate::api::state;
-    use crate::plugin_api::extensions;
     let mut rig = Rig::new();
     state::reset();
     let plugin = "UnreadCountBadge";
     let key = "plugins.UnreadCountBadge.notificationCountLimit";
-    settings_model::put(key, json!(true));
+    settings_model::set(key, true);
+    settings_model::set("plugins.UnreadCountBadge.enabled", true);
     let ready = json!({
         "user":{"id":"100"},
-        "user_guild_settings":{"entries":[{"guild_id":"10","channel_overrides":[{"channel_id":"12","muted":true}]}]},
-        "guilds":[{"id":"10","channels":[{"id":"11","guild_id":"10","name":"here","type":0},{"id":"12","guild_id":"10","name":"muted","type":0},{"id":"13","guild_id":"10","name":"chat","type":0}]}]
-    }).to_string();
+        "user_guild_settings":{"entries":[{"guild_id":"10","channel_overrides":{
+            "12":{"muted":true},"13":{"muted":true,"mute_config":{"end_time":"2020-01-01T00:00:00Z"}}
+        }}]},
+        "guilds":[{"id":"10","channels":[{"id":"11","type":0},{"id":"12","type":0},{"id":"13","type":0}],
+            "threads":[{"id":"14","type":11,"parent_id":"11","member":{"muted":true}}],
+        },{"id":"20","channels":[{"id":"21","type":0},{"id":"22","type":0}]}]
+    })
+    .to_string();
     state::ingest("READY", &ready);
-    rig.builtin(plugin);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name UnreadCountBadge\n"))
+        .unwrap();
+    rig.load(plugin, &[
+        "((equicord) => {\n",code,r#"
+        })({...equicord,
+            stores:{...equicord.stores,cachedUnreadMessages:()=>({"11":["10","11"],"12":["12"],"14":["14"],"21":["21"],"22":["22"]})},
+            native:{...equicord.native,setChannelUnread(rows,limit) {
+                equicord.storage.set("rows",rows);
+                equicord.storage.set("limit",Boolean(limit));
+            }}
+        });
+        "#,
+    ].concat());
     rig.after("READY", &ready);
-    rig.after("equicord:channel-select", r#"{"channelId":"11"}"#);
-    let node = || {
-        extensions::all_entries()
-            .into_iter()
-            .find(|entry| entry.owner == plugin)
-            .map(|entry| entry.meta["node"].clone())
-    };
-    rig.after(
-        "MESSAGE_CREATE",
-        r#"{"guild_id":"10","channel_id":"12","id":"6","author":{"id":"201"}}"#,
-    );
-    assert!(node().is_none());
+    assert_eq!(rig.storage(plugin)["rows"], json!({"11":2,"21":1,"22":1}));
+    let unmute = r#"{"id":"14","muted":false}"#;
+    state::ingest("THREAD_MEMBER_UPDATE", unmute);
+    rig.after("THREAD_MEMBER_UPDATE", unmute);
+    assert_eq!(rig.storage(plugin)["rows"]["14"], 1);
+    rig.after("MESSAGE_ACK", r#"{"channel_id":"11","message_id":"11"}"#);
+    assert!(rig.storage(plugin)["rows"].get("11").is_none());
+    rig.after("MESSAGE_ACK", r#"{"channel_id":"11","message_id":"9","manual":true}"#);
+    assert_eq!(rig.storage(plugin)["rows"]["11"], 2);
     for id in 1..=100 {
         rig.after(
             "MESSAGE_CREATE",
             &json!({"guild_id":"10","channel_id":"13","id":id.to_string(),"author":{"id":"201"}}).to_string(),
         );
     }
-    let row = node().unwrap();
-    assert_valid_ui_node(&row, plugin);
-    assert_eq!(row["children"][0]["text"], "#chat");
-    assert_eq!(row["children"][1]["text"], "+99");
+    let config = rig.storage(plugin);
+    assert_eq!(config["rows"], json!({"11":2,"13":100,"14":1,"21":1,"22":1}));
+    assert_eq!(config["limit"], true);
     rig.after("MESSAGE_ACK", r#"{"channel_id":"13","message_id":"97"}"#);
-    rig.after(
-        "MESSAGE_CREATE",
-        r#"{"guild_id":"10","channel_id":"13","id":"100","author":{"id":"201"}}"#,
-    );
-    assert_eq!(node().unwrap()["children"][1]["text"], "3");
+    for id in ["100", "90"] {
+        rig.after(
+            "MESSAGE_CREATE",
+            &json!({"guild_id":"10","channel_id":"13","id":id,"author":{"id":"201"}}).to_string(),
+        );
+    }
+    assert_eq!(rig.storage(plugin)["rows"]["13"], 3);
     rig.after("MESSAGE_DELETE_BULK", r#"{"channel_id":"13","ids":["99","100"]}"#);
-    assert_eq!(node().unwrap()["children"][1]["text"], "1");
+    assert_eq!(rig.storage(plugin)["rows"]["13"], 1);
     rig.after(
         "MESSAGE_CREATE",
         r#"{"guild_id":"10","channel_id":"13","id":"101","author":{"id":"100"}}"#,
     );
-    assert!(node().is_none());
+    assert!(rig.storage(plugin)["rows"].get("13").is_none());
     rig.disable(plugin);
     settings_model::remove(key);
     state::reset();
@@ -3094,12 +3347,104 @@ fn typing_indicator_filters_channels_and_expires_each_user() {
     let row = node().unwrap();
     assert_valid_ui_node(&row, plugin);
     assert_eq!(row["children"][0]["text"], "#chat");
-    assert_eq!(row["children"][0]["tooltip"], "A, B are typing...");
+    assert_eq!(row["children"][0]["tooltip"], "A and B are typing...");
     assert_eq!(row["children"][1]["userId"], "204");
     rig.after("MESSAGE_CREATE", r#"{"channel_id":"13","author":{"id":"204"}}"#);
     assert_eq!(node().unwrap()["children"][0]["tooltip"], "B is typing...");
     rig.engine.fire_all_timers();
     assert!(node().is_none());
+    state::reset();
+}
+
+#[test]
+fn typing_indicator_targets_sidebar_rows_and_clears_threads() {
+    use crate::api::state;
+    use crate::plugin_api::extensions;
+
+    let mut rig = Rig::new();
+    let plugin = "TypingIndicator";
+    let mode = "plugins.TypingIndicator.indicatorMode";
+    let current = "plugins.TypingIndicator.includeCurrentChannel";
+    let ready = json!({
+        "user":{"id":"100"},
+        "relationships":[{"id":"201","type":2},{"id":"202","type":0,"user_ignored":true}],
+        "user_guild_settings":[{"guild_id":"10","channel_overrides":{
+            "12":{"muted":true},"13":{"muted":true,"mute_config":{"end_time":"2020-01-01T00:00:00Z"}}
+        }}],
+        "guilds":[{"id":"10","channels":[{"id":"11","type":0},{"id":"12","type":0}],
+            "threads":[{"id":"13","type":11,"parent_id":"11"}]}],
+        "private_channels":[{"id":"14","type":1}]
+    })
+    .to_string();
+    state::ingest("READY", &ready);
+    settings_model::set("plugins.TypingIndicator.enabled", true);
+    settings_model::set(current, false);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name TypingIndicator\n"))
+        .unwrap();
+    rig.load(
+        plugin,
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+        })({...equicord,PluginManager:{...equicord.PluginManager,isPluginEnabled:()=>false},
+        native:{...equicord.native,setChannelTyping(rows) {
+            equicord.storage.set("rows", rows);
+        }}});
+        "#,
+        ]
+        .concat(),
+    );
+    rig.after("READY", &ready);
+    rig.after("equicord:channel-select", r#"{"channelId":"11"}"#);
+    let typing = |channel: &str, user: &str| {
+        json!({
+            "channel_id":channel, "user_id":user, "member":{"nick":user,"avatar":"guild_face"}
+        })
+        .to_string()
+    };
+    for (channel, user) in [
+        ("11", "203"),
+        ("12", "203"),
+        ("13", "100"),
+        ("13", "201"),
+        ("13", "202"),
+        ("14", "203"),
+    ] {
+        rig.after("TYPING_START", &typing(channel, user));
+    }
+    assert_eq!(rig.storage(plugin)["rows"], json!({}));
+    for id in ["204", "205", "206", "207"] {
+        rig.after("TYPING_START", &typing("13", id));
+    }
+    assert!(!extensions::all_entries().iter().any(|entry| entry.owner == plugin));
+    let rows = &rig.storage(plugin)["rows"];
+    assert_eq!(rows["13"]["tooltip"], "Several people are typing...");
+    assert_eq!(rows["13"]["avatars"].as_array().unwrap().len(), 3);
+    assert!(
+        rows["13"]["avatars"][0]["url"]
+            .as_str()
+            .unwrap()
+            .contains("/guilds/10/users/204/avatars/guild_face.")
+    );
+    assert_eq!(rows["13"]["dots"], true);
+    settings_model::put(mode, json!(1));
+    rig.engine.handle(Task::Setting(mode.into()));
+    assert_eq!(rig.storage(plugin)["rows"]["13"]["avatars"], json!([]));
+    settings_model::put(mode, json!(2));
+    rig.engine.handle(Task::Setting(mode.into()));
+    assert_eq!(rig.storage(plugin)["rows"]["13"]["dots"], false);
+    rig.after("THREAD_DELETE", r#"{"id":"13"}"#);
+    assert_eq!(rig.storage(plugin)["rows"], json!({}));
+    settings_model::set(current, true);
+    rig.engine.handle(Task::Setting(current.into()));
+    assert_eq!(rig.storage(plugin)["rows"]["11"]["tooltip"], "203 is typing...");
+    rig.disable(plugin);
+    assert!(rig.storage(plugin)["rows"].is_null());
+    settings_model::remove(current);
+    settings_model::remove(mode);
     state::reset();
 }
 
@@ -3150,6 +3495,41 @@ fn typing_tweaks_group_names_and_follow_the_active_composer() {
     assert!(typing_tweaks::current_state().users.is_empty());
     settings_model::remove(key);
     state::reset();
+}
+
+#[test]
+fn silent_typing_only_allows_recent_messages_in_known_channels_for_the_current_session() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::state::ingest(
+        "READY",
+        r#"{"user":{"id":"1"},"private_channels":[{"id":"77","type":1,"recipient_ids":["2"]}]}"#,
+    );
+    settings_model::put("plugins.SilentTyping.temporaryEnableThresholdDirectMessages", json!(60));
+    rig.builtin("SilentTyping");
+    for channel in ["77", "78"] {
+        rig.after(
+            "MESSAGE_CREATE",
+            &json!({"channel_id":channel,"author":{"id":"1"}}).to_string(),
+        );
+    }
+    let known = r#"{"channel_id":"77"}"#;
+    assert!(matches!(
+        rig.before("equicord:typing-before", known),
+        Some(Verdict::Replace(_))
+    ));
+    assert!(matches!(
+        rig.before("equicord:typing-before", r#"{"channel_id":"78"}"#),
+        Some(Verdict::Drop)
+    ));
+    rig.after("READY", r#"{"user":{"id":"2"}}"#);
+    assert!(matches!(
+        rig.before("equicord:typing-before", known),
+        Some(Verdict::Drop)
+    ));
+    rig.disable("SilentTyping");
+    settings_model::remove("plugins.SilentTyping.temporaryEnableThresholdDirectMessages");
+    crate::api::state::reset();
 }
 
 #[test]
@@ -4485,6 +4865,59 @@ fn clear_urls_cleans_with_cached_rules_then_fetched_ones() {
 }
 
 #[test]
+fn relationship_notifier_uses_ready_before_an_older_sync_finishes() {
+    use crate::plugin_api::notifications;
+
+    let mut rig = Rig::new();
+    notifications::clear_log();
+    rig.builtin("RelationshipNotifier");
+    rig.after(
+        "READY",
+        r#"{"user":{"id":"5"},"guilds":[{"id":"12","name":"Unavailable"}],"private_channels":[],"relationships":[]}"#,
+    );
+    rig.after("READY", r#"{"user":{"id":"4"}}"#);
+    let ready = json!({
+        "user": {"id":"5"},
+        "guilds": [{"id":"11","properties":{"name":"Current"}}, {"id":"12","unavailable":true}],
+        "merged_members": [[{"user_id":"5","roles":["60"]}]],
+        "private_channels": [{"id":"21","type":3,"recipient_ids":["31","32"]}],
+        "users": [{"id":"31","username":"Ada"},{"id":"32","username":"Bob"}],
+        "relationships": [{"id":"31","type":1},{"id":"32","type":3}]
+    });
+    rig.after("READY", &ready.to_string());
+    let saved = || crate::api::datastore::get(None, "relationship-notifier-friends-5").unwrap();
+    assert_eq!(saved(), json!({"friends":["31"],"requests":["32"]}));
+    assert_eq!(notifications::log_entries(), json!([]));
+    rig.after("RELATIONSHIP_REMOVE", r#"{"id":"31","type":1}"#);
+    for (id, body) in (1..).zip([json!({"id":"4"}), json!([]), json!([]), json!([])]) {
+        rig.engine.handle(Task::Settled {
+            plugin: "RelationshipNotifier".to_owned(),
+            id,
+            json: json!({"status":200,"headers":{},"text":body.to_string()}).to_string(),
+        });
+    }
+    rig.after(
+        "GUILD_MEMBER_UPDATE",
+        r#"{"guild_id":"11","user":{"id":"5"},"roles":[]}"#,
+    );
+    rig.after("CHANNEL_DELETE", r#"{"id":"21","type":3}"#);
+    rig.after("RELATIONSHIP_REMOVE", r#"{"id":"32","type":3}"#);
+    assert_eq!(saved(), json!({"friends":[],"requests":[]}));
+    let entries = notifications::log_entries();
+    notifications::clear_log();
+    let bodies: Vec<_> = entries.as_array().unwrap().iter().rev().map(|e| &e["body"]).collect();
+    assert_eq!(
+        bodies,
+        [
+            "Ada removed you as a friend.",
+            r#"You lost the role(s) "60" in Current"#,
+            "You were removed from the group Ada, Bob.",
+            "A friend request from Bob has been removed.",
+        ]
+    );
+}
+
+#[test]
 fn relationship_notifier_toasts_removals_offline_and_live() {
     use crate::plugin_api::notifications::{CARDS, card};
 
@@ -4738,6 +5171,7 @@ fn text_replace_applies_string_regex_scopes_and_exempt_channels() {
 
     // Outgoing myMessages + space-padded matching + regex + \n unescaping.
     assert_eq!(rig.send("brb 5k"), "be right back 5,000");
+    assert_eq!(rig.send("/path 5k"), "/path 5,000");
     assert_eq!(rig.send("allow secret"), "allow redacted");
     assert_eq!(rig.send("allow skip secret"), "allow skip secret");
     assert_eq!(rig.send("hi"), "hi"); // othersMessages rule must not touch outgoing
@@ -4811,6 +5245,26 @@ fn text_replace_applies_string_regex_scopes_and_exempt_channels() {
     assert!(tree_json.contains("Regex Replacements"));
     assert!(tree_json.contains("Export JSON"));
 
+    let plugin = "TextReplace";
+    let order = || settings_model::value("plugins.TextReplace.stringRules").unwrap();
+    let initial = order();
+    let tree = rig.render_ui(plugin, "replace").unwrap().to_string();
+    assert!(tree.contains("drag:stringRules:0"));
+    assert!(tree.contains("drop:stringRules:2"));
+    rig.ui_action(plugin, "replace", "drag:stringRules:0", Some("down,before"));
+    rig.ui_action(plugin, "replace", "drop:stringRules:2", Some("drag,after"));
+    rig.ui_action(plugin, "replace", "drop:stringRules:2", Some("up,after"));
+    assert_eq!(order()[2], initial[0]);
+    rig.ui_action(plugin, "replace", "search:stringRules", Some("brb"));
+    let filtered = rig.render_ui(plugin, "replace").unwrap().to_string();
+    assert!(!filtered.contains("drag:stringRules:"));
+    rig.ui_action(plugin, "replace", "drag:stringRules:2", Some("down,before"));
+    rig.ui_action(plugin, "replace", "drop:stringRules:0", Some("up,before"));
+    assert_eq!(order()[2], initial[0]);
+    rig.ui_action(plugin, "replace", "search:stringRules", Some(""));
+    rig.ui_action(plugin, "replace", "drag:stringRules:2", Some("down,before"));
+    rig.ui_action(plugin, "replace", "drop:stringRules:0", Some("up,before"));
+    assert_eq!(order(), initial);
     rig.disable("TextReplace");
     assert_eq!(content(), "hi again");
     gateway::disable_local();
@@ -5237,7 +5691,16 @@ fn no_blocked_messages_filters_blocked_ignored_replies_and_overrides() {
         ),
         Some(Verdict::Pass)
     ));
-    // AutoMod message (type 24) bypasses filtering
+    let bot = r#"{"id":"bot","author":{"id":"400","bot":true},"messageReference":{"message_id":"m3"}}"#;
+    let interaction = r#"{"author":{"id":"400"},"interaction":{"user":{"id":"300"}}}"#;
+    for message in [bot, interaction] {
+        assert!(matches!(rig.before("MESSAGE_CREATE", message), Some(Verdict::Drop)));
+    }
+    settings_model::put("plugins.NoBlockedMessages.overrideUsers", json!("300, 400"));
+    for message in [bot, interaction] {
+        assert!(matches!(rig.before("MESSAGE_CREATE", message), Some(Verdict::Pass)));
+    }
+    settings_model::put("plugins.NoBlockedMessages.overrideUsers", json!("300"));
     assert!(matches!(
         rig.before(
             "MESSAGE_CREATE",
@@ -5276,6 +5739,8 @@ fn no_blocked_messages_filters_blocked_ignored_replies_and_overrides() {
         "referenced_message":{"author":{"id":"500"},"embeds":[{"title":"Spoiler"}]}
     })
     .to_string();
+    let unknown = r#"{"id":"309","author":{"id":"400"},"referenced_message":{"content":"spoiler"}}"#;
+    assert!(matches!(rig.before("MESSAGE_CREATE", unknown), Some(Verdict::Drop)));
     assert!(matches!(rig.before("MESSAGE_CREATE", &reply), Some(Verdict::Drop)));
     crate::api::state::ingest(
         "MESSAGE_CREATE",
@@ -5307,75 +5772,86 @@ fn split_large_messages_keeps_emoji_whole_and_restores_failed_parts() {
         .unwrap();
     settings_model::set("plugins.SplitLargeMessages.enabled", true);
     settings_model::put("plugins.SplitLargeMessages.splitMode", json!("characters"));
-    rig.load(plugin,&["((equicord)=>{\n",code,r#"
+    rig.load(
+        plugin,
+        &[
+            "((equicord)=>{\n",
+            code,
+            r#"
         })({...equicord,
-            stores:{...equicord.stores,activeChannelId:()=>"1",me:()=>({premium_type:0})},
-            composer:{getDraft:()=>equicord.storage.get("restored")||"",insertText:text=>equicord.storage.set("restored",text)},
-            native:{...equicord.native,copyToClipboard:text=>equicord.storage.set("copied",text)},
-            RestAPI:{...equicord.RestAPI,post:async()=>{throw new Error("offline")}},
+            stores:{...equicord.stores,channel:id=>({id}),activeChannelId:()=>"1",me:()=>({premium_type:0})},
+            composer:{insertText:text=>equicord.storage.set("restored",text)},
+            native:{...equicord.native,insertText:()=>{},copyToClipboard:text=>equicord.storage.set("copied",text)},
+            RestAPI:{...equicord.RestAPI,post:async({body})=>{
+                if (equicord.storage.get("first")) throw new Error("offline");
+                equicord.storage.set("first",body.content);
+            }},
         });
-    "#].concat());
+    "#,
+        ]
+        .concat(),
+    );
     let prefix = "x".repeat(1999);
     let suffix = format!("🌿{}", "y".repeat(2090));
-    assert_eq!(rig.send(&format!("{prefix}{suffix}")), prefix);
+    let message = json!({"channelId":"1", "content":format!("{prefix}{suffix}")});
+    assert!(matches!(
+        rig.before("equicord:send", &message.to_string()),
+        Some(Verdict::Drop)
+    ));
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["first"], prefix);
+    assert!(rig.storage(plugin)["restored"].is_null());
     rig.engine.fire_all_timers();
     rig.pump();
     assert_eq!(rig.storage(plugin)["restored"], suffix);
-    let second = format!("{prefix}🌿another");
-    assert_eq!(rig.send(&second), prefix);
-    rig.engine.fire_all_timers();
+    let second = json!({"channelId":"2", "content":format!("{prefix}🌿another")});
+    assert!(matches!(
+        rig.before("equicord:send", &second.to_string()),
+        Some(Verdict::Drop)
+    ));
     rig.pump();
     assert_eq!(rig.storage(plugin)["restored"], suffix);
-    assert_eq!(rig.storage(plugin)["copied"], "🌿another");
-    assert_eq!(rig.send(&format!("{prefix}z   ")), format!("{prefix}z"));
-    rig.engine.fire_all_timers();
-    rig.pump();
-    assert_eq!(rig.storage(plugin)["copied"], "🌿another");
+    assert_eq!(rig.storage(plugin)["copied"], second["content"]);
     settings_model::write_quiet("plugins.SplitLargeMessages.splitMode", None);
 }
 
 #[test]
 fn split_large_messages_splits_on_boundaries_and_respects_slowmode() {
+    use crate::api::state;
+
     let mut rig = Rig::new();
     let rest = rig.record_rest();
     settings_model::put("plugins.SplitLargeMessages.splitMode", json!("newlines"));
     settings_model::set("plugins.SplitLargeMessages.splitInSlowmode", false);
+    state::reset();
+    state::ingest("CHANNEL_CREATE", r#"{"id":"1","type":1}"#);
+    state::ingest("CHANNEL_CREATE", r#"{"id":"2","rate_limit_per_user":10}"#);
     rig.builtin("SplitLargeMessages");
-    rig.after(
-        "READY",
-        &json!({
-            "user": { "id": "100", "premium_type": 0 },
-            "guilds": [{ "channels": [{ "id": "slow", "rate_limit_per_user": 10 }] }]
-        })
-        .to_string(),
-    );
 
-    // Short message passes unchanged and fires no REST calls
     assert_eq!(rig.send("hello"), "hello");
+    let content = format!("/{}\n{}", "a".repeat(1499), "b".repeat(800));
+    for channel in ["2", "3"] {
+        let payload = json!({"channelId":channel, "content":content}).to_string();
+        assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)));
+    }
     assert!(rest.lock().unwrap().is_empty());
 
-    // Oversized message splits on newline boundary: chunk 1 goes inline, chunk 2+ via RestAPI.post
-    let part2 = "b".repeat(800);
-    let long_msg = format!("{}\n{}", "a".repeat(1500), part2);
-    let first_chunk = rig.send(&long_msg);
-    assert_eq!(first_chunk.len(), 1501);
-    assert!(first_chunk.ends_with('\n'));
+    state::ingest("USER_UPDATE", r#"{"id":"100","premium_type":2}"#);
+    assert_eq!(rig.send(&content), content);
+    state::ingest("USER_UPDATE", r#"{"id":"100","premium_type":0}"#);
+    let payload = json!({"channelId":"1", "content":content}).to_string();
+    assert!(matches!(rig.before("equicord:send", &payload), Some(Verdict::Drop)));
+    rig.pump();
+    assert_eq!(rest.lock().unwrap().len(), 1);
     rig.engine.fire_all_timers();
     rig.pump();
     let calls = rest.lock().unwrap().clone();
-    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["method"], "POST");
     assert_eq!(calls[0]["path"], "/channels/1/messages");
-    assert_eq!(calls[0]["body"]["content"], part2);
-
-    // Slowmode channel cancels when splitInSlowmode is false
-    let slow_payload =
-        json!({ "channelId": "slow", "content": "x".repeat(2500), "nonce": "9", "flags": 0 }).to_string();
-    assert!(matches!(
-        rig.before("equicord:send", &slow_payload),
-        Some(Verdict::Drop)
-    ));
-
+    assert_eq!(calls[0]["body"]["content"], &content[..1501]);
+    assert_eq!(calls[1]["body"]["content"], &content[1501..]);
+    state::reset();
     plugins::unregister("SplitLargeMessages");
 }
 
@@ -5454,7 +5930,7 @@ fn new_guild_settings_applies_once_per_joined_folder_member() {
         "user":{"id":"123"},
         "guilds":[{"id":"9001","features":["COMMUNITY"]},{"id":"9002"},{"id":"9003"}],
         "user_guild_settings":[{"guild_id":"9001","flags":8224}],
-        "user_settings":{"guild_folders":[{"id":42,"guild_ids":["9001","9002","9001","9004"]},{"guild_ids":["9003"]}]}
+        "user_settings":{"guild_folders":[{"id":-1,"guild_ids":["9001","9002","9001","9004"]},{"guild_ids":["9003"]}]}
     });
     user_settings::ingest("READY", &ready);
     state::ingest("READY", &ready.to_string());
@@ -5476,21 +5952,27 @@ fn new_guild_settings_applies_once_per_joined_folder_member() {
         .concat(),
     );
     let action = "vc-newguildsettings-apply-folder";
-    for guild in ["9003", "9001"] {
-        let menu = json!({"navId":"guild-context","navIds":["guild-context"],"guildId":guild,"children":[[]]});
-        let result = rig.before("equicord:context-menu-patch", &menu.to_string());
-        assert_eq!(
-            matches!(result, Some(Verdict::Replace(ref rows)) if rows.contains(action)),
-            guild == "9001"
-        );
+    let folder = u64::MAX.to_string();
+    for (id, shown) in [("404", false), (folder.as_str(), true)] {
+        let menu = json!({"navId":"folder-context","folderId":id,"rows":[
+            {"owner":name,"target":"folder-context","id":action}
+        ],"answers":{}});
+        let Some(Verdict::Replace(rows)) = rig.before(crate::plugin_api::context_menu::OPEN_EVENT, &menu.to_string())
+        else {
+            panic!()
+        };
+        let rows: Value = serde_json::from_str(&rows).unwrap();
+        assert_eq!(rows["answers"][name][action].is_object(), shown);
     }
-    rig.click(
-        "context_menu",
-        name,
-        action,
-        json!({"target":"guild-context","guildId":"9001"}),
-    );
-    rig.pump();
+    for id in ["42", folder.as_str()] {
+        rig.click(
+            "context_menu",
+            name,
+            action,
+            json!({"target":"folder-context","folderId":id}),
+        );
+        rig.pump();
+    }
     // Reading a setting with no proto from READY also fetches it once.
     let calls: Vec<_> = rest
         .lock()
@@ -5693,10 +6175,14 @@ fn toast_notifications_read_both_guild_settings_formats() {
         ("a", json!([{"guild_id":"a","message_notifications":0}])),
         ("b", json!({"entries":[{"guild_id":"b","message_notifications":0}]})),
     ] {
-        rig.after(
-            "READY",
-            &json!({"user":{"id":"848339671629299742"},"user_guild_settings":settings}).to_string(),
-        );
+        let ready = json!({
+            "user":{"id":"848339671629299742"},
+            "guilds":[{"id":guild,"channels":[{"id":guild,"type":0}]}],
+            "user_guild_settings":settings
+        })
+        .to_string();
+        crate::api::state::ingest("READY", &ready);
+        rig.after("READY", &ready);
         rig.after(
             "MESSAGE_CREATE",
             &json!({"guild_id":guild,"channel_id":guild,"author":{"id":"1","username":"nobody"},"content":guild})
@@ -5708,6 +6194,112 @@ fn toast_notifications_read_both_guild_settings_formats() {
         card::drain().into_iter().map(|card| card.body).collect::<Vec<_>>(),
         ["a", "b"]
     );
+}
+
+#[test]
+fn toast_notifications_use_current_channels_and_only_literal_mentions() {
+    use crate::api::state;
+    use crate::plugin_api::notifications::{CARDS, card};
+    use std::sync::atomic::Ordering;
+
+    let mut rig = Rig::new();
+    let ready = json!({
+        "user":{"id":"100"},
+        "guilds":[{"id":"10","channels":[{"id":"11","type":0,"parent_id":"12"}],
+            "threads":[{"id":"13","type":11,"name":"topic"}]}],
+        "user_guild_settings":[
+            {"guild_id":"10","message_notifications":0,"channel_overrides":{
+                "12":{"muted":true},"13":{"message_notifications":1}
+            }},
+            {"guild_id":null,"channel_overrides":{"14":{"muted":true}}}
+        ]
+    })
+    .to_string();
+    state::ingest("READY", &ready);
+    rig.builtin("ToastNotifications");
+    CARDS.store(true, Ordering::Relaxed);
+    state::ingest("CHANNEL_UPDATE", r#"{"id":"11","name":"renamed"}"#);
+    state::ingest(
+        "READY_SUPPLEMENTAL",
+        r#"{"lazy_private_channels":[{"id":"14","type":1}]}"#,
+    );
+    let message = |channel: &str, content: &str| {
+        json!({
+            "channel_id":channel,"author":{"id":"200","username":"alice"},
+            "content":content,"mentions":[{"id":"100","username":"me"}]
+        })
+        .to_string()
+    };
+    for (channel, content) in [
+        ("15", "unknown"),
+        ("11", "muted category"),
+        ("14", "muted DM"),
+        ("13", "reply"),
+        ("13", "<@!100>"),
+        ("13", "<@100>"),
+    ] {
+        rig.after("MESSAGE_CREATE", &message(channel, content));
+    }
+    state::ingest("CHANNEL_UPDATE", r#"{"id":"11","parent_id":null}"#);
+    rig.after("MESSAGE_CREATE", &message("11", "moved"));
+    rig.after(
+        "USER_GUILD_SETTINGS_UPDATE",
+        r#"{"guild_id":null,"channel_overrides":[]}"#,
+    );
+    rig.after("MESSAGE_CREATE", &message("14", "unmuted"));
+    CARDS.store(false, Ordering::Relaxed);
+    assert_eq!(
+        card::drain().into_iter().map(|c| (c.title, c.body)).collect::<Vec<_>>(),
+        [
+            ("#topic".to_owned(), "alice: @me".to_owned()),
+            ("#renamed".to_owned(), "alice: moved".to_owned()),
+            ("alice".to_owned(), "unmuted".to_owned()),
+        ]
+    );
+    state::reset();
+}
+
+#[test]
+fn toast_clicks_ignore_deleted_channels_and_account_switches() {
+    use crate::api::state;
+    use crate::plugin_api::notifications::{CARDS, card};
+    use std::sync::atomic::Ordering;
+
+    let mut rig = Rig::new();
+    static JUMPS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+    plugins::natives::register("openChannel", |args| {
+        JUMPS.lock().unwrap().push(args.clone());
+        Ok(json!(true))
+    });
+    let mut ready = json!({
+        "user":{"id":"100"},
+        "guilds":[{"id":"10","channels":[{"id":"11","type":0},{"id":"12","type":0}]}],
+        "user_guild_settings":[{"guild_id":"10","message_notifications":0}]
+    });
+    state::ingest("READY", &ready.to_string());
+    rig.builtin("ToastNotifications");
+    CARDS.store(true, Ordering::Relaxed);
+    for channel in ["11", "12", "12"] {
+        rig.after(
+            "MESSAGE_CREATE",
+            &json!({
+                "channel_id":channel,"guild_id":"10","author":{"id":"200","username":"alice"},"content":"hi"
+            })
+            .to_string(),
+        );
+    }
+    CARDS.store(false, Ordering::Relaxed);
+    let cards = card::drain();
+    assert_eq!(cards.len(), 3);
+    state::ingest("CHANNEL_DELETE", r#"{"id":"11","guild_id":"10"}"#);
+    for notification in &cards[..2] {
+        rig.after(card::CLICK_EVENT, &json!({"id":notification.id}).to_string());
+    }
+    ready["user"]["id"] = json!("300");
+    state::ingest("READY", &ready.to_string());
+    rig.after(card::CLICK_EVENT, &json!({"id":cards[2].id}).to_string());
+    assert_eq!(*JUMPS.lock().unwrap(), [json!(["12", "10"])]);
+    state::reset();
 }
 
 #[test]
@@ -5763,16 +6355,15 @@ fn partial_guild_updates_keep_mutes_and_notification_levels() {
         let mut rig = Rig::new();
         rig.builtin(plugin);
         CARDS.store(true, Ordering::Relaxed);
-        rig.after(
-            "READY",
-            &json!({
-                "user":{"id":"848339671629299742"},
-                "guilds":[{"id":"10","channels":[{"id":"11","type":0},{"id":"12","type":0}]}],
-                "user_guild_settings":[{"guild_id":"10","muted":true,"message_notifications":0,
-                    "channel_overrides":[{"channel_id":"12","muted":true}]}]
-            })
-            .to_string(),
-        );
+        let ready = json!({
+            "user":{"id":"848339671629299742"},
+            "guilds":[{"id":"10","channels":[{"id":"11","type":0},{"id":"12","type":0}]}],
+            "user_guild_settings":[{"guild_id":"10","muted":true,"message_notifications":0,
+                "channel_overrides":[{"channel_id":"12","muted":true}]}]
+        })
+        .to_string();
+        crate::api::state::ingest("READY", &ready);
+        rig.after("READY", &ready);
         for (update, content) in [
             (json!({"guild_id":"10","flags":32}), "muted"),
             (json!({"guild_id":"10","muted":false}), "unmuted"),
@@ -5979,10 +6570,9 @@ fn ping_notifications_bypass_status_and_toast_notifications_route_toasts() {
     // ToastNotifications (DM + example button)
     crate::plugin_api::notifications::CARDS.store(true, std::sync::atomic::Ordering::Relaxed);
     rig.builtin("ToastNotifications");
-    rig.after(
-        "READY",
-        r#"{"user":{"id":"100"},"private_channels":[{"id":"dm2","type":1}]}"#,
-    );
+    let ready = r#"{"user":{"id":"100"},"private_channels":[{"id":"dm2","type":1}]}"#;
+    crate::api::state::ingest("READY", ready);
+    rig.after("READY", ready);
     rig.after(
         "MESSAGE_CREATE",
         r#"{"id":"m4","channel_id":"dm2","author":{"id":"300","username":"bob"},"content":"hello"}"#,
@@ -6016,7 +6606,9 @@ fn desktop_message_notifications_fall_back_to_cards_and_skip_muted_dms() {
     settings_model::set("plugins.ToastNotifications.useDesktopSettings", true);
     settings_model::put("notifications.useNative", json!("always"));
     rig.builtin("ToastNotifications");
-    rig.after("READY", r#"{"user":{"id":"848339671629299742"}}"#);
+    let ready = r#"{"user":{"id":"848339671629299742"},"private_channels":[{"id":"dm","type":1}]}"#;
+    crate::api::state::ingest("READY", ready);
+    rig.after("READY", ready);
     CARDS.store(true, Ordering::Relaxed);
     let message = r#"{"channel_id":"dm","author":{"id":"1","username":"nobody"},"content":"hello"}"#;
     rig.after("MESSAGE_CREATE", message);
@@ -6542,6 +7134,7 @@ fn sticker_paste_previews_and_removes_only_the_selected_channels_sticker() {
     let event = "equicord:rest-before";
     select(&mut rig, "1");
     assert!(matches!(rig.before(event, pick), Some(Verdict::Drop)));
+    assert!(matches!(rig.before(event, pick), Some(Verdict::Drop)));
     assert!(preview());
     select(&mut rig, "2");
     assert!(!preview());
@@ -6588,9 +7181,12 @@ fn sticker_blocker_targets_the_selected_sticker_and_restores_history() {
             .collect::<Vec<_>>()
     };
     assert_eq!(visible(), ["888", "999"]);
-    let lottie = json!({"navId":"message","navIds":["message"],"channelId":"22","messageId":"55","stickerId":"999","children":[]});
-    if let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &lottie.to_string()) {
-        assert!(!rows.contains("add-sticker-block"), "{rows}");
+    for target in [Value::Null, json!("999"), json!("123")] {
+        let menu = json!({"navId":"message","navIds":["message"],"channelId":"22","messageId":"55","stickerId":target,"children":[]});
+        if let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu.to_string()) {
+            assert!(!rows.contains("add-sticker-block"), "{rows}");
+            assert!(!rows.contains("sticker-blocker"), "{rows}");
+        }
     }
     for (id, label) in [("888", "Block Sticker"), ("777", "Unblock Sticker")] {
         let menu = json!({"navId":"message","navIds":["message"],"channelId":"22","messageId":"55","stickerId":id,"children":[]});
@@ -6896,13 +7492,11 @@ fn sticker_blocker_at_someone_sed_enhanced_and_message_burst() {
 fn gateway_before_ready_stays_under_budget_with_all_plugins_enabled() {
     let mut rig = Rig::new();
     let _rest = rig.record_rest();
-    let mut names = Vec::new();
     for (_, code) in BUILTIN {
         let source = parse(code, false).unwrap();
-        let name = source.name.clone();
-        settings_model::set(&format!("plugins.{name}.enabled"), true);
+        settings_model::set(&format!("plugins.{}.enabled", source.name), true);
+        rig.loaded.push(source.name.clone());
         rig.engine.load(source);
-        names.push(name);
     }
 
     // Build a realistic ~1 MB READY payload (80 guilds, channels, members, presences, voice states, users).
@@ -6949,12 +7543,13 @@ fn gateway_before_ready_stays_under_budget_with_all_plugins_enabled() {
     eprintln!(
         "READY benchmark: payload={} KB, plugins={}, elapsed={} ms",
         huge_ready.len() / 1024,
-        names.len(),
+        rig.loaded.len(),
         elapsed.as_millis()
     );
 
+    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
     let Some(Verdict::Replace(out)) = verdict else {
-        panic!("expected rewritten READY payload, elapsed={elapsed:?}");
+        panic!("expected rewritten READY payload, elapsed={elapsed:?}, {log}");
     };
     let parsed: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(parsed["user"]["premium_type"], 2);
@@ -6962,14 +7557,11 @@ fn gateway_before_ready_stays_under_budget_with_all_plugins_enabled() {
     assert_eq!(parsed["guilds"][0]["voice_states"][0]["self_video"], false);
     assert_eq!(parsed["guilds"][0]["presences"][0]["activities"][0]["state"], "Artist");
 
-    // Guard against hitting the 100ms BEFORE_LIMIT in release builds (debug builds are slower, so warn if > 80ms).
-    let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
+    assert!(elapsed < before_limit("READY"), "{elapsed:?}");
     assert!(
         !log.contains("took too long"),
         "plugin timed out on large READY:\n{log}"
     );
-
-    rig.loaded = names;
 }
 
 #[test]
@@ -7011,10 +7603,53 @@ fn on_before_rest_request_hooks_mutate_and_cancel_requests() {
 }
 
 #[test]
-fn no_reply_mention_and_invite_defaults_mutate_rest_requests() {
+fn no_reply_mention_keeps_manual_overrides_and_shows_dm_controls() {
+    use crate::api::state;
+
+    let mut rig = Rig::new();
+    state::reset();
+    state::ingest(
+        "READY",
+        r#"{"user":{"id":"100"},"private_channels":[{"id":"10","type":1},{"id":"11","type":3}]}"#,
+    );
+    rig.builtin("NoReplyMention");
+    let toggle = |rig: &mut Rig, channel: &str, author: &str, show: bool| {
+        let reply = json!({
+            "channelId": channel, "messageId": "99", "authorId": author, "shiftKey": false, "showMentionToggle": show
+        });
+        let Some(Verdict::Replace(out)) = rig.before("equicord:pending-reply", &reply.to_string()) else {
+            panic!("missing reply defaults");
+        };
+        serde_json::from_str::<Value>(&out).unwrap()["showMentionToggle"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(toggle(&mut rig, "10", "200", false));
+    assert!(toggle(&mut rig, "11", "200", false));
+    assert!(!toggle(&mut rig, "10", "100", false));
+    assert!(!toggle(&mut rig, "12", "200", false));
+    settings_model::set("plugins.NoReplyMention.dmMentionToggle", false);
+    assert!(!toggle(&mut rig, "11", "200", false));
+    assert!(toggle(&mut rig, "10", "200", true));
+    for ping in [true, false] {
+        let request = json!({
+            "method":"POST", "url":"/channels/10/messages",
+            "body":{"message_reference":{"message_id":"99"},"allowed_mentions":{"replied_user":ping}}
+        });
+        assert!(matches!(
+            rig.before("equicord:rest-before", &request.to_string()),
+            Some(Verdict::Pass)
+        ));
+    }
+    settings_model::set("plugins.NoReplyMention.dmMentionToggle", true);
+    rig.disable("NoReplyMention");
+    state::reset();
+}
+
+#[test]
+fn no_reply_mention_sets_pending_defaults() {
     let mut rig = Rig::new();
 
-    // NoReplyMention
     settings_model::put("plugins.NoReplyMention.userList", json!("200"));
     settings_model::put("plugins.NoReplyMention.roleList", json!("900"));
     settings_model::put("plugins.NoReplyMention.shouldPingListed", json!(true));
@@ -7031,85 +7666,62 @@ fn no_reply_mention_and_invite_defaults_mutate_rest_requests() {
     rig.after("MESSAGE_CREATE", r#"{"id":"m2","guild_id":"g1","author":{"id":"300"}}"#);
     rig.after("MESSAGE_CREATE", r#"{"id":"m3","guild_id":"g1","author":{"id":"400"}}"#);
 
-    let reply_to = |rig: &mut Rig, msg_id: &str| -> Value {
-        let req = json!({
-            "method": "POST",
-            "url": "/channels/10/messages",
-            "body": { "content": "yo", "message_reference": { "message_id": msg_id } }
-        })
-        .to_string();
-        let Some(Verdict::Replace(out)) = rig.before("equicord:rest-before", &req) else {
-            panic!("expected NoReplyMention to set allowed_mentions for {msg_id}");
+    let reply_to = |rig: &mut Rig, msg_id: &str, shift: bool| -> Value {
+        let author = match msg_id {
+            "m1" => "200",
+            "m2" => "300",
+            "m3" => "400",
+            "m4" => "500",
+            "m5" => "600",
+            "m7" => "1",
+            _ => unreachable!(),
         };
-        serde_json::from_str(&out).unwrap()
+        let reply = json!({
+            "channelId": "10", "messageId": msg_id, "authorId": author, "shiftKey": shift, "showMentionToggle": true
+        });
+        let Some(Verdict::Replace(out)) = rig.before("equicord:pending-reply", &reply.to_string()) else {
+            panic!("missing reply settings for {msg_id}");
+        };
+        let mut value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["showMentionToggle"], true);
+        value["shouldMention"].take()
     };
 
-    // Listed user (200) -> pinged; listed role (300) -> pinged; unlisted (400) -> NOT pinged
-    assert_eq!(
-        reply_to(&mut rig, "m1")["body"]["allowed_mentions"]["replied_user"],
-        true
-    );
-    assert_eq!(
-        reply_to(&mut rig, "m2")["body"]["allowed_mentions"]["replied_user"],
-        true
-    );
-    assert_eq!(
-        reply_to(&mut rig, "m3")["body"]["allowed_mentions"]["replied_user"],
-        false
-    );
+    assert_eq!(reply_to(&mut rig, "m1", false), true);
+    assert_eq!(reply_to(&mut rig, "m2", false), true);
+    assert_eq!(reply_to(&mut rig, "m3", false), false);
+    assert_eq!(reply_to(&mut rig, "m1", true), false);
+    assert_eq!(reply_to(&mut rig, "m3", true), false);
+    settings_model::set("plugins.NoReplyMention.inverseShiftReply", true);
+    assert_eq!(reply_to(&mut rig, "m1", true), false);
+    assert_eq!(reply_to(&mut rig, "m3", true), true);
+    settings_model::set("plugins.NoReplyMention.inverseShiftReply", false);
 
     rig.after("MESSAGE_CREATE", r#"{"id":"m4","guild_id":"g1","author":{"id":"500"}}"#);
-    assert_eq!(
-        reply_to(&mut rig, "m4")["body"]["allowed_mentions"]["replied_user"],
-        true
-    );
+    assert_eq!(reply_to(&mut rig, "m4", false), true);
     rig.after("MESSAGE_UPDATE", r#"{"id":"m4","member":{"roles":[]}}"#);
-    assert_eq!(
-        reply_to(&mut rig, "m4")["body"]["allowed_mentions"]["replied_user"],
-        false
-    );
+    assert_eq!(reply_to(&mut rig, "m4", false), false);
     crate::api::state::ingest(
         "MESSAGE_CREATE",
         r#"{"channel_id":"10","id":"m5","guild_id":"g1","author":{"id":"600"},"member":{"roles":["900"]}}"#,
     );
-    assert_eq!(
-        reply_to(&mut rig, "m5")["body"]["allowed_mentions"]["replied_user"],
-        true
-    );
+    assert_eq!(reply_to(&mut rig, "m5", false), true);
     rig.after("GUILD_MEMBER_REMOVE", r#"{"guild_id":"g1","user":{"id":"600"}}"#);
-    assert_eq!(
-        reply_to(&mut rig, "m5")["body"]["allowed_mentions"]["replied_user"],
-        false
-    );
+    assert_eq!(reply_to(&mut rig, "m5", false), false);
 
     rig.after(
         "MESSAGE_CREATE",
         r#"{"id":"m6","guild_id":"g1","author":{"id":"400"},"referenced_message":{"id":"m7","author":{"id":"1"},"member":{"roles":["900"]}}}"#,
     );
-    assert_eq!(
-        reply_to(&mut rig, "m7")["body"]["allowed_mentions"]["replied_user"],
-        true
-    );
+    assert_eq!(reply_to(&mut rig, "m7", false), true);
     rig.after("GUILD_ROLE_DELETE", r#"{"guild_id":"g1","role_id":"900"}"#);
-    assert_eq!(
-        reply_to(&mut rig, "m7")["body"]["allowed_mentions"]["replied_user"],
-        false
-    );
-    assert_eq!(
-        reply_to(&mut rig, "m2")["body"]["allowed_mentions"]["replied_user"],
-        false
-    );
+    assert_eq!(reply_to(&mut rig, "m7", false), false);
+    assert_eq!(reply_to(&mut rig, "m2", false), false);
 
     // Flip mode to "Do not ping listed"
     settings_model::put("plugins.NoReplyMention.shouldPingListed", json!(false));
-    assert_eq!(
-        reply_to(&mut rig, "m1")["body"]["allowed_mentions"]["replied_user"],
-        false
-    );
-    assert_eq!(
-        reply_to(&mut rig, "m3")["body"]["allowed_mentions"]["replied_user"],
-        true
-    );
+    assert_eq!(reply_to(&mut rig, "m1", false), false);
+    assert_eq!(reply_to(&mut rig, "m3", false), true);
 
     settings_model::put(
         "plugins.NoReplyMention.userList",
@@ -7121,8 +7733,11 @@ fn no_reply_mention_and_invite_defaults_mutate_rest_requests() {
     );
     settings_model::put("plugins.NoReplyMention.shouldPingListed", json!(true));
     plugins::unregister("NoReplyMention");
+}
 
-    // InviteDefaults
+#[test]
+fn invite_defaults_edits_requests() {
+    let mut rig = Rig::new();
     settings_model::put("plugins.InviteDefaults.inviteDuration", json!(3600));
     settings_model::put("plugins.InviteDefaults.maxUses", json!(5));
     settings_model::set("plugins.InviteDefaults.temporaryMembership", true);
@@ -7622,7 +8237,10 @@ fn better_sessions_dismisses_new_without_saving_a_discarded_name() {
                 stores: { ...equicord.stores, me: () => ({ id: "100" }) },
                 dataStore: {
                     ...equicord.dataStore,
-                    get: async () => ({ first: { name: "Desk", isNew: true } }),
+                    get: async () => ({
+                        first: { name: "Desk", isNew: true },
+                        second: { name: "Travel", isNew: false }
+                    }),
                     set: async (key, value) => equicord.storage.set(key, value)
                 },
                 RestAPI: { get: async () => ({ ok: true, body: { user_sessions: [
@@ -7645,6 +8263,10 @@ fn better_sessions_dismisses_new_without_saving_a_discarded_name() {
         .concat(),
     );
     rig.pump();
+    assert_eq!(
+        rig.storage(NAME)["BetterSessions_savedSessions_100"]["second"]["name"],
+        "Travel"
+    );
     for (index, title, saved) in [(1, "Desk* · NEW", "Desk"), (2, "Desk*", "Work")] {
         rig.ui_action(NAME, "", "devices", None);
         rig.pump();
@@ -7652,6 +8274,7 @@ fn better_sessions_dismisses_new_without_saving_a_discarded_name() {
         let row = &data[format!("row{index}")];
         assert_eq!(row["text"], title, "{data}");
         assert_eq!(row["tooltip"], "Linux · Firefox");
+        assert!(data["BetterSessions_savedSessions_100"].get("second").is_none());
         assert_eq!(
             data["BetterSessions_savedSessions_100"]["first"],
             json!({"name":saved,"isNew":false})
@@ -7795,6 +8418,42 @@ fn scheduled_messages_better_sessions_and_status_while_active_drive_rest_and_tim
 }
 
 #[test]
+fn clean_channel_name_cleans_named_group_dms_at_startup_and_forgets_cleared_names() {
+    let mut rig = Rig::new();
+    settings_model::put("plugins.CleanChannelName.ignoredChannels", json!("333"));
+    rig.builtin("CleanChannelName");
+    for (event, key, id) in [
+        ("READY", "private_channels", "111"),
+        ("READY_SUPPLEMENTAL", "lazy_private_channels", "222"),
+    ] {
+        let data = json!({ (key): [
+            {"id":id,"type":3,"name":"🔥│hangout"},
+            {"id":"333","type":3,"name":"🌙│keep"},
+            {"id":"444","type":1,"name":null}
+        ] });
+        let Some(Verdict::Replace(raw)) = rig.before(event, &data.to_string()) else {
+            panic!("missing clean group name on {event}");
+        };
+        let result: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result[key][0]["name"], "hangout");
+        assert_eq!(result[key][1], data[key][1]);
+        assert_eq!(result[key][2], data[key][2]);
+    }
+    let event = "equicord:channel-settings-name";
+    for id in ["111", "222"] {
+        let request = json!({"channelId":id,"name":"hangout"}).to_string();
+        let Some(Verdict::Replace(raw)) = rig.before(event, &request) else {
+            panic!("missing original group name");
+        };
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["name"], "🔥│hangout");
+        rig.before("CHANNEL_UPDATE", &json!({"id":id,"name":null}).to_string());
+        assert!(matches!(rig.before(event, &request), Some(Verdict::Pass)));
+    }
+    settings_model::remove("plugins.CleanChannelName.ignoredChannels");
+    rig.disable("CleanChannelName");
+}
+
+#[test]
 fn clean_channel_name_restores_only_the_matching_editor_copy() {
     let mut rig = Rig::new();
     let event = "equicord:channel-settings-name";
@@ -7931,118 +8590,77 @@ fn clean_channel_name_one_ping_per_dm_and_voice_join_messages() {
     settings_model::put("plugins.CleanChannelName.ignoredChannels", json!(""));
     plugins::unregister("CleanChannelName");
 
-    // OnePingPerDM
     rig.builtin("OnePingPerDM");
-    rig.after(
-        "READY",
-        r#"{"user":{"id":"100"},"private_channels":[{"id":"dm1","type":1}]}"#,
-    );
-    let dm_msg = |id: &str| {
-        json!({ "id": id, "channel_id": "dm1", "author": { "id": "200" }, "content": "hey", "flags": 0 }).to_string()
+    let ready =
+        r#"{"user":{"id":"848339671629299742","username":"thororen"},"private_channels":[{"id":"999","type":1}]}"#;
+    rig.after("READY", ready);
+    let ping = |rig: &mut Rig, channel: &str, id: &str, extra: Value| {
+        let mut message = json!({"id":id,"channel_id":channel,"author":{"id":"1","username":"nobody"},"flags":0});
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert!(matches!(
+            rig.before("MESSAGE_CREATE", &message.to_string()),
+            Some(Verdict::Pass)
+        ));
+        let data = json!({"channelId":channel,"messageId":id}).to_string();
+        match rig.before("equicord:notification-sound", &data) {
+            Some(Verdict::Pass) => None,
+            Some(Verdict::Replace(raw)) => {
+                Some(serde_json::from_str::<Value>(&raw).unwrap()["play"].as_bool().unwrap())
+            }
+            _ => panic!("unexpected notification sound verdict"),
+        }
     };
-    // 1st unread DM passes normally
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &dm_msg("m1")),
-        Some(Verdict::Pass)
-    ));
-    // 2nd unread DM gets SILENT_FLAG (4096)
-    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &dm_msg("m2")) else {
-        panic!("expected OnePingPerDM silent flag");
-    };
-    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["flags"], 4096);
-    // MESSAGE_ACK resets unread state -> next DM passes normally again
-    rig.after("MESSAGE_ACK", r#"{"channel_id":"dm1"}"#);
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &dm_msg("m3")),
-        Some(Verdict::Pass)
-    ));
-    // Another repeat gets silenced, then REST ack resets it
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &dm_msg("m4")),
-        Some(Verdict::Replace(_))
-    ));
-    let ack = json!({ "method": "POST", "url": "/channels/dm1/messages/m4/ack", "body": {} }).to_string();
-    let _ = rig.before("equicord:rest-before", &ack);
-    // Numeric channel IDs match REST ack regex; verify numeric channel too
-    rig.after("CHANNEL_CREATE", r#"{"id":"999","type":1}"#);
-    let num_dm = |id: &str| {
-        json!({ "id": id, "channel_id": "999", "author": { "id": "200" }, "content": "hi", "flags": 0 }).to_string()
-    };
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("10")),
-        Some(Verdict::Pass)
-    ));
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("11")),
-        Some(Verdict::Replace(_))
-    ));
-    let num_ack = json!({ "method": "POST", "url": "/channels/999/messages/11/ack", "body": {} }).to_string();
-    let _ = rig.before("equicord:rest-before", &num_ack);
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("12")),
-        Some(Verdict::Pass)
-    ));
-    let ready = r#"{"user":{"id":"100"},"private_channels":[{"id":"999","type":1,"last_message_id":"15"}],"read_state":{"entries":[{"id":"999","last_message_id":"12"},{"id":"888","last_message_id":"17"}]}}"#;
+    assert_eq!(ping(&mut rig, "999", "10", json!({})), None);
+    assert_eq!(ping(&mut rig, "999", "11", json!({})), Some(false));
+    let ack = json!({"method":"POST","url":"/channels/999/messages/11/ack","body":{}}).to_string();
+    rig.before("equicord:rest-before", &ack);
+    assert_eq!(ping(&mut rig, "999", "12", json!({})), None);
+    let ready = r#"{"user":{"id":"848339671629299742","username":"thororen"},"private_channels":[{"id":"999","type":1,"last_message_id":"15"}],"read_state":{"entries":[{"id":"999","last_message_id":"12"},{"id":"888","last_message_id":"17"}]}}"#;
     crate::api::state::ingest("READY", ready);
     rig.after("READY", ready);
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("16")),
-        Some(Verdict::Replace(_))
-    ));
+    assert_eq!(ping(&mut rig, "999", "16", json!({})), Some(false));
     let more = r#"{"lazy_private_channels":[{"id":"888","type":3,"last_message_id":"18"}]}"#;
     crate::api::state::ingest("READY_SUPPLEMENTAL", more);
     rig.after("READY_SUPPLEMENTAL", more);
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("19").replace("999", "888")),
-        Some(Verdict::Replace(_))
-    ));
+    assert_eq!(ping(&mut rig, "888", "19", json!({})), Some(false));
     rig.after("MESSAGE_ACK", r#"{"channel_id":"999"}"#);
     settings_model::put("plugins.OnePingPerDM.allowEveryone", json!(true));
-    assert!(matches!(
-        rig.before(
-            "MESSAGE_CREATE",
-            r#"{"id":"20","channel_id":"999","author":{"id":"200"},"mention_everyone":true}"#
-        ),
-        Some(Verdict::Pass)
-    ));
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("21")),
-        Some(Verdict::Replace(_))
-    ));
+    assert_eq!(ping(&mut rig, "999", "20", json!({"mention_everyone":true})), None);
+    assert_eq!(ping(&mut rig, "999", "21", json!({})), Some(false));
     settings_model::remove("plugins.OnePingPerDM.allowEveryone");
     rig.after("MESSAGE_ACK", r#"{"channel_id":"999","message_id":"20"}"#);
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("22")),
-        Some(Verdict::Replace(_))
-    ));
+    assert_eq!(ping(&mut rig, "999", "22", json!({})), Some(false));
     rig.after(
         "MESSAGE_ACK",
         r#"{"channel_id":"999","message_id":"22","read_state_type":1}"#,
     );
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("23")),
-        Some(Verdict::Replace(_))
-    ));
+    assert_eq!(ping(&mut rig, "999", "23", json!({})), Some(false));
     let old_ack = json!({"method":"POST","url":"/channels/999/messages/22/ack","body":{}}).to_string();
     rig.before("equicord:rest-before", &old_ack);
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("24")),
-        Some(Verdict::Replace(_))
-    ));
+    assert_eq!(ping(&mut rig, "999", "24", json!({})), Some(false));
     let bulk = json!({"method":"POST","url":"/read-states/ack-bulk","body":{"read_states":[
         {"channel_id":"999","message_id":"24","read_state_type":0},
         {"channel_id":"888","message_id":"18","read_state_type":0}
     ]}})
     .to_string();
     rig.before("equicord:rest-before", &bulk);
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("25")),
-        Some(Verdict::Pass)
-    ));
-    assert!(matches!(
-        rig.before("MESSAGE_CREATE", &num_dm("26").replace("999", "888")),
-        Some(Verdict::Replace(_))
-    ));
+    assert_eq!(ping(&mut rig, "999", "25", json!({})), None);
+    assert_eq!(ping(&mut rig, "888", "26", json!({})), Some(false));
+    settings_model::put("plugins.OnePingPerDM.alwaysPlaySound", json!(true));
+    settings_model::put("plugins.OnePingPerDM.allowMentions", json!(true));
+    assert_eq!(
+        ping(&mut rig, "999", "27", json!({"mentions":[{"id":"848339671629299742"}]})),
+        Some(true)
+    );
+    assert_eq!(ping(&mut rig, "999", "28", json!({})), Some(false));
+    rig.after("MESSAGE_ACK", r#"{"channel_id":"999","message_id":"28"}"#);
+    assert_eq!(ping(&mut rig, "999", "29", json!({})), Some(true));
+    assert_eq!(ping(&mut rig, "999", "30", json!({"flags":4096})), None);
+    settings_model::remove("plugins.OnePingPerDM.allowMentions");
+    settings_model::remove("plugins.OnePingPerDM.alwaysPlaySound");
     plugins::unregister("OnePingPerDM");
 
     // VoiceJoinMessages
@@ -8603,6 +9221,7 @@ fn vc_narrator_groups_installed_voices_and_warns_when_english_is_missing() {
     rig.after("equicord:speech-voices", r#"{"voices":[]}"#);
     let empty = rig.render_ui(plugin, "voice").unwrap();
     assert_eq!(empty["children"][1]["text"], "No speech voices installed.");
+    assert!(!rig.render_ui(plugin, "").unwrap().to_string().contains("sample:join"));
     let voices: Vec<_> = (0..21)
         .map(|n| json!({"name":format!("Voice {n}"),"language":if n == 0 {"fr-FR"} else {"de-DE"}}))
         .collect();
@@ -8616,6 +9235,7 @@ fn vc_narrator_groups_installed_voices_and_warns_when_english_is_missing() {
     let selected = rig.render_ui(plugin, "voice").unwrap();
     assert_eq!(selected["children"][3]["options"].as_array().unwrap().len(), 2);
     assert_eq!(selected["children"][3]["value"], "Voice 0");
+    assert!(!rig.render_ui(plugin, "").unwrap().to_string().contains("sample:join"));
     rig.after(
         "equicord:speech-voices",
         r#"{"voices":[{"name":"English","language":"en-US"}]}"#,
@@ -8623,6 +9243,10 @@ fn vc_narrator_groups_installed_voices_and_warns_when_english_is_missing() {
     let single = rig.render_ui(plugin, "voice").unwrap();
     assert_eq!(single["children"][1]["type"], "select");
     assert_eq!(single["children"][1]["options"][1]["value"], "English");
+    assert_eq!(settings_model::value("plugins.VcNarrator.voice"), Some(json!("")));
+    let about = rig.render_ui(plugin, "").unwrap();
+    assert_eq!(about["children"][3]["children"].as_array().unwrap().len(), 7);
+    assert_eq!(about["children"][3]["children"][0]["action"], "sample:join");
     settings_model::remove("plugins.VcNarrator.voice");
 }
 
@@ -8935,7 +9559,7 @@ fn whos_watching_ignores_other_streams_in_the_user_area() {
     let panel = || {
         all_entries()
             .into_iter()
-            .find(|e| e.owner == plugin && e.slot == "header_bar")
+            .find(|e| e.owner == plugin && e.slot == "user_area")
             .map(|e| e.meta)
     };
     rig.after(
@@ -8948,10 +9572,20 @@ fn whos_watching_ignores_other_streams_in_the_user_area() {
         r#"{"stream_key":"guild:g1:v:100","viewer_ids":["200","300","100","200"]}"#,
     );
     assert_eq!(panel().unwrap()["tooltip"], "Spectators (2)\nalice\n+1");
-    rig.click("header_bar", plugin, plugin, json!({}));
-    let node = panel().unwrap()["popout"].clone();
+    let friend = r#"{"id":"200","type":1,"nickname":"Al"}"#;
+    state::ingest("RELATIONSHIP_UPDATE", friend);
+    rig.after("RELATIONSHIP_UPDATE", friend);
+    assert_eq!(panel().unwrap()["tooltip"], "Spectators (2)\nAl\n+1");
+    rig.click("user_area", plugin, "stream-viewers", json!({}));
+    let node = crate::components::plugin_modal::OPENED
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
     assert_valid_ui_node(&node, plugin);
     assert_eq!(node["children"][1]["action"], "200");
+    assert_eq!(node["children"][2]["text"], "+1");
     rig.after("STREAM_UPDATE", r#"{"stream_key":"guild:g1:v:100","viewer_ids":[]}"#);
     assert_eq!(panel().unwrap()["tooltip"], "No spectators");
     rig.after("STREAM_DELETE", r#"{"stream_key":"guild:g1:v:100"}"#);
@@ -8962,6 +9596,8 @@ fn whos_watching_ignores_other_streams_in_the_user_area() {
 
 #[test]
 fn who_reacted_renders_profiles_and_caches_history() {
+    use crate::plugin_api::{extensions, message_accessories as accessories};
+
     let mut rig = Rig::new();
     crate::api::state::reset();
     let plugin = "WhoReacted";
@@ -8987,24 +9623,32 @@ fn who_reacted_renders_profiles_and_caches_history() {
         ]
         .concat(),
     );
-    let message = json!({"reactions":[{"emoji":{"name":"party","id":"345"},"count":2}]});
-    let node = rig.message_accessory(plugin, 71, 72, message.clone());
-    assert_valid_ui_node(&node, plugin);
-    let row = &node["children"][0]["children"];
-    assert_eq!(row[1]["action"], "77");
-    assert_eq!(row[1]["children"][0]["name"], "reactor");
-    assert_eq!(row[2]["text"], "+1");
+    let message = json!({"channel_id":"71","id":"72","reactions":[{"emoji":{"name":"party","id":"345"},"count":2}]});
+    crate::api::state::ingest("MESSAGE_CREATE", &message.to_string());
+    for _ in 0..2 {
+        let entries = extensions::visible_for_slot(accessories::ACCESSORY);
+        accessories::resolve(71, 72, entries, || None);
+        rig.pump();
+        let stack = accessories::reaction_stack(71, 72, "345", false).unwrap();
+        let node = &stack.meta["node"];
+        assert_valid_ui_node(node, plugin);
+        let row = &node["children"];
+        let avatar = &row[0]["children"][0];
+        assert_eq!(avatar["action"], "user:77");
+        assert_eq!(avatar["children"][0]["name"], "reactor");
+        assert_eq!(row[1]["children"][0]["text"], "+1");
+        accessories::invalidate_slot(accessories::ACCESSORY, 71, 72);
+    }
     assert_eq!(
         rig.storage(plugin)["request"]["url"],
         "/channels/71/messages/72/reactions/party%3A345"
     );
     rig.after(
         "equicord:extension-action",
-        &json!({"slot":"message_accessory","owner":plugin,"id":plugin,"action":"77","messageId":"72","channelId":"71"})
+        &json!({"slot":"message_accessory","owner":plugin,"id":plugin,"action":"user:77","messageId":"72","channelId":"71"})
             .to_string(),
     );
     assert_eq!(rig.storage(plugin)["profile"], "77");
-    rig.message_accessory(plugin, 71, 72, message);
     assert_eq!(rig.storage(plugin)["calls"], 1);
     rig.disable(plugin);
     crate::api::state::reset();
@@ -9042,6 +9686,10 @@ fn voice_message_transcriber_confirms_downloads_and_ignores_unrelated_results() 
         })({
             ...equicord,
             native: {
+                voiceModelCache(action) {
+                    if (action === "clear") equicord.storage.set("deletedModels", true);
+                    return equicord.storage.get("deletedModels") ? 0 : 1572864;
+                },
                 transcribeVoiceMessage(request) {
                     if (!request.download) return { file: "ggml-base.bin", bytes: 147951465 };
                     equicord.storage.set("request", request);
@@ -9069,7 +9717,8 @@ fn voice_message_transcriber_confirms_downloads_and_ignores_unrelated_results() 
     rig.click(POPOVER, plugin, plugin, click.clone());
     assert!(rig.storage(plugin)["asked"].as_str().unwrap().contains("ggml-base.bin"));
     assert!(rig.storage(plugin)["request"].is_null());
-    rig.click(POPOVER, plugin, plugin, click);
+    rig.after("equicord:transcribe-voice", &click.to_string());
+    rig.pump();
     let request = rig.storage(plugin)["request"].clone();
     assert_eq!(request["url"], url);
     assert_eq!(request["download"], "ggml-base.bin");
@@ -9077,11 +9726,37 @@ fn voice_message_transcriber_confirms_downloads_and_ignores_unrelated_results() 
     assert_eq!(request["language"], "es");
     rig.after("equicord:voice-transcript", r#"{"id":"other","text":"unrelated"}"#);
     assert!(rig.storage(plugin)["whisperCache"].is_null());
+    let progress = json!({"id":request["id"],"status":"Processing Audio..."});
+    rig.after("equicord:voice-transcript", &progress.to_string());
+    let node = rig.message_accessory(plugin, channel, message, data.clone());
+    assert_eq!(node["children"][0]["children"][0]["text"], "Processing Audio...");
+    let failed = json!({"id":request["id"],"error":"Could not decode audio"});
+    rig.after("equicord:voice-transcript", &failed.to_string());
+    let node = rig.message_accessory(plugin, channel, message, data.clone());
+    assert_eq!(node["children"][1]["text"], "Could not decode audio");
+    assert_eq!(node["children"][2]["action"], "retry");
+    let retry = json!({
+        "slot":"message_accessory","owner":plugin,"id":plugin,"action":"retry",
+        "messageId":message.to_string(),"channelId":channel.to_string()
+    });
+    rig.after("equicord:extension-action", &retry.to_string());
+    rig.pump();
+    let stale = json!({"id":request["id"],"text":"Outdated"});
+    rig.after("equicord:voice-transcript", &stale.to_string());
+    assert!(rig.storage(plugin)["whisperCache"].is_null());
+    let request = rig.storage(plugin)["request"].clone();
+    assert_ne!(request["id"], stale["id"]);
     let event = json!({"id":request["id"],"text":"Blue umbrella"});
     rig.after("equicord:voice-transcript", &event.to_string());
     let node = rig.message_accessory(plugin, channel, message, data);
-    assert_eq!(node["children"][0]["text"], "Blue umbrella");
+    assert_eq!(node["children"][1]["text"], "Blue umbrella");
+    let button = rig.render_ui(plugin, "deleteModalFiles").unwrap();
+    assert_eq!(button["label"], "Delete all cached files (1.50 MB)");
+    assert_eq!(button["disabled"], false);
     rig.ui_action(plugin, "deleteModalFiles", "clear", None);
+    assert_eq!(rig.render_ui(plugin, "deleteModalFiles").unwrap()["disabled"], true);
+    assert_ne!(rig.storage(plugin)["whisperCache"], json!({}));
+    rig.ui_action(plugin, "clearTranscripts", "clear", None);
     rig.after("equicord:voice-transcript", &event.to_string());
     assert_eq!(rig.storage(plugin)["whisperCache"], json!({}));
     for key in ["embed", "translate", "language"] {
@@ -9105,16 +9780,21 @@ fn voice_message_transcriber_shows_full_cached_history_and_clears_it() {
     settings_model::set("plugins.VoiceMessageTranscriber.embed", true);
     settings_model::set("plugins.VoiceMessageTranscriber.maintainHorizontal", true);
     rig.builtin(plugin);
-    let node = rig.message_accessory(
-        plugin,
-        234567890123456789,
-        123456789012345678,
-        json!({"flags":8192,"attachments":[{"url":"https://example.org/audio.ogg","content_type":"audio/ogg"}]}),
+    let data = json!({
+        "channel_id":"234567890123456789", "id":"123456789012345678", "flags":8192,
+        "attachments":[{"url":"https://example.org/audio.ogg","content_type":"audio/ogg"}]
+    });
+    crate::api::state::ingest("MESSAGE_CREATE", &data.to_string());
+    rig.after(
+        "equicord:transcribe-voice",
+        r#"{"channelId":"234567890123456789","messageId":"123456789012345678"}"#,
     );
+    rig.pump();
+    let node = rig.message_accessory(plugin, 234567890123456789, 123456789012345678, data);
     assert_valid_ui_node(&node, plugin);
     assert_eq!(node["width"], 300);
-    assert_eq!(node["children"][0]["text"], text);
-    rig.ui_action(plugin, "deleteModalFiles", "clear", None);
+    assert_eq!(node["children"][1]["text"], text);
+    rig.ui_action(plugin, "clearTranscripts", "clear", None);
     assert_eq!(rig.storage(plugin)["whisperCache"], json!({}));
     settings_model::remove("plugins.VoiceMessageTranscriber.embed");
     settings_model::remove("plugins.VoiceMessageTranscriber.maintainHorizontal");
@@ -9123,8 +9803,7 @@ fn voice_message_transcriber_shows_full_cached_history_and_clears_it() {
 
 #[test]
 fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
-    use crate::plugin_api::extensions::{all_entries, visible_for_slot};
-    use crate::plugin_api::message_accessories::{POPOVER, resolve_nodes};
+    use crate::plugin_api::extensions::all_entries;
     let mut rig = Rig::new();
     crate::api::state::reset();
     let plugin = "VoiceMessagesInBackground";
@@ -9139,7 +9818,8 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
             "((equicord)=>{\n",
             code,
             r#"
-        })({...equicord, native:{...equicord.native,showToast:()=>{}},audio:{...equicord.audio,createAudioPlayer:()=>({
+        })({...equicord, native:{...equicord.native,openChannel:id=>equicord.storage.set("origin",id)},audio:{...equicord.audio,createAudioPlayer:(src,opts)=>({
+            mute(){equicord.storage.set("muted",true)},unmute(){equicord.storage.set("muted",false)},
             play(){equicord.storage.set("paused",false)},pause(){equicord.storage.set("paused",true)},
             duration:Promise.resolve(15),time:Promise.resolve(3),
             seek(time){equicord.storage.set("position",time)},
@@ -9150,34 +9830,45 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
         ]
         .concat(),
     );
-    let channel = 234567890123456789;
-    let id = 123456789012345678;
+    let channel = 234567890123456789u64;
+    let id = 123456789012345678u64;
     let message = json!({"channel_id":channel.to_string(),"id":id.to_string(),"flags":8192,"author":{"id":"100"},"attachments":[{"url":"https://example.org/test.ogg","duration_secs":10}]});
     crate::api::state::ingest("MESSAGE_CREATE", &message.to_string());
-    resolve_nodes(POPOVER, channel, id, visible_for_slot(POPOVER));
+    let playback = json!({"channelId":channel.to_string(),"messageId":id.to_string(),"playing":true,"position":3.5});
+    rig.after("equicord:voice-playback", &playback.to_string());
     rig.pump();
-    rig.click(
-        "message_popover",
-        plugin,
-        plugin,
-        json!({"channelId":channel.to_string(),"messageId":id.to_string()}),
-    );
+    assert_eq!(rig.storage(plugin)["muted"], true);
+    assert_eq!(rig.storage(plugin)["position"], 3.5);
     let panel = || {
         all_entries()
             .into_iter()
-            .find(|e| e.owner == plugin && e.slot == "header_bar")
-            .map(|e| e.meta["popout"].clone())
+            .find(|e| e.owner == plugin && e.slot == "header_bar" && e.meta["visible"] == true)
+            .map(|e| e.meta["node"].clone())
     };
+    assert!(panel().is_none());
+    rig.after("equicord:channel-select", r#"{"channelId":"1"}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["muted"], false);
+    assert_eq!(rig.storage(plugin)["paused"], false);
     let node = panel().unwrap();
     assert_valid_ui_node(&node, plugin);
-    assert_eq!(node["children"][2]["markers"], json!([0, 15]));
-    rig.click("header_bar", plugin, plugin, json!({"action":"toggle"}));
+    assert_eq!(node["children"][4]["children"][0]["markers"], json!([0, 15]));
+    let click = |rig: &mut Rig, action: &str, value: &str| {
+        rig.after(
+            "equicord:extension-action",
+            &json!({"slot":"header_bar","owner":plugin,"id":plugin,"action":action,"value":value}).to_string(),
+        );
+        rig.pump();
+    };
+    click(&mut rig, "origin", "");
+    assert_eq!(rig.storage(plugin)["origin"], channel.to_string());
+    click(&mut rig, "toggle", "");
     assert_eq!(rig.storage(plugin)["paused"], true);
-    rig.click("header_bar", plugin, plugin, json!({"action":"seek","value":"9.5"}));
+    click(&mut rig, "seek", "9.5");
     assert_eq!(rig.storage(plugin)["position"], 9.5);
-    rig.click("header_bar", plugin, plugin, json!({"action":"speed"}));
+    click(&mut rig, "speed", "");
     assert_eq!(rig.storage(plugin)["speed"], 1.25);
-    rig.click("header_bar", plugin, plugin, json!({"action":"stop"}));
+    click(&mut rig, "stop", "");
     assert!(panel().is_none());
     assert_eq!(rig.storage(plugin)["deleted"], true);
     crate::api::state::reset();
@@ -9185,7 +9876,10 @@ fn background_voice_player_seeks_changes_speed_and_releases_the_player() {
 
 #[test]
 fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
+    use crate::plugin_api::audio_player::{Op, take_ops};
+
     let mut rig = Rig::new();
+    take_ops();
     let plugin = "VoiceMessages";
     settings_model::set("plugins.VoiceMessages.enabled", true);
     let (_, code) = BUILTIN
@@ -9199,7 +9893,7 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
         return {...equicord,
             native:{...equicord.native,readClipboard:()=>"",showToast:message=>store.set("toast",message)},
             stores:{...equicord.stores,activeChannelId:()=>channel,me:()=>({id:"10"}),channel:()=>({type:1})},
-            files:{...equicord.files,pickFiles:async()=>{
+            files:{...equicord.files,pickFiles:async options=>{
                 const bytes = new Uint8Array(76);
                 const view = new DataView(bytes.buffer);
                 bytes.set(new TextEncoder().encode("OggS"));
@@ -9209,6 +9903,10 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
                 bytes.set(new TextEncoder().encode("OggS"),47);
                 bytes[52]=4; bytes[73]=1; bytes[74]=step===1?10:1;
                 view.setUint32(53,72312,true);
+                if (step===4) return [{
+                    name:"sample.wav",bytes:new Uint8Array(15),audio:options.audio && {duration:2.75,waveform:"AH7/AA=="},
+                    preview:callbacks=>equicord.audio.createAudioPlayer("blob:preview",callbacks,"UklGRg=="),
+                }];
                 return [{name:"sample.ogg",bytes}];
             }},
             RestAPI:{post:async({url,body})=>{
@@ -9225,9 +9923,14 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
                 Promise.resolve().then(async()=>{
                     await options.onAction("choose");
                     if(step===2) channel="45";
+                    if(step===4) {
+                        await options.onAction("preview");
+                        await options.onAction("seek:0.5");
+                        await options.onAction("preview");
+                    }
                     await options.onAction("send");
                 });
-                return {native:true,update:next=>store.set("view",next),close:options.onClose};
+                return {native:true,update:next=>{if(next.body)store.set("view",next.body);},close:options.onClose};
             }}}
         };
     })(),async(url,options)=>{
@@ -9258,7 +9961,48 @@ fn voice_messages_validate_files_and_only_upload_to_the_confirmed_channel() {
     assert_eq!(body["flags"], 8192);
     assert_eq!(body["content"], "");
     assert_eq!(body["attachments"][0]["duration_secs"], 1.5);
+    assert_eq!(body["attachments"][0]["waveform"], "AAAAAAAAAAAA");
     assert_eq!(body["attachments"][0]["uploaded_filename"], "uploaded");
+    assert_eq!(body["channel_id"], "44");
+    assert!(body["nonce"].as_str().unwrap().parse::<u64>().is_ok());
+    rig.builtin("SilentMessageToggle");
+    settings_model::set("plugins.SilentMessageToggle.enabled", true);
+    settings_model::set("plugins.SilentMessageToggle.silent", true);
+    settings_model::set("plugins.SilentMessageToggle.autoDisable", true);
+    settings_model::set("uiElements.chatBarButtons.SilentMessageToggle.enabled", true);
+    rig.click(
+        "context_menu",
+        plugin,
+        "vc-send-vmsg",
+        json!({"target":"channel-attach","channelId":"44"}),
+    );
+    let data = rig.storage(plugin);
+    assert_eq!(data["put"], json!(["PUT", 15]));
+    assert_eq!(data["view"]["children"][1]["children"][2]["action"], "seek:0.5");
+    assert_eq!(data["result"]["body"]["flags"], 12288);
+    assert_eq!(
+        settings_model::value("plugins.SilentMessageToggle.silent"),
+        Some(json!(false))
+    );
+    let attachment = &data["result"]["body"]["attachments"][0];
+    assert_eq!(attachment["waveform"], "AH7/AA==");
+    assert_eq!(attachment["duration_secs"], 2.75);
+    rig.pump();
+    assert_eq!(
+        take_ops().into_iter().map(|(_, _, op)| op).collect::<Vec<_>>(),
+        [
+            Op::Preview("UklGRg==".into()),
+            Op::Play { looping: false },
+            Op::Seek(1.375),
+            Op::Pause,
+            Op::Delete
+        ]
+    );
+    settings_model::remove("plugins.SilentMessageToggle.enabled");
+    settings_model::remove("plugins.SilentMessageToggle.silent");
+    settings_model::remove("plugins.SilentMessageToggle.autoDisable");
+    settings_model::remove("uiElements.chatBarButtons.SilentMessageToggle.enabled");
+    plugins::unregister("SilentMessageToggle");
 }
 
 #[test]
@@ -10018,7 +10762,6 @@ fn invisible_chat_fake_nitro_message_link_embeds_valid_user_valid_reply_and_show
     rig.builtin("MessageLinkEmbeds");
     rig.builtin("ValidUser");
     rig.builtin("ValidReply");
-    // 1st message triggers prefetches; pump resolves them; 2nd message gets hydrated immediately
     let linked_msg = json!({
         "id": "100000000000000100",
         "channel_id": "100000000000000010",
@@ -10030,6 +10773,17 @@ fn invisible_chat_fake_nitro_message_link_embeds_valid_user_valid_reply_and_show
     })
     .to_string();
     let _ = rig.before("MESSAGE_CREATE", &linked_msg);
+    rig.message_accessory(
+        "ValidUser",
+        100000000000000010,
+        100000000000000100,
+        serde_json::from_str(&linked_msg).unwrap(),
+    );
+    rig.after("equicord:mention-hover", r#"{"userId":"777777777777777777"}"#);
+    rig.before(
+        "MESSAGE_CREATE",
+        r#"{"id":"100000000000000099","channel_id":"100000000000000010","content":"original linked msg"}"#,
+    );
     rig.pump();
     let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &linked_msg) else {
         panic!("expected hydrated user mention and reply");
@@ -10066,6 +10820,80 @@ fn invisible_chat_fake_nitro_message_link_embeds_valid_user_valid_reply_and_show
         "Johnny [John] (@jdoe)"
     );
     plugins::unregister("ShowMeYourName");
+}
+
+#[test]
+fn show_me_your_name_updates_open_messages_and_sidebar_rows_on_nickname_changes() {
+    use crate::api::state;
+    let mut rig = Rig::new();
+    state::reset();
+    let plugin = "ShowMeYourName";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ShowMeYourName\n"))
+        .unwrap();
+    settings_model::set("plugins.ShowMeYourName.enabled", true);
+    rig.load(
+        plugin,
+        &[
+            "((equicord)=>{\n",
+            code,
+            r#"
+        })({...equicord,stores:{...equicord.stores,activeChannelId:()=>"22"},
+            native:{...equicord.native,streamerMode:()=>!!equicord.storage.get("streamer")},
+            ui:{...equicord.ui,modals:{...equicord.ui.modals,open(opts){
+                Promise.resolve().then(()=>{
+                    if(opts.title.startsWith("Add")) {
+                        opts.onAction("set-nickname","  Ace  ");
+                        opts.onAction("save");
+                    } else opts.onAction("reset");
+                });
+                return {close(){},update(){}};
+            }}}
+        });
+        equicord.gateway.on("TEST_STREAMER",({enabled})=>equicord.storage.set("streamer",enabled));
+    "#,
+        ]
+        .concat(),
+    );
+    let member = json!({"user":{"id":"11","username":"ali","global_name":"Alice"},"nick":"Al"});
+    let msg = json!({"id":"441","channel_id":"22","author":member["user"],"member":{"nick":"Al"}});
+    state::ingest("MESSAGE_CREATE", &msg.to_string());
+    rig.after("equicord:messages-loaded", r#"{"channelId":"22"}"#);
+    let menu = json!({"navId":"user-context","navIds":["user-context"],"userId":"11","children":[]});
+    for expected in ["Ace", "Al"] {
+        rig.before("equicord:context-menu-patch", &menu.to_string());
+        rig.click(
+            "context_menu",
+            plugin,
+            "smyn-custom-nickname",
+            json!({"target":"user-context","userId":"11"}),
+        );
+        rig.pump();
+        assert_eq!(
+            state::query("message", "22", "441")["member"]["nick"],
+            format!("{expected} [Alice] (@ali)")
+        );
+        let list = json!({"ops":[{"item":{"member":member}},{"items":[{"group":{"id":"online"}},{"member":member}]}]});
+        let result = rig.before("GUILD_MEMBER_LIST_UPDATE", &list.to_string());
+        if expected == "Al" {
+            assert!(!matches!(result, Some(Verdict::Replace(_))));
+            break;
+        }
+        let Some(Verdict::Replace(rows)) = result else {
+            panic!("missing sidebar names");
+        };
+        let data: Value = serde_json::from_str(&rows).unwrap();
+        assert_eq!(data["ops"][0]["item"]["member"]["nick"], "Ace");
+        assert_eq!(data["ops"][1]["items"][1]["member"]["nick"], "Ace");
+        assert_eq!(data["ops"][1]["items"][0]["group"]["id"], "online");
+    }
+    for (enabled, expected) in [(true, "A..."), (false, "Al [Alice] (@ali)")] {
+        rig.after("TEST_STREAMER", &json!({"enabled":enabled}).to_string());
+        rig.after("equicord:streamer-mode", &json!({"enabled":enabled}).to_string());
+        assert_eq!(state::query("message", "22", "441")["member"]["nick"], expected);
+    }
+    state::reset();
 }
 
 #[test]
@@ -10202,13 +11030,17 @@ fn valid_user_resolves_one_mention_across_history_and_skips_edited_messages() {
     let mut rig = Rig::new();
     state::reset();
     let plugin = "ValidUser";
+    plugins::natives::register("cacheMentionUser", state::cache_mention_user);
+    state::ingest("USER_UPDATE", r#"{"id":"100000000000000001","username":"me"}"#);
     let channel = 100000000000000010;
     let id = 100000000000000101;
     let user = "777777777777777773";
     crate::api::rest::set_test_mock(Some(|request: &Value| {
         assert_eq!(request["path"], "/users/777777777777777773");
         CALLS.fetch_add(1, Ordering::Relaxed);
-        let text = json!({"id":"777777777777777773","username":"resolved"}).to_string();
+        let text = json!({"id":"777777777777777773","username":"resolved","public_flags":65,
+            "banner":"banner","accent_color":1234,"premium_type":2})
+        .to_string();
         Ok(crate::api::rest::Response {
             status: 200,
             headers: Default::default(),
@@ -10218,6 +11050,11 @@ fn valid_user_resolves_one_mention_across_history_and_skips_edited_messages() {
     }));
     rig.builtin(plugin);
     let message = json!({"content":format!("<@{user}> <@!{user}>"),"mentions":[{"id":user}]});
+    for event in ["MESSAGE_CREATE", "MESSAGE_UPDATE"] {
+        rig.before(event, &message.to_string());
+        rig.pump();
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    }
     for parent in [id, id + 1] {
         let node = rig.message_accessory(plugin, channel, parent, message.clone());
         assert_valid_ui_node(&node, plugin);
@@ -10232,15 +11069,92 @@ fn valid_user_resolves_one_mention_across_history_and_skips_edited_messages() {
     rig.after("equicord:mention-hover", &json!({"userId":user}).to_string());
     rig.pump();
     assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(state::current_user_id().as_deref(), Some("100000000000000001"));
+    let resolved = state::query("user", user, "");
+    assert_eq!(resolved["username"], "resolved");
+    let profile = state::query("profile", user, "");
+    assert_eq!(profile["user_profile"]["banner"], "banner");
+    assert_eq!(profile["user_profile"]["accent_color"], 1234);
+    assert_eq!(profile["premium_type"], 2);
+    assert_eq!(profile["badges"][0]["id"], "staff");
+    assert_eq!(profile["badges"][1]["id"], "hypesquad_house_1");
+    assert_eq!(profile["badges"][2]["id"], "premium");
     assert_eq!(
         state::query("message", &channel.to_string(), &id.to_string())["mentions"],
-        json!([{"id":user,"username":"resolved"}])
+        json!([resolved])
     );
     assert_eq!(
         state::query("message", &channel.to_string(), &(id + 1).to_string())["mentions"],
         json!([])
     );
+    state::ingest("READY", r#"{"user":{"id":"100000000000000002"}}"#);
+    assert!(state::query("profile", user, "").is_null());
     state::reset();
+}
+
+#[test]
+fn valid_user_retries_after_rate_limits_and_prioritizes_the_last_five_hovers() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let plugin = "ValidUser";
+    settings_model::set("plugins.ValidUser.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ValidUser\n"))
+        .unwrap();
+    rig.load(
+        plugin,
+        &[
+            r#"
+            const calls = [], delays = [], timers = new Map();
+            equicord.gateway.on("test:tick", () => {
+                const first = timers.entries().next().value;
+                if (!first) return;
+                timers.delete(first[0]);
+                first[1]();
+            });
+            ((equicord, setTimeout, clearTimeout) => {
+            "#,
+            code,
+            r#"
+            })({...equicord, RestAPI: { async get({url}) {
+                const id = url.split("/").pop();
+                calls.push(id.slice(-1));
+                equicord.storage.set("calls", calls.join(""));
+                if (calls.length === 1) throw {status:429, body:{retry_after:2}};
+                return {body:{id, username:"test"}};
+            }}}, (fn, ms) => {
+                const id = delays.push(ms);
+                equicord.storage.set("delays", delays);
+                timers.set(id, fn);
+                return id;
+            }, id => timers.delete(id));
+            "#,
+        ]
+        .concat(),
+    );
+    for i in 0..7 {
+        let id = format!("88888888888888888{i}");
+        rig.message_accessory(
+            plugin,
+            100000000000000020,
+            100000000000000201 + i,
+            json!({"content":format!("<@{id}>")}),
+        );
+        rig.after("equicord:mention-hover", &json!({"userId":id}).to_string());
+        rig.pump();
+    }
+    assert_eq!(rig.storage(plugin)["calls"], "0");
+    assert_eq!(rig.storage(plugin)["delays"], json!([2000]));
+    rig.after("test:tick", "{}");
+    assert_eq!(rig.storage(plugin)["delays"], json!([2000, 300]));
+    for _ in 0..6 {
+        rig.after("test:tick", "{}");
+        rig.pump();
+    }
+    assert_eq!(rig.storage(plugin)["calls"], "006543");
+    rig.disable(plugin);
+    crate::api::state::reset();
 }
 
 #[test]
@@ -10272,6 +11186,14 @@ fn valid_reply_fetches_history_on_hover_and_remembers_deleted_targets() {
     }));
     rig.builtin(plugin);
     let message = json!({"message_reference":{"message_id":"100000000000000099"}});
+    let mut live = message.clone();
+    live["channel_id"] = json!(channel.to_string());
+    live["id"] = json!(parent.to_string());
+    for event in ["MESSAGE_CREATE", "MESSAGE_UPDATE"] {
+        rig.before(event, &live.to_string());
+        rig.pump();
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    }
     let node = rig.message_accessory(plugin, channel, parent, message.clone());
     assert_valid_ui_node(&node, plugin);
     assert_eq!(node["children"][0]["hoverMessageId"], parent.to_string());
@@ -11103,8 +12025,15 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
             code,
             r#"
         })({...equicord,userSettings:{...equicord.userSettings,
-            getSetting:()=>({text:"Focus",emojiId:"0",emojiName:"📚",createdAtMs:"5000",expiresAtMs:"65000"}),
-            updateSetting:async(group,key,value)=>equicord.storage.set("applied",value)
+            getSetting:()=>equicord.storage.get("applied")
+                ? {text:"",emojiId:"0",emojiName:"🌙",createdAtMs:String(+new Date(2025,1,1,14)),expiresAtMs:String(+new Date(2025,1,2))}
+                : {text:"Focus",emojiId:"0",emojiName:"📚",createdAtMs:"5000",expiresAtMs:"65000"},
+            updateSetting:async(group,key,value)=>{
+                const date = new Date(Number(value.createdAtMs));
+                date.setHours(24,0,0,0);
+                equicord.storage.set("midnight",String(+date));
+                equicord.storage.set("applied",value);
+            }
         }});
     "#,
         ]
@@ -11132,8 +12061,31 @@ fn status_presets_can_keep_apply_and_remove_a_status_in_the_account_menu() {
     assert_eq!(rig.storage(plugin)["applied"]["emojiName"], "📚");
     assert_eq!(rig.storage(plugin)["applied"]["text"], "Focus");
     assert_eq!(settings_model::value(key), Some(json!({})));
+    rig.before("equicord:context-menu-patch", &menu).unwrap();
+    rig.click(
+        "context_menu",
+        plugin,
+        "status-presets-keep",
+        json!({"target":"account"}),
+    );
+    assert_eq!(settings_model::value(key).unwrap()[""]["clearAfter"], "TODAY");
+    let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu) else {
+        panic!("missing emoji preset")
+    };
+    assert!(rows.contains("🌙"));
+    rig.click(
+        "context_menu",
+        plugin,
+        "status-presets-apply-0",
+        json!({"target":"account"}),
+    );
+    let stored = rig.storage(plugin);
+    assert_eq!(stored["applied"]["emojiName"], "🌙");
+    assert_eq!(stored["applied"]["expiresAtMs"], stored["midnight"]);
+    settings_model::write_quiet(key, None);
 }
 
+#[cfg(windows)]
 #[test]
 fn better_search_maps_filters_pages_and_opens_only_hits() {
     let mut rig = Rig::new();
@@ -11736,7 +12688,7 @@ fn rest_and_command_batch3_stop_auto_unread_status_presets_read_all_unsuppress_p
     assert_eq!(source["children"][1]["text"], "nsfw");
     assert_eq!(source["children"][2]["icon"], "icons/ChevronSmallRight.svg");
     let timestamp = &footer["children"][2];
-    assert!(timestamp["text"].as_str().unwrap().contains("2024"));
+    assert!(timestamp["children"][0]["text"].as_str().unwrap().contains("2024"));
     assert!(timestamp.get("action").is_none());
     rig.after(
         "equicord:extension-action",
@@ -11780,8 +12732,16 @@ fn better_forwards_shows_private_channel_icons_and_names() {
         6,
         json!({"message_reference":{"type":1,"guild_id":"100","channel_id":"24","message_id":"1200000000000000000"}}),
     );
-    assert_eq!(footer["children"][0]["children"][0]["text"], "CC");
+    assert_eq!(footer["marginTop"], 3);
+    assert_eq!(footer["marginLeft"], -2);
+    let server = &footer["children"][0];
+    assert_eq!(server["action"], "server:100");
+    assert_eq!(server["children"][0]["children"][0]["text"], "CC");
+    assert_eq!(server["children"][0]["background"], "theme:background-base-lower");
+    assert_eq!(footer["children"][1]["children"][0]["icon"], "icons/Text.svg");
     assert_eq!(footer["children"][1]["children"][1]["text"], "unknown channel");
+    assert!(footer["children"][2]["action"].is_null());
+    assert!(footer["children"][2]["children"][0]["text"].is_string());
     for (kind, icon) in [(2, "VoiceNormal"), (5, "Announcements"), (11, "Thread"), (15, "Forum")] {
         let channel = json!({"id":"24","guild_id":"100","name":"events","type":kind});
         state::ingest("CHANNEL_CREATE", &channel.to_string());
@@ -11801,7 +12761,7 @@ fn better_forwards_shows_private_channel_icons_and_names() {
     }
     for (channel, label, image) in [
         (
-            json!({"id":"21","type":1,"recipient_ids":["8"]}),
+            json!({"id":"21","type":1,"recipient_ids":["99","8"]}),
             "Av",
             "/avatars/8/a_pic.gif",
         ),
@@ -11828,8 +12788,29 @@ fn better_forwards_shows_private_channel_icons_and_names() {
         );
         let row = &footer["children"][0];
         assert_eq!(row["action"], format!(":{id}:1200000000000000000"));
+        assert_eq!(row["paddingLeft"], 2);
+        assert_eq!(row["paddingY"], 1);
+        assert_eq!(row["radius"], 4);
+        assert_eq!(row["children"][1]["color"], "theme:text-muted");
         assert_eq!(row["children"][1]["text"], label);
         assert!(row["children"][0]["src"].as_str().unwrap().contains(image));
+    }
+    state::ingest("CHANNEL_CREATE", r#"{"id":"25","type":1,"recipient_ids":["99"]}"#);
+    state::ingest("CHANNEL_CREATE", r#"{"id":"26","type":3,"name":"Team"}"#);
+    for (id, text) in [("25", "Direct message"), ("26", "Team"), ("27", "Unknown User")] {
+        let footer = rig.message_accessory(
+            "BetterForwards",
+            2,
+            id.parse().unwrap(),
+            json!({"message_reference":{"type":1,"channel_id":id,"message_id":"1200000000000000000"}}),
+        );
+        let row = &footer["children"][0]["children"];
+        if id == "27" {
+            assert_eq!(row[0]["icon"], "icons/At.svg");
+            assert_eq!(row[1]["text"], text);
+        } else {
+            assert_eq!(row[0]["text"], text);
+        }
     }
     rig.disable("BetterForwards");
     state::reset();
@@ -12076,8 +13057,24 @@ fn url_highlighter_colors_cached_hosts_and_skips_spoilers_and_code() {
     state::reset();
     gateway::enable_local();
     let key = "plugins.UrlHighlighter.patterns";
-    settings_model::put(key, json!([{"pattern":"*.example.org*","color":"#12ab34"}]));
+    settings_model::put(key, json!([]));
     rig.builtin("UrlHighlighter");
+    for _ in 0..3 {
+        rig.ui_action("UrlHighlighter", "patterns", "add", None);
+    }
+    let editor = rig.render_ui("UrlHighlighter", "patterns").unwrap();
+    assert_valid_ui_node(&editor, "UrlHighlighter.patterns");
+    assert_eq!(editor["children"][1]["children"][0]["value"], "");
+    assert_eq!(editor["children"][1]["children"][1]["value"], "#eb7396");
+    assert_eq!(editor["children"][4]["action"], "add");
+    let plain = json!({"content": "https://example.org"}).to_string();
+    assert!(!matches!(
+        rig.before("MESSAGE_CREATE", &plain),
+        Some(Verdict::Replace(_))
+    ));
+    rig.ui_action("UrlHighlighter", "patterns", "pattern:1", Some(" *.EX?MPLE.org* "));
+    rig.ui_action("UrlHighlighter", "patterns", "color:1", Some("#12AB34"));
+    rig.ui_action("UrlHighlighter", "patterns", "pattern:2", Some("*"));
     let original = "See https://one.example.org/test `https://two.example.org` ||https://three.example.org||";
     let node = rig.message_accessory(
         "UrlHighlighter",
@@ -12100,6 +13097,13 @@ fn url_highlighter_colors_cached_hosts_and_skips_spoilers_and_code() {
         rig.before("MESSAGE_CREATE", &wrapped),
         Some(Verdict::Replace(_))
     ));
+    rig.ui_action("UrlHighlighter", "patterns", "delete:0", None);
+    rig.ui_action("UrlHighlighter", "patterns", "pattern:0", Some(""));
+    rig.ui_action("UrlHighlighter", "patterns", "delete:1", None);
+    assert_eq!(
+        settings_model::value(key),
+        Some(json!([{"pattern":"","color":"#12ab34"}]))
+    );
     rig.disable("UrlHighlighter");
     gateway::disable_local();
     settings_model::remove(key);
@@ -12107,67 +13111,14 @@ fn url_highlighter_colors_cached_hosts_and_skips_spoilers_and_code() {
 }
 
 #[test]
-fn universal_mention_suggests_dm_users_and_checks_the_draft_before_inserting() {
-    use crate::plugin_api::extensions;
+fn universal_mention_leaves_unselected_names_as_text() {
     let mut rig = Rig::new();
-    let plugin = "UniversalMention";
-    let key = "plugins.UniversalMention.onlyDMUsers";
-    settings_model::set(key, true);
-    settings_model::set("plugins.UniversalMention.enabled", true);
-    let (_, code) = BUILTIN
-        .iter()
-        .find(|(_, code)| code.starts_with("// @name UniversalMention\n"))
-        .unwrap();
-    rig.load(
-        plugin,
-        &[
-            "((equicord) => {\n",
-            code,
-            r#"
-        })({...equicord,
-            stores:{...equicord.stores,activeChannelId:() => "11",user:() => null},
-            composer:{...equicord.composer,getDraft:() => "hello @al"},
-            native:{...equicord.native,replaceLastInDraft:(...args) => equicord.storage.set("edit",args)}
-        });
-        "#,
-        ]
-        .concat(),
-    );
-    rig.after("READY",r#"{"users":[{"id":"200","username":"alex"},{"id":"201","username":"ali"}],"private_channels":[{"id":"22","recipient_ids":["200"]}]}"#);
-    let node = || {
-        extensions::visible_for_slot("chat_button")
-            .into_iter()
-            .find(|e| e.owner == plugin)
-            .map(|e| e.meta["node"].clone())
-    };
-    let draft = |rig: &mut Rig, value: &str| {
-        rig.after(
-            "equicord:draft-change",
-            &json!({"channelId":"11","draft":value}).to_string(),
-        );
-        rig.engine.fire_all_timers();
-    };
-    let click = r#"{"slot":"chat_button","owner":"UniversalMention","id":"mention-suggestions","action":"200"}"#;
-    draft(&mut rig, "`example @al");
-    assert!(node().is_none());
-    draft(&mut rig, "old @al");
-    let row = node().unwrap();
-    assert_valid_ui_node(&row, plugin);
-    assert_eq!(row["children"].as_array().unwrap().len(), 1);
-    assert_eq!(row["children"][0]["label"], "@alex");
-    rig.after("equicord:extension-action", click);
-    assert_eq!(rig.storage(plugin)["edit"], Value::Null);
-    draft(&mut rig, "hello @al");
-    rig.after("equicord:extension-action", click);
-    assert_eq!(
-        rig.storage(plugin)["edit"],
-        json!(["<@200> ", "11", "hello @al", "@al"])
-    );
-    assert!(node().is_none());
-    rig.after("READY", "{}");
-    draft(&mut rig, "hello @al");
-    assert!(node().is_none());
-    settings_model::remove(key);
+    settings_model::set("plugins.UniversalMention.globalMention", true);
+    rig.builtin("UniversalMention");
+    rig.after("READY", r#"{"users":[{"id":"200","username":"alex"}]}"#);
+    let draft = r#"{"channelId":"1","content":"hey @alex <@200>"}"#;
+    assert!(matches!(rig.before("equicord:send", draft), Some(Verdict::Pass)));
+    settings_model::remove("plugins.UniversalMention.globalMention");
 }
 
 #[test]
@@ -12213,7 +13164,7 @@ fn message_latency_refreshes_cached_messages_when_settings_change() {
 }
 
 #[test]
-fn gateway_enrichment_batch3_tidal_magnet_highlighter_universal_mention_image_link_and_better_invites() {
+fn gateway_enrichment_batch3_tidal_magnet_highlighter_image_link_and_better_invites() {
     let mut rig = Rig::new();
     static OPENED: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
     crate::plugins::natives::register("openUserProfile", |args| {
@@ -12225,8 +13176,8 @@ fn gateway_enrichment_batch3_tidal_magnet_highlighter_universal_mention_image_li
     rig.builtin("RichMagnetLinks");
     rig.builtin("ImageLink");
     rig.builtin("UrlHighlighter");
-    rig.ui_action("UrlHighlighter", "patterns", "draftPattern", Some("*github.com*"));
     rig.ui_action("UrlHighlighter", "patterns", "add", None);
+    rig.ui_action("UrlHighlighter", "patterns", "pattern:0", Some("*github.com*"));
     assert_eq!(
         settings_model::value("plugins.UrlHighlighter.patterns").unwrap()[0]["pattern"],
         "*github.com*"
@@ -12280,23 +13231,10 @@ fn gateway_enrichment_batch3_tidal_magnet_highlighter_universal_mention_image_li
         plugins::unregister(p);
     }
 
-    // UniversalMention (globalMention resolves user from another guild)
-    settings_model::set("plugins.UniversalMention.globalMention", true);
-    rig.builtin("UniversalMention");
-    rig.after(
-        "READY",
-        r#"{"guilds":[{"id":"g1","channels":[{"id":"1"}],"members":[]},{"id":"g2","channels":[],"members":[{"user":{"id":"888","username":"jake"}}]}]}"#,
-    );
-    assert_eq!(rig.send("hey @jake check this"), "hey <@888> check this");
-    settings_model::set("plugins.UniversalMention.globalMention", false);
-    plugins::unregister("UniversalMention");
-
-    // TidalEmbeds + BetterInvites (mocked HTTPS + REST)
     crate::api::rest::set_test_mock(Some(|req: &Value| {
         let path = req["path"].as_str().unwrap_or("");
-        let text = if path.starts_with("https://oembed.tidal.com/") {
-            json!({ "title": "Midnight City", "author_name": "M83", "thumbnail_url": "https://resources.tidal.com/img.jpg" }).to_string()
-        } else if path.starts_with("/invites/equicord") {
+        assert!(!path.contains("tidal.com"));
+        let text = if path.starts_with("/invites/equicord") {
             json!({
                 "code": "equicord", "guild": { "id": "777", "name": "Equicord", "description": "Test server" },
                 "approximate_member_count": 50, "approximate_presence_count": 12, "channel": {"name": "welcome"},
@@ -12333,17 +13271,28 @@ fn gateway_enrichment_batch3_tidal_magnet_highlighter_universal_mention_image_li
     rig.builtin("BetterInvites");
     let m = json!({ "content": "https://tidal.com/browse/track/12345 and https://DISCORD.GG/equicord", "embeds": [] })
         .to_string();
-    let _ = rig.before("MESSAGE_CREATE", &m);
-    rig.pump();
-    let Some(Verdict::Replace(out)) = rig.before("MESSAGE_CREATE", &m) else {
-        panic!("expected TidalEmbeds embed");
-    };
-    let embeds = serde_json::from_str::<Value>(&out).unwrap()["embeds"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert_eq!(embeds.len(), 1);
-    assert_eq!(embeds[0]["title"], "Midnight City");
+    for event in ["MESSAGE_CREATE", "MESSAGE_UPDATE"] {
+        assert!(!matches!(rig.before(event, &m), Some(Verdict::Replace(_))));
+        rig.pump();
+    }
+    let track = rig.message_accessory(
+        "TidalEmbeds",
+        101,
+        104,
+        json!({
+            "content":"https://tidal.com/album/12",
+            "embeds":[
+                {"url":"https://listen.tidal.com/track/23"},
+                {"url":"https://tidal.com/browse/track/456?share=1","title":"Example"},
+                {"url":"https://tidal.com/album/78"}
+            ]
+        }),
+    );
+    assert_eq!(
+        track["action"],
+        "https://embed.tidal.com/tracks/456?disableAnalytics=true"
+    );
+    assert_eq!(track["label"], "Play on TIDAL: Example");
     let album = rig.message_accessory(
         "TidalEmbeds",
         101,
@@ -12360,15 +13309,20 @@ fn gateway_enrichment_batch3_tidal_magnet_highlighter_universal_mention_image_li
     rig.pump();
     let history = crate::api::state::query("message", "101", "105");
     assert_eq!(history["embeds"].as_array().unwrap().len(), 2);
-    assert_eq!(history["embeds"][0]["url"], "https://example.invalid/");
-    assert_eq!(history["embeds"][1]["title"], "Midnight City");
+    assert_eq!(history["embeds"][0]["url"], "https://tidal.com/album/2468?share=1");
+    assert_eq!(history["embeds"][1]["url"], "https://example.invalid/");
     let invite = rig.message_accessory("BetterInvites", 101, 102, serde_json::from_str(&m).unwrap());
     assert_eq!(
         invite["children"][0]["children"][1]["text"],
         "thororen invited you to Equicord"
     );
     assert!(invite["children"][0].get("action").is_none());
+    assert_eq!(invite["children"][0]["wrap"], true);
+    assert_eq!(invite["children"][0]["marginBottom"], 5);
+    assert_eq!(invite["children"][0]["children"][1]["color"], "theme:text-subtle");
+    assert_eq!(invite["children"][0]["children"][1]["flexGrow"], 1);
     let row = &invite["children"][0]["children"][0];
+    assert_eq!(row["flexShrink"], 0);
     assert_eq!(row["action"], "100000000000000200");
     assert_eq!(row["children"][0]["userId"], row["action"]);
     assert_eq!(
@@ -12445,15 +13399,20 @@ fn no_pending_count_preserves_request_rows() {
     rig.builtin("NoPendingCount");
     let request = json!({"id":"100","type":3,"user":{"id":"100"}});
     let dm = json!({"id":"200","type":1,"is_message_request":true,"is_spam":false});
-    let ready = json!({"relationships":[request], "private_channels":[dm], "user_trial_offer":{"id":"300"}});
-    let Some(Verdict::Replace(out)) = rig.before("READY", &ready.to_string()) else {
-        panic!("expected the premium offer to be filtered");
-    };
-    let result: Value = serde_json::from_str(&out).unwrap();
-    assert!(result.get("user_trial_offer").is_none());
-    assert_eq!(result["relationships"][0], request);
-    assert_eq!(result["private_channels"][0], dm);
-    for (event, data) in [("RELATIONSHIP_ADD", request), ("CHANNEL_CREATE", dm)] {
+    let trial = json!({"id":"300"});
+    let discount = json!({"id":"400"});
+    let ready = json!({"relationships":[request], "private_channels":[dm], "user_trial_offer":trial, "user_discount_offer":discount});
+    for (event, data) in [
+        ("READY", ready),
+        ("RELATIONSHIP_ADD", request),
+        ("CHANNEL_CREATE", dm),
+        ("USER_TRIAL_OFFER_UPDATE", trial),
+        ("USER_DISCOUNT_OFFER_UPDATE", discount),
+        (
+            "equicord:rest-before",
+            json!({"method":"GET","url":"/users/@me/billing/trial-offers"}),
+        ),
+    ] {
         assert!(!matches!(
             rig.before(event, &data.to_string()),
             Some(Verdict::Drop | Verdict::Replace(_))
@@ -12479,6 +13438,8 @@ fn show_roles_in_chat_can_restore_roles_even_after_hiding_every_role() {
     let menu =
         json!({"navId":"message","navIds":["message"],"channelId":"23","messageId":"42","guildId":"222","children":[]});
     for (name, action) in [
+        ("Writer", "toggle"),
+        ("Reader", "unhide-2"),
         ("Writer", "vc-hide-role-chat"),
         ("Reader", "vc-hide-role-chat"),
         ("", "vc-unhide-2"),
@@ -12498,6 +13459,30 @@ fn show_roles_in_chat_can_restore_roles_even_after_hiding_every_role() {
         }
         if action.is_empty() {
             break;
+        }
+        if matches!(action, "toggle" | "unhide-2") {
+            let context = json!({
+                "slot":slot,"owner":plugin,"id":plugin,"channelId":"23","messageId":"42",
+                "action":nodes[0].meta["node"]["contextAction"],"pointer":{"clientX":80,"clientY":100}
+            });
+            rig.after("equicord:extension-context", &context.to_string());
+            rig.pump();
+            let shown = extensions::visible_for_slot("window_menu").pop().unwrap();
+            assert_eq!(shown.id, "vc-sric-context");
+            assert_eq!(shown.meta["x"], 80);
+            assert_eq!(shown.meta["y"], 100);
+            let rows = &shown.meta["menu"];
+            assert_eq!(rows[0]["label"], "Hide Role in Chat");
+            let mut click = json!({"slot":"window_menu","owner":plugin,"id":shown.id,"item":action});
+            if action == "unhide-2" {
+                assert_eq!(rows[1]["children"][0]["label"], "Writer");
+                click["parent"] = json!("unhide-menu");
+            } else {
+                assert_eq!(rows.as_array().unwrap().len(), 1);
+            }
+            rig.after("equicord:extension-menu", &click.to_string());
+            rig.pump();
+            continue;
         }
         let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu.to_string()) else {
             panic!("missing role menu")
@@ -12554,7 +13539,14 @@ fn show_hidden_things_displays_cached_details_without_changing_roles() {
     );
     let slot = "message_decoration";
     let render = |id| message_accessories::resolve_nodes(slot, 23, id, extensions::visible_for_slot(slot));
-    for (id, active) in [(50, true), (51, false)] {
+    for (id, active) in [
+        (50, true),
+        (51, false),
+        (52, true),
+        (53, false),
+        (54, true),
+        (55, false),
+    ] {
         crate::api::state::ingest(
             "MESSAGE_CREATE",
             &json!({"id":id.to_string(),"channel_id":"23","guild_id":"222","author":{"id":"111"}}).to_string(),
@@ -12562,10 +13554,26 @@ fn show_hidden_things_displays_cached_details_without_changing_roles() {
         render(id);
         rig.pump();
         assert_eq!(!render(id).is_empty(), active);
-        rig.after(
-            "GUILD_MEMBER_UPDATE",
-            r#"{"guild_id":"222","user":{"id":"111"},"communication_disabled_until":null}"#,
-        );
+        let member = json!({"user":{"id":"111"},"communication_disabled_until":"2099-01-01T00:00:00Z"});
+        match id {
+            51 => rig.after(
+                "GUILD_MEMBERS_CHUNK",
+                &json!({"guild_id":"222","members":[member]}).to_string(),
+            ),
+            52 => rig.after(
+                "GUILD_MEMBER_LIST_UPDATE",
+                r#"{"guild_id":"222","ops":[{"item":{"member":{"user_id":"111","communication_disabled_until":null}}}]}"#,
+            ),
+            53 => rig.after(
+                "GUILD_MEMBER_LIST_UPDATE",
+                &json!({"guild_id":"222","ops":[{"items":[{"member":member}]}]}).to_string(),
+            ),
+            54 => rig.after("GUILD_MEMBER_REMOVE", r#"{"guild_id":"222","user":{"id":"111"}}"#),
+            _ => rig.after(
+                "GUILD_MEMBER_UPDATE",
+                r#"{"guild_id":"222","user":{"id":"111"},"communication_disabled_until":null}"#,
+            ),
+        }
     }
     rig.after("GUILD_UPDATE", r#"{"id":"222","features":[]}"#);
     assert!(badges().is_empty());
@@ -12628,6 +13636,35 @@ fn better_poll_details_tracks_votes_once_and_preserves_final_results() {
 }
 
 #[test]
+fn no_profile_themes_leaves_profile_data_intact_and_only_hides_other_users_colors() {
+    use crate::api::state;
+
+    let mut rig = Rig::new();
+    rig.builtin("NoProfileThemes");
+    state::reset();
+    assert!(!state::hide_profile_theme(200));
+    let ready = json!({
+        "user": { "id": "100", "theme_colors": [1, 2] },
+        "users": [{
+            "id": "200", "theme_colors": [3, 4], "banner_color": "#ff0000",
+            "guild_member_profile": { "theme_colors": [5, 6], "profile_effect": { "id": "7" } }
+        }]
+    })
+    .to_string();
+    assert!(matches!(rig.before("READY", &ready), Some(Verdict::Pass)));
+    state::ingest("READY", &ready);
+    assert!(!state::hide_profile_theme(0));
+    assert!(!state::hide_profile_theme(100));
+    assert!(state::hide_profile_theme(200));
+    state::ingest("READY", r#"{"user":{"id":"200"}}"#);
+    assert!(!state::hide_profile_theme(200));
+    assert!(state::hide_profile_theme(100));
+    rig.disable("NoProfileThemes");
+    assert!(!state::hide_profile_theme(100));
+    state::reset();
+}
+
+#[test]
 fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
     let mut rig = Rig::new();
 
@@ -12665,9 +13702,9 @@ fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
         panic!("expected combined Batch 4 READY rewrite");
     };
     let v: Value = serde_json::from_str(&out).unwrap();
-    // Self theme preserved, other user theme stripped
     assert_eq!(v["user"]["theme_colors"], json!([1, 2]));
-    assert!(v["users"][0].get("theme_colors").is_none());
+    assert_eq!(v["users"][0]["theme_colors"], json!([3, 4]));
+    assert_eq!(v["users"][0]["banner_color"], "#ff0000");
     assert_eq!(v["relationships"].as_array().unwrap().len(), 2);
     assert_eq!(v["guilds"][0]["emojis"], json!([{"id":"e1","name":"pepe"}]));
     // Hidden channel revealed + VAD deny cleared
@@ -12797,14 +13834,19 @@ fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
         .into_iter()
         .find(|e| e.owner == "UserMessagesPronouns")
         .unwrap();
-    assert_eq!(pronouns.meta["node"]["text"], "they/them");
+    assert_eq!(pronouns.meta["node"]["text"], "• they/them");
     let clock = decorations()
         .into_iter()
         .find(|e| e.owner == "ShowTimeoutDuration")
         .unwrap();
-    let parts = &clock.meta["node"]["children"];
-    assert_eq!(parts[0]["tooltip"], parts[1]["text"]);
-    assert!(parts[1]["text"].as_str().unwrap().ends_with(" timeout remaining"));
+    let node = &clock.meta["node"];
+    assert_eq!(node["type"], "text");
+    let countdown = node["text"]
+        .as_str()
+        .unwrap()
+        .strip_suffix(" timeout remaining")
+        .unwrap();
+    assert_eq!(node["tooltip"], format!("alex has {countdown} remaining in timeout."));
     settings_model::put("plugins.ShowTimeoutDuration.displayStyle", json!("tooltip"));
     crate::plugin_api::message_accessories::refresh_decorations(None);
     decorations();
@@ -12813,7 +13855,8 @@ fn batch4_gateway_rewriters_permissions_polls_pronouns_platforms_and_media() {
         .into_iter()
         .find(|e| e.owner == "ShowTimeoutDuration")
         .unwrap();
-    assert_eq!(clock.meta["node"]["type"], "icon");
+    assert_eq!(clock.meta["node"]["text"], "");
+    assert!(clock.meta["node"]["tooltip"].as_str().unwrap().starts_with("alex has "));
     rig.after(
         "GUILD_MEMBER_UPDATE",
         r#"{"guild_id":"g1","user":{"id":"200"},"communication_disabled_until":null}"#,
@@ -14111,6 +15154,11 @@ fn datastore_notifications_badges_and_cloud_apis_work_end_to_end() {
 #[test]
 fn voice_double_click_stops_the_first_join_and_never_drops_voice_updates() {
     let mut rig = Rig::new();
+    static TOASTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    plugins::natives::register("showToast", |_| {
+        TOASTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Value::Null)
+    });
     crate::api::state::reset();
     crate::api::state::ingest(
         "READY",
@@ -14137,6 +15185,16 @@ fn voice_double_click_stops_the_first_join_and_never_drops_voice_updates() {
     let stage = r#"{"channel_id":"12"}"#;
     assert!(matches!(rig.before(join, voice), Some(Verdict::Drop)));
     assert!(matches!(rig.before(join, stage), Some(Verdict::Drop)));
+    assert_eq!(TOASTS.load(std::sync::atomic::Ordering::Relaxed), 0);
+    for channel_id in ["12", "13"] {
+        crate::api::state::ingest(
+            "VOICE_STATE_UPDATE",
+            &json!({"user_id":"848339671629299742", "channel_id":channel_id,"guild_id":"10"}).to_string(),
+        );
+        if channel_id == "12" {
+            assert!(matches!(rig.before(join, stage), Some(Verdict::Pass)));
+        }
+    }
     assert!(matches!(rig.before(join, stage), Some(Verdict::Pass)));
     assert!(matches!(rig.before(join, voice), Some(Verdict::Pass)));
     assert!(matches!(rig.before(join, voice), Some(Verdict::Drop)));
@@ -14698,10 +15756,10 @@ fn whos_watching_tracks_only_the_current_users_stream() {
     rig.after("STREAM_CREATE", other);
     assert!(tooltip().is_none());
     rig.after("STREAM_CREATE", mine);
-    assert_eq!(tooltip(), Some(json!("Watching: 200")));
+    assert_eq!(tooltip(), Some(json!("Spectators (1)\n+1")));
     rig.click("user_area", "WhosWatching", "stream-viewers", json!({}));
     let list = OPENED.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(list["children"][0]["children"][1]["userId"], "200");
+    assert_eq!(list["children"][1]["text"], "+1");
     rig.after("STREAM_DELETE", other);
     rig.after("STREAM_UPDATE", r#"{"stream_key":"guild:1:2:100","viewer_ids":[]}"#);
     assert_eq!(tooltip(), Some(json!("No spectators")));
@@ -14755,6 +15813,9 @@ fn call_timer_keeps_the_join_time_until_a_move_or_disconnect() {
 #[test]
 fn user_voice_tooltips_follow_other_participants_between_channels() {
     use crate::api::state;
+    use crate::plugin_api::extensions::visible_for_slot;
+    use crate::plugin_api::message_accessories::{DECORATION, resolve_nodes};
+    use crate::plugin_api::nickname_icons::{test_age_profile, test_icons};
     let mut rig = Rig::new();
     state::reset();
     state::ingest(
@@ -14769,13 +15830,13 @@ fn user_voice_tooltips_follow_other_participants_between_channels() {
         .to_string(),
     );
     rig.builtin("UserVoiceShow");
-    let tooltip = |slot: &str| {
-        crate::plugin_api::extensions::visible_for_slot(slot)
-            .into_iter()
-            .find(|entry| entry.owner == "UserVoiceShow" && entry.target == "200")
-            .and_then(|entry| entry.meta["tooltip"].as_str().map(str::to_owned))
-            .unwrap_or_default()
-    };
+    state::ingest(
+        "MESSAGE_CREATE",
+        r#"{"id":"40","channel_id":"30","author":{"id":"200"}}"#,
+    );
+    let render = || resolve_nodes(DECORATION, 30, 40, visible_for_slot(DECORATION));
+    test_icons(200);
+    rig.pump();
     for (id, name, channel, expected) in [
         ("200", "Alice", Some("20"), "Participants (1): Alice"),
         ("300", "Bob", Some("20"), "Participants (2): Alice, Bob"),
@@ -14788,14 +15849,20 @@ fn user_voice_tooltips_follow_other_participants_between_channels() {
         state::ingest("VOICE_STATE_UPDATE", &data.to_string());
         rig.after("VOICE_STATE_UPDATE", &data.to_string());
         rig.pump();
-        for slot in ["message_decoration", "profile_section"] {
-            let text = tooltip(slot);
-            assert!(text.contains("Lounge") && text.contains(expected), "{slot} {text:?}");
+        test_age_profile(200, std::time::Duration::from_secs(1));
+        test_icons(200);
+        render();
+        rig.pump();
+        for node in [&render()[0].meta["node"], &test_icons(200)[0].2] {
+            let text = node["tooltip"].as_str().unwrap();
+            assert!(text.contains("Lounge") && text.contains(expected), "{text:?}");
+            assert_eq!(node["action"], "200");
+            assert_eq!(node["children"][0]["icon"], "icons/VoiceNormal.svg");
         }
     }
     rig.disable("UserVoiceShow");
-    assert!(tooltip("message_decoration").is_empty());
-    assert!(tooltip("profile_section").is_empty());
+    assert!(render().is_empty());
+    assert!(test_icons(200).is_empty());
     state::reset();
 }
 
@@ -14814,6 +15881,7 @@ fn no_f1_only_cancels_the_plain_help_key_while_enabled() {
     assert!(!key(&mut rig, "f1", false));
 }
 
+#[cfg(windows)]
 #[test]
 fn implicit_relationships_filters_and_ranks_cached_users() {
     const NAME: &str = "ImplicitRelationships";
@@ -14870,6 +15938,7 @@ fn implicit_relationships_filters_and_ranks_cached_users() {
     rig.disable(NAME);
 }
 
+#[cfg(windows)]
 #[test]
 fn friend_codes_require_confirmation_before_revoking_invites() {
     let mut rig = Rig::new();
@@ -15380,6 +16449,12 @@ fn incoming_message_updates_replace_the_matching_local_visual_fields() {
 fn role_color_everywhere_shares_mention_colors_with_avatars() {
     use crate::plugin_api::{extensions, message_accessories};
     let mut rig = Rig::new();
+    plugins::natives::register("getMentionColor", |args| {
+        if args == &json!(["222", true, false]) || args[0] == "102" {
+            return Ok(json!("#ff55aa"));
+        }
+        Ok(Value::Null)
+    });
     crate::api::state::ingest(
         "GUILD_CREATE",
         r#"{"id":"300","roles":[
@@ -15399,13 +16474,15 @@ fn role_color_everywhere_shares_mention_colors_with_avatars() {
     let view = rig.message_accessory(plugin, 31, 441, message.clone());
     assert_valid_ui_node(&view, plugin);
     let rows = view["children"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0]["children"][0]["color"], "#010000");
     assert_eq!(rows[1]["children"][0]["text"], "@Admin");
     assert_eq!(rows[1]["children"][0]["color"], "#0000ff");
+    assert_eq!(rows[2]["children"][0]["color"], "#ff55aa");
     rig.builtin("MentionAvatars");
     let view = rig.message_accessory("MentionAvatars", 31, 442, message.clone());
     assert_eq!(view["children"][0]["children"][1]["color"], "#010000");
+    assert_eq!(view["children"][2]["children"][1]["color"], "#ff55aa");
     let entries = extensions::visible_for_slot("message_accessory");
     let rows = message_accessories::resolve(31, 442, entries, || None);
     assert_eq!(rows.iter().filter(|child| child.entry.is_some()).count(), 1);
@@ -15924,9 +17001,89 @@ fn message_accessory_factories_render_per_message_and_refresh_on_updater_calls()
 }
 
 #[test]
+fn user_voice_show_delays_navigation_and_joins_only_on_a_double_click() {
+    use crate::api::state;
+    use crate::plugin_api::nickname_icons::test_icons;
+    let mut rig = Rig::new();
+    let plugin = "UserVoiceShow";
+    state::reset();
+    state::ingest(
+        "READY",
+        r#"{"user":{"id":"100"},"private_channels":[{"id":"21","type":3,"name":"Group"}],
+            "guilds":[{"id":"10","owner_id":"101","roles":[{"id":"10","permissions":"1024"}],
+            "members":[{"user":{"id":"100"},"roles":[]}],"channels":[{"id":"22","guild_id":"10","type":2}]}]}"#,
+    );
+    state::ingest(
+        "VOICE_STATE_UPDATE",
+        r#"{"user_id":"200","channel_id":"21","self_deaf":true,"self_mute":true,"member":{"user":{"id":"200","username":"Alice"}}}"#,
+    );
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name UserVoiceShow\n"))
+        .unwrap();
+    rig.load(
+        plugin,
+        &[
+            r#"
+        const timers = new Map();
+        let id = 0;
+        equicord.gateway.on("test:tick", () => {
+            for (const fn of timers.values()) fn();
+            timers.clear();
+        });
+        ((equicord, setTimeout, clearTimeout) => {
+    "#,
+            code,
+            r#"
+        })({...equicord, native: {...equicord.native,
+            openChannel: channel => equicord.storage.set("opened",channel),
+            selectVoiceChannel: channel => { equicord.storage.set("joined",channel); return true; }
+        }}, (fn, delay) => {
+            equicord.storage.set("delay", delay);
+            timers.set(++id,fn);
+            return id;
+        }, id => timers.delete(id));
+    "#,
+        ]
+        .concat(),
+    );
+    test_icons(200);
+    rig.pump();
+    let node = &test_icons(200)[0].2;
+    assert_eq!(node["children"][0]["icon"], "icons/HeadphonesSlash.svg");
+    state::ingest(
+        "VOICE_STATE_UPDATE",
+        r#"{"user_id":"300","guild_id":"10","channel_id":"22","self_deaf":true}"#,
+    );
+    test_icons(300);
+    rig.pump();
+    assert_eq!(test_icons(300)[0].2["children"][0]["icon"], "icons/VoiceLock.svg");
+    rig.after(
+        "equicord:extension-click",
+        r#"{"slot":"message_decoration","owner":"UserVoiceShow","action":"300","detail":2}"#,
+    );
+    assert!(rig.storage(plugin)["joined"].is_null());
+    let click =
+        |detail| json!({"slot":"nickname_icon","owner":plugin,"action":node["action"],"detail":detail}).to_string();
+    rig.after("equicord:extension-click", &click(1));
+    assert_eq!(rig.storage(plugin)["delay"], 250);
+    assert!(rig.storage(plugin)["opened"].is_null());
+    assert!(rig.storage(plugin)["joined"].is_null());
+    rig.after("equicord:extension-click", &click(2));
+    rig.after("test:tick", "{}");
+    assert_eq!(rig.storage(plugin)["joined"], "21");
+    assert!(rig.storage(plugin)["opened"].is_null());
+    rig.after("equicord:extension-click", &click(1));
+    rig.after("test:tick", "{}");
+    assert_eq!(rig.storage(plugin)["opened"], "21");
+    rig.disable(plugin);
+    state::reset();
+}
+
+#[test]
 fn user_voice_show_updates_other_participants_when_someone_leaves() {
     use crate::api::state;
-    use crate::plugin_api::extensions;
+    use crate::plugin_api::member_list_decorators::{Row, for_row};
     let mut rig = Rig::new();
     state::reset();
     state::ingest(
@@ -15941,17 +17098,14 @@ fn user_voice_show_updates_other_participants_when_someone_leaves() {
         );
     }
     rig.builtin("UserVoiceShow");
-    let tooltip = || {
-        extensions::all_entries()
-            .into_iter()
-            .find(|e| e.id == "user-voice-show-msg-200")
-            .unwrap()
-            .meta["tooltip"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+    let row = Row::Member {
+        guild: 10,
+        user: 200,
+        owner: false,
     };
-    let initial = tooltip();
+    for_row(row);
+    rig.pump();
+    let initial = for_row(row)[0].tooltip.clone().unwrap();
     assert!(
         initial.contains("Participants (2)") && initial.contains("Alice") && initial.contains("Bob"),
         "{initial}"
@@ -15959,7 +17113,9 @@ fn user_voice_show_updates_other_participants_when_someone_leaves() {
     let leave = r#"{"user_id":"201","channel_id":null}"#;
     state::ingest("VOICE_STATE_UPDATE", leave);
     rig.after("VOICE_STATE_UPDATE", leave);
-    let remaining = tooltip();
+    for_row(row);
+    rig.pump();
+    let remaining = for_row(row)[0].tooltip.clone().unwrap();
     assert!(
         remaining.contains("Participants (1): Alice") && !remaining.contains("Bob"),
         "{remaining}"
@@ -15969,17 +17125,20 @@ fn user_voice_show_updates_other_participants_when_someone_leaves() {
 
 #[test]
 fn usrbg_loads_profile_banners_without_banners_everywhere_and_prefers_nitro() {
-    use crate::plugin_api::profile_sections::{test_modal_sections, test_sections};
+    use crate::plugin_api::profile_sections::{test_modal_sections, test_sections, usrbg_source};
     let mut rig = Rig::new();
+    crate::patches::banners_everywhere::register_usrbg();
+    settings_model::set("plugins.BannersEverywhere.enabled", false);
     settings_model::set("plugins.USRBG.enabled", true);
+    settings_model::set("plugins.USRBG.nitroFirst", true);
     let (_, code) = BUILTIN
         .iter()
         .find(|(_, code)| code.starts_with("// @name USRBG\n"))
         .unwrap();
     rig.load("USRBG", &["((equicord,fetch)=>{\n",code,r#"
     })({...equicord,stores:{...equicord.stores,profile:id=>id==="200000000000000001"?{user_profile:{banner:"nitro"}}:null},
-       native:{...equicord.native,setUsrbgBanners:data=>equicord.storage.set("banners",data===null?"removed":JSON.parse(data).bucket)}},
-       async()=>({ok:true,json:async()=>({endpoint:"https://example.org",bucket:"banners",prefix:"u/",users:{
+       native:{...equicord.native,openExternal:url=>equicord.storage.set("opened",url)}},
+       async()=>({ok:true,text:async()=>JSON.stringify({endpoint:"https://example.org",bucket:"banners",prefix:"u/",users:{
           "200000000000000000":"etag","200000000000000001":"other"
        }})}));
     "#].concat());
@@ -15989,23 +17148,35 @@ fn usrbg_loads_profile_banners_without_banners_everywhere_and_prefers_nitro() {
     test_sections(user + 1, false);
     test_sections(user + 2, false);
     rig.pump();
-    assert_eq!(rig.storage("USRBG")["banners"], "banners");
+    let button = rig.render_ui("USRBG", "").unwrap();
+    assert_eq!(button["label"], "Get your own USRBG banner");
+    rig.ui_action("USRBG", "", button["action"].as_str().unwrap(), None);
+    assert_eq!(
+        rig.storage("USRBG")["opened"],
+        "https://github.com/AutumnVN/usrbg#how-to-request-your-own-usrbg-banner"
+    );
     let node = test_sections(user, false)[0].2.clone();
     assert_eq!(node["src"], "https://example.org/banners/u/200000000000000000?etag");
-    assert_eq!(test_modal_sections(user)[0].2, node);
+    assert_eq!(usrbg_source(user, false).as_deref(), node["src"].as_str());
+    assert!(usrbg_source(user, true).is_none());
+    assert!(usrbg_source(user + 1, false).is_none());
+    assert!(usrbg_source(user + 2, false).is_none());
+    assert!(test_modal_sections(user).is_empty());
     assert!(test_sections(user + 1, false).is_empty());
     assert!(test_sections(user + 2, false).is_empty());
     rig.disable("USRBG");
-    assert_eq!(rig.storage("USRBG")["banners"], "removed");
+    assert!(usrbg_source(user, false).is_none());
 }
 
 #[test]
 fn user_pfp_prefers_local_avatars_and_respects_nitro_and_server_settings() {
-    use crate::plugin_api::extensions::visible_for_slot;
-    use crate::plugin_api::message_accessories::{DECORATION, resolve_nodes};
     use crate::plugin_api::profile_sections::test_sections;
+    use crate::plugin_api::user_avatars::{asset, set, source};
     let mut rig = Rig::new();
+    crate::api::state::reset();
+    plugins::natives::register("setUserAvatars", set);
     let key = "plugins.UserPFP.overrideServerAvatars";
+    settings_model::set("plugins.UserPFP.preferNitro", true);
     settings_model::set("plugins.UserPFP.enabled", true);
     settings_model::put(key, json!(false));
     let (_, code) = BUILTIN
@@ -16028,31 +17199,35 @@ fn user_pfp_prefers_local_avatars_and_respects_nitro_and_server_settings() {
         ]
         .concat(),
     );
-    let render = |id| resolve_nodes(DECORATION, 721, id, visible_for_slot(DECORATION));
-    for (id, user, avatar, member) in [
-        (722, "200", None, None),
-        (723, "201000000000000000", None, None),
-        (724, "202", None, None),
-        (725, "200", Some("a_nitro"), None),
-        (726, "201000000000000000", None, Some("server")),
-    ] {
-        crate::api::state::ingest("MESSAGE_CREATE", &json!({"id":id.to_string(),"channel_id":"721","author":{"id":user,"avatar":avatar},"member":{"avatar":member}}).to_string());
-        render(id);
-    }
     test_sections(201000000000000000, false);
     rig.pump();
-    assert_eq!(render(722)[0].meta["node"]["src"], "https://example.org/local.png");
-    assert_eq!(
-        render(723)[0].meta["node"]["src"],
-        "https://raw.githubusercontent.com/UserPFP/img/main/201.gif"
+    assert_eq!(source(200, None).as_deref(), Some("https://example.org/local.png"));
+    let remote = "https://raw.githubusercontent.com/UserPFP/img/main/201.gif";
+    assert_eq!(source(201000000000000000, None).as_deref(), Some(remote));
+    assert_eq!(test_sections(201000000000000000, false)[0].2["src"], remote);
+    assert!(source(202, None).is_none());
+    assert!(source(200, Some("https://cdn.discordapp.com/avatars/200/a_hash.gif")).is_none());
+    assert!(
+        source(
+            200,
+            Some("https://cdn.discordapp.com/guilds/1/users/200/avatars/hash.png")
+        )
+        .is_none()
     );
-    assert_eq!(
-        test_sections(201000000000000000, false)[0].2["src"],
-        render(723)[0].meta["node"]["src"]
-    );
-    for id in 724..=726 {
-        assert!(render(id).is_empty());
+    for (format, mime) in [(image::ImageFormat::Png, "png"), (image::ImageFormat::Jpeg, "jpeg")] {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut bytes, format)
+            .unwrap();
+        let data = crate::bridge::b64_encode(bytes.get_ref());
+        set(&json!([{"200":format!("data:image/{mime};base64,{data}"),"201":"data:image/png;base64,AAAA"}])).unwrap();
+        let path = source(200, None).unwrap();
+        assert!(path.starts_with("equicord/userpfp/"));
+        assert_eq!(asset(&path), Some(path.as_str()));
+        assert!(source(201, None).is_none());
     }
+    rig.disable("UserPFP");
+    assert!(source(200, None).is_none());
     settings_model::remove(key);
     crate::api::state::reset();
 }
@@ -16070,9 +17245,19 @@ fn pronouns_use_cached_guild_profiles_for_history_and_skip_bots_and_self() {
         .iter()
         .find(|(_, code)| code.starts_with("// @name UserMessagesPronouns\n"))
         .unwrap();
-    rig.load(plugin, &["((equicord)=>{\n", code, r#"
-        })({...equicord,stores:{...equicord.stores,profilePronouns:()=>({"10:200":"She/Her","200":"They/Them","100":"Me"})}});
-    "#].concat());
+    rig.load(
+        plugin,
+        &[
+            "((equicord)=>{\n",
+            code,
+            r#"
+        })({...equicord,stores:{...equicord.stores,profilePronouns:()=>({
+            "10:200":" She/\nHer ","12:200":"   ","13:200":"","200":"They/Them","100":"Me"
+        })}});
+    "#,
+        ]
+        .concat(),
+    );
     rig.after("READY", r#"{"user":{"id":"100"}}"#);
     let render = |id| resolve_nodes(DECORATION, 901, id, visible_for_slot(DECORATION));
     for (id, user, guild, bot) in [
@@ -16080,6 +17265,8 @@ fn pronouns_use_cached_guild_profiles_for_history_and_skip_bots_and_self() {
         (903, "200", "11", false),
         (904, "200", "10", true),
         (905, "100", "10", false),
+        (906, "200", "12", false),
+        (907, "200", "13", false),
     ] {
         crate::api::state::ingest(
             "MESSAGE_CREATE",
@@ -16089,10 +17276,19 @@ fn pronouns_use_cached_guild_profiles_for_history_and_skip_bots_and_self() {
         render(id);
     }
     rig.pump();
-    assert_eq!(render(902)[0].meta["node"]["text"], "she/her");
-    assert_eq!(render(903)[0].meta["node"]["text"], "they/them");
+    assert_eq!(render(902)[0].meta["node"]["text"], "• she/her");
+    assert_eq!(render(903)[0].meta["node"]["text"], "• they/them");
     assert!(render(904).is_empty());
     assert!(render(905).is_empty());
+    assert!(render(906).is_empty());
+    assert_eq!(render(907)[0].meta["node"]["text"], "• they/them");
+    let format = "plugins.UserMessagesPronouns.pronounsFormat";
+    settings_model::put(format, json!("CAPITALIZED"));
+    crate::plugin_api::message_accessories::refresh_decorations(None);
+    render(902);
+    rig.pump();
+    assert_eq!(render(902)[0].meta["node"]["text"], "• She/Her");
+    settings_model::remove(format);
     settings_model::remove(key);
     crate::api::state::reset();
 }
@@ -18784,13 +19980,16 @@ fn custom_folder_icons_edits_only_the_clicked_folder() {
             r#"
         })({
             ...equicord,
-            ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
+            ui: {...equicord.ui, overlay: {viewport: () => ({height:1000})}, modals: {...equicord.ui.modals, open(options) {
                 Promise.resolve().then(() => {
                     options.onAction("url", "https://example.com/new.png");
                     options.onAction("size", "153.7");
                     options.onAction("save");
                 });
-                return {native:true, close() {}, update({body}) {equicord.storage.set("preview", body.children[1]);}};
+                return {native:true, close() {}, update({body}) {
+                    equicord.storage.set("preview", body.children[1]);
+                    equicord.storage.set("slider", body.children[3]);
+                }};
             }}}
         });
         "#,
@@ -18819,6 +20018,12 @@ fn custom_folder_icons_edits_only_the_clicked_folder() {
     let state = rig.storage(plugin);
     assert_eq!(state["preview"]["background"], "#0000ff66");
     assert_eq!(state["preview"]["overflowHidden"], true);
+    assert_eq!(state["preview"]["width"], 200);
+    assert_eq!(state["preview"]["height"], 200);
+    assert_eq!(state["preview"]["radius"], 66);
+    assert_eq!(state["preview"]["children"][0]["size"], 308);
+    assert_eq!(state["slider"]["showMarkers"], false);
+    assert_eq!(state["slider"]["markers"], json!((25..=200).collect::<Vec<_>>()));
     rig.disable(plugin);
     settings_model::remove(path);
 }
@@ -18868,7 +20073,12 @@ fn new_plugins_manager_offers_restart_only_for_pending_switches() {
     let mut rig = Rig::new();
     let name = "NewPluginsManager";
     let key = "NewPluginsManager_knownSettings";
-    crate::api::datastore::set(None, key.into(), json!({"TestOld":[]})).unwrap();
+    crate::api::datastore::set(
+        None,
+        "NewPluginsManager_KnownSettings".into(),
+        json!([["TestOld", ["oldKey"]], ["TestLive", []]]),
+    )
+    .unwrap();
     let (_, code) = BUILTIN
         .iter()
         .find(|(_, code)| code.starts_with("// @name NewPluginsManager\n"))
@@ -18889,7 +20099,8 @@ fn new_plugins_manager_offers_restart_only_for_pending_switches() {
             r#"
         })({
             ...equicord,
-            native: {...equicord.native, listPluginSettings: () => ({TestRestart:[],TestLive:[]}),
+            native: {...equicord.native, listPluginSettings: () => ({TestRestart:[],TestLive:["enabled"]}),
+                openExternal: url => equicord.storage.set("url", url),
                 relaunch: () => equicord.storage.set("restarted",true)},
             ui: {...equicord.ui,modals:{...equicord.ui.modals,open(options) {
                 equicord.storage.set("body",options.body);
@@ -18901,6 +20112,26 @@ fn new_plugins_manager_offers_restart_only_for_pending_switches() {
         ]
         .concat(),
     );
+    rig.after("READY", "{}");
+    rig.pump();
+    assert_eq!(
+        rig.storage(name)["body"]["children"][1]["children"],
+        json!([{"type":"plugin_card","name":"TestRestart","isNew":true}])
+    );
+    rig.after("test:action", r#""sponsor""#);
+    rig.pump();
+    assert_eq!(rig.storage(name)["url"], "https://github.com/sponsors/thororen1234");
+    let enabled = "plugins.NewPluginsManager.enabled";
+    assert_eq!(
+        rig.storage(name)["body"]["children"][2]["children"][0]["type"],
+        "button"
+    );
+    rig.after("test:action", r#""hide""#);
+    rig.pump();
+    assert!(!settings_model::get(enabled));
+    assert!(crate::api::datastore::get(None, key).is_none());
+    settings_model::set(enabled, true);
+    rig.engine.handle(Task::Setting(enabled.into()));
     rig.after("READY", "{}");
     rig.pump();
     for (plugin, enabled, button) in [
@@ -18921,7 +20152,10 @@ fn new_plugins_manager_offers_restart_only_for_pending_switches() {
     rig.after("test:action", r#""restart""#);
     rig.pump();
     assert_eq!(rig.storage(name)["restarted"], true);
-    assert_eq!(crate::api::datastore::get(None, key).unwrap()["TestRestart"], json!([]));
+    let saved = crate::api::datastore::get(None, key).unwrap();
+    assert_eq!(saved["TestRestart"], json!([]));
+    assert_eq!(saved["TestOld"], json!(["oldKey"]));
+    assert_eq!(saved["TestLive"], json!([]));
     rig.disable(name);
     for plugin in ["TestRestart", "TestLive"] {
         settings_model::remove(&format!("plugins.{plugin}.enabled"));
@@ -18982,7 +20216,6 @@ fn new_plugins_manager_tracks_disabled_plugins_and_setting_keys() {
         json!([
             { "type": "plugin_card", "name": "TestNew", "isNew": true },
             { "type": "plugin_card", "name": "TestExisting", "isNew": false },
-            { "type": "text", "text": "Required Plugins", "weight": 600 },
             { "type": "plugin_card", "name": "TestCore", "isNew": true }
         ])
     );
@@ -19083,8 +20316,15 @@ fn orbolay_refreshes_voice_members_after_ready_and_clears_departed_channels() {
             r#"
         })({
             ...equicord,
-            native:{...equicord.native,showToast(){}},
+            native:{...equicord.native,showToast(){},disconnectVoice() {
+                equicord.storage.set("disconnects",equicord.storage.get("disconnects",0)+1);
+                return true;
+            },stopStream(channelId) {
+                equicord.storage.set("stops",[...equicord.storage.get("stops",[]),channelId]);
+                return true;
+            }},
             localSocket:{...equicord.localSocket,connectWs: (_,events) => {
+                equicord.gateway.on("test:orbolay", data => events.onMessage(JSON.stringify(data)));
                 Promise.resolve().then(() => events.onOpen());
                 return {close(){},send(payload) {
                     if (payload.cmd === "CHANNEL_JOINED" || payload.cmd === "CHANNEL_LEFT")
@@ -19120,11 +20360,24 @@ fn orbolay_refreshes_voice_members_after_ready_and_clears_departed_channels() {
             .iter()
             .any(|state| state["userId"] == user["id"] && state["mute"] == true)
     );
+    rig.after("test:orbolay", r#"{"cmd":"DISCONNECT"}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["disconnects"], 1);
+    rig.after("test:orbolay", r#"{"cmd":"STOP_STREAM"}"#);
+    rig.pump();
+    assert!(rig.storage(plugin)["stops"].is_null());
+    state::ingest("CHANNEL_CREATE", r#"{"id":"600","guild_id":"500","type":2}"#);
+    rig.after("test:orbolay", r#"{"cmd":"STOP_STREAM"}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["stops"], json!(["600"]));
     let empty = json!({"user":user,"guilds":[]}).to_string();
     state::ingest("READY", &empty);
     rig.after("READY", &empty);
     rig.pump();
     assert_eq!(rig.storage(plugin)["voice"][1]["cmd"], "CHANNEL_LEFT");
+    rig.after("test:orbolay", r#"{"cmd":"STOP_STREAM"}"#);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["stops"], json!(["600"]));
     rig.disable(plugin);
     state::reset();
 }
@@ -19220,15 +20473,20 @@ fn mpv_menu_only_offers_the_selected_video() {
         "MESSAGE_CREATE",
         r#"{"id":"59","channel_id":"20","attachments":[{"id":"1","url":"https://cdn.discordapp.com/video.mp4"},{"id":"2","url":"https://cdn.discordapp.com/photo.png"}],"embeds":[{"video":{"url":"https://media.discordapp.net/clip.mp4"}}]}"#,
     );
-    for (id, expected) in [("1", true), ("2", false), ("3", false)] {
-        let menu = json!({"navId":"attachment-link-context","navIds":["attachment-link-context"],"channelId":"20","messageId":"59","attachmentId":id,"children":[[{"id":"copy-native-link","native":0}]]});
-        let shown = matches!(rig.before("equicord:context-menu-patch",&menu.to_string()),Some(Verdict::Replace(rows)) if rows.contains("open-in-mpv"));
-        assert_eq!(shown, expected);
+    for (id, count) in [(Some("1"), 1), (Some("2"), 0), (Some("3"), 0), (None, 0)] {
+        let menu = json!({
+            "navId":"attachment-link-context","navIds":["image-context","attachment-context","attachment-link-context"],
+            "channelId":"20","messageId":"59","attachmentId":id,"children":[[{"id":"copy-native-link","native":0}]]
+        });
+        let Some(Verdict::Replace(rows)) = rig.before("equicord:context-menu-patch", &menu.to_string()) else {
+            panic!("missing attachment menu");
+        };
+        assert_eq!(rows.matches("open-in-mpv").count(), count, "{id:?}");
     }
 }
 
 #[test]
-fn notification_titles_skip_focused_muted_and_disabled_alerts() {
+fn notification_titles_change_only_the_native_message_title() {
     use crate::api::state;
     use crate::plugin_api::notifications::{CARDS, card};
 
@@ -19236,57 +20494,60 @@ fn notification_titles_skip_focused_muted_and_disabled_alerts() {
     state::reset();
     state::ingest(
         "READY",
-        r#"{"user":{"id":"100"},"guilds":[{"id":"12","name":"Club","channels":[{"id":"34","name":"chat","type":0}]}]}"#,
-    );
-    state::ingest(
-        "MESSAGE_CREATE",
-        r#"{"id":"56","channel_id":"34","guild_id":"12","content":"hi","author":{"id":"78","username":"Amy"}}"#,
+        &json!({
+            "user": {"id":"848339671629299742","username":"thororen"},
+            "guilds":[{"id":"12","name":"Club","channels":[
+                {"id":"34","name":"chat","type":0,"guild_id":"12"},
+                {"id":"35","name":"Topic","type":11,"guild_id":"12","parent_id":"34"}
+            ]}],
+            "private_channels":[{"id":"36","type":1}]
+        })
+        .to_string(),
     );
     rig.builtin("NotificationTitle");
     settings_model::put("notifications.useNative", json!("never"));
     CARDS.store(true, std::sync::atomic::Ordering::Relaxed);
     card::drain();
-    for (focused, mut entry) in [
-        (true, json!({})),
-        (false, json!({"muted":true})),
-        (false, json!({"message_notifications":2})),
-        (
-            false,
-            json!({"muted":true,"mute_config":{"end_time":"2000-01-01T00:00:00Z"}}),
-        ),
+    for (channel, id, expected) in [
+        ("34", "56", "thororen\n(#chat, Club)"),
+        ("34", "57", "nobody replying to thororen\n(#chat, Club)"),
+        ("34", "58", "nobody\n(#chat, Club)"),
+        ("35", "59", "nobody\n(\"Topic\" in #chat, Club)"),
+        ("36", "60", "nobody"),
     ] {
-        entry["channel_id"] = json!("34");
-        state::ingest(
-            "USER_GUILD_SETTINGS_UPDATE",
-            &json!({"guild_id":"12","channel_overrides":[entry]}).to_string(),
-        );
-        rig.after(
-            "equicord:notification",
-            &json!({"channelId":"34","messageId":"56","focused":focused}).to_string(),
-        );
-    }
-    for (id, deleted) in [("57", false), ("58", true)] {
-        let mut reply = json!({
-            "id":id,"channel_id":"34","type":19,"author":{"id":"1","username":"nobody"},
-            "message_reference":{"message_id":"56"},"content":"hello"
+        let mut message = json!({
+            "id":id, "channel_id":channel, "type":0, "content":"Hello",
+            "author":{"id":"1","username":"nobody"}
         });
-        if deleted {
-            reply["referenced_message"] = Value::Null;
+        if id == "56" {
+            message["author"] = json!({"id":"848339671629299742","username":"thororen"});
         }
-        state::ingest("MESSAGE_CREATE", &reply.to_string());
-        rig.after(
-            "equicord:notification",
-            &json!({"channelId":"34","messageId":id,"focused":false}).to_string(),
-        );
+        if channel != "36" {
+            message["guild_id"] = json!("12");
+        }
+        if matches!(id, "57" | "58") {
+            message["type"] = json!(19);
+            message["message_reference"] = json!({"message_id":"56"});
+        }
+        if id == "58" {
+            message["referenced_message"] = Value::Null;
+        }
+        state::ingest("MESSAGE_CREATE", &message.to_string());
+        let data = json!({"channelId":channel,"messageId":id,"focused":false}).to_string();
+        let Some(Verdict::Replace(raw)) = rig.before("equicord:notification-title", &data) else {
+            panic!("missing title for {id}");
+        };
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), json!({"title":expected}));
+        rig.after("equicord:notification", &data);
     }
+    assert!(!matches!(
+        rig.before("equicord:notification-title", r#"{"channelId":"34","messageId":"61"}"#),
+        Some(Verdict::Replace(_))
+    ));
     CARDS.store(false, std::sync::atomic::Ordering::Relaxed);
     settings_model::remove("notifications.useNative");
     state::reset();
-    let cards = card::drain();
-    assert_eq!(cards.len(), 3);
-    assert_eq!(cards[0].title, "AMY\n(#CHAT, CLUB)");
-    assert_eq!(cards[1].title, "NOBODY REPLYING TO AMY\n(#CHAT, CLUB)");
-    assert_eq!(cards[2].title, "NOBODY\n(#CHAT, CLUB)");
+    assert!(card::drain().is_empty());
 }
 
 #[test]
@@ -19644,7 +20905,10 @@ fn gif_collections_move_and_send_the_selected_gif_from_the_picker() {
         assert_eq!(stored[key]["video"], true);
         assert_eq!(stored[key]["animated"], true);
     }
-    assert_eq!(stored["collections"][1]["gifs"][0]["thumbnail"], "https://example.org/poster.png");
+    assert_eq!(
+        stored["collections"][1]["gifs"][0]["thumbnail"],
+        "https://example.org/poster.png"
+    );
     assert_eq!(stored["collections"][0]["gifs"], json!([]));
     assert_eq!(stored["collections"][1]["gifs"][0]["src"], "https://example.org/a.mp4");
     settings_model::set("plugins.GifPaste.enabled", true);
@@ -20022,6 +21286,11 @@ fn ghosted_profile_icons_and_modal_follow_the_latest_message() {
     let avatars = &item[0]["children"];
     assert_eq!(avatars[0]["children"][0]["userId"], "200");
     assert_eq!(avatars[1]["children"][0]["userId"], "201");
+    assert_eq!(item[1]["children"][0]["text"], "Group");
+    ingest("CHANNEL_UPDATE", r#"{"id":"301","type":3,"name":null}"#);
+    rig.click("server_list", "Ghosted", "ghosted-counter", json!({}));
+    let body = OPENED.lock().unwrap().last().cloned().unwrap();
+    let item = &body["children"][0]["children"][0]["children"];
     assert_eq!(item[1]["children"][0]["text"], "Unnamed Group");
 
     rig.after(
@@ -20407,7 +21676,8 @@ fn batch8_content_warning_ghosted_drafts_and_collections_plugins() {
         );
     }
     settings_model::set("plugins.ContentWarning.onClick", false);
-    rig.engine.handle(Task::Setting("plugins.ContentWarning.onClick".into()));
+    rig.engine
+        .handle(Task::Setting("plugins.ContentWarning.onClick".into()));
     let display = |s: &str| content_warning::display(11, || Some(s.to_owned()));
     assert!(matches!(
         display("huge spider ahead"),
@@ -20710,6 +21980,11 @@ fn better_blocked_users_searches_only_blocks_and_opens_the_selected_profile() {
     let rows = rig.render_ui(owner, key).unwrap();
     assert_valid_ui_node(&rows, owner);
     assert!(rows.to_string().contains("profile:200"));
+    for (search, expected) in [("LLi", true), ("200", true), ("20", false), ("alice 200", false)] {
+        rig.ui_action(owner, key, "search", Some(search));
+        let rows = rig.render_ui(owner, key).unwrap();
+        assert_eq!(rows.to_string().contains("profile:200"), expected, "{search}");
+    }
     rig.ui_action(owner, key, "search", Some("bob"));
     assert!(!rig.render_ui(owner, key).unwrap().to_string().contains("profile:"));
     rig.ui_action(owner, key, "profile:200", None);
@@ -21015,14 +22290,17 @@ fn batch9_server_profile_tone_color_and_quote_plugins() {
     }
     rig.pump();
 
-    let examples = rig.render_ui("WigglyText", "examples").unwrap();
+    let examples = rig.render_ui("WigglyText", "").unwrap();
     assert_valid_ui_node(&examples, "WigglyText");
     for (i, text) in ["<~left and right~>", "^~up and down~^", ")~in a circle~("]
         .iter()
         .enumerate()
     {
-        assert_eq!(examples["children"][i]["label"], *text);
-        assert_eq!(examples["children"][i]["action"], *text);
+        let row = &examples["children"][i + 1]["children"];
+        assert_eq!(row[1]["type"], "markdown");
+        assert_eq!(row[1]["text"], *text);
+        assert_eq!(row[3]["type"], "code");
+        assert_eq!(row[3]["text"], *text);
     }
     crate::api::state::reset();
 }
@@ -21030,6 +22308,20 @@ fn batch9_server_profile_tone_color_and_quote_plugins() {
 #[test]
 fn profile_sets_keep_server_names_and_cosmetics_separate_from_the_main_profile() {
     let mut rig = Rig::new();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    crate::api::rest::set_test_mock(Some(move |request: &Value| {
+        let path = request["path"].as_str().unwrap();
+        log.lock().unwrap().push(path.to_owned());
+        let gif = path.contains(".gif");
+        let mime = if gif { "image/gif" } else { "image/png" };
+        Ok(crate::api::rest::Response {
+            status: if path.ends_with("local.png?size=512") { 404 } else { 200 },
+            headers: [("content-type".to_owned(), mime.to_owned())].into(),
+            text: String::new(),
+            bytes: vec![if gif { 1 } else { 2 }, 3, 4, 5],
+        })
+    }));
     settings_model::set("plugins.ProfileSets.enabled", true);
     let (_, code) = BUILTIN
         .iter()
@@ -21052,20 +22344,24 @@ fn profile_sets_keep_server_names_and_cosmetics_separate_from_the_main_profile()
                         await panel.onAction("save");
                     }});
                 },
+                userSettings: {...equicord.userSettings, getSetting(group, key) {
+                    if (group === "status" && key === "customStatus")
+                        return {text:"Busy", emojiId:"77", emojiName:"star", expiresAtMs:"1234", createdAtMs:"12"};
+                }},
                 stores: {
                     ...equicord.stores,
                     activeChannelId: () => "10",
                     channel: () => ({guild_id:"20"}),
-                    me: () => ({id:"30", global_name:"Main", primary_guild:{identity_guild_id:"40"}}),
+                    me: () => ({id:"30", avatar:"a_new", global_name:"Main", primary_guild:{identity_guild_id:"40"}}),
                     profile: (_, guild) => ({
-                        user_profile: {bio:"Global", accent_color:123, collectibles:[
+                        user_profile: {bio:"Global", banner:"cover", accent_color:123, collectibles:[
                             {type:2, sku_id:"60"}, {type:1, sku_id:"70", expires_at:"2000-01-01T00:00:00Z"},
                             {type:1, sku_id:"80", title:"Stars", animation_type:2}
                         ]},
                         user: {avatar_decoration_data:{sku_id:"50", asset:"flower"},
                             display_name_styles:{font_id:1, effect_id:2, colors:[9]}},
                         guild_member_profile: guild === "20" ? {bio:"Local", theme_colors:[1,2], profile_effect:{sku_id:"90"}} : null,
-                        guild_member: {nick:"Nickname", collectibles:{nameplate:{sku_id:"60", asset:"stars"}}}
+                        guild_member: {nick:"Nickname", avatar:"local", collectibles:{nameplate:{sku_id:"60", asset:"stars"}}}
                     })
                 },
                 ui: {...equicord.ui, modals: {...equicord.ui.modals, open(options) {
@@ -21080,11 +22376,30 @@ fn profile_sets_keep_server_names_and_cosmetics_separate_from_the_main_profile()
         .concat(),
     );
     rig.pump();
+    crate::api::rest::clear_test_mock();
     let stored = rig.storage("ProfileSets");
     let main = &stored["ProfilePresets_v2_Main:30"];
     let server = &stored["ProfilePresets_v2_Server:30"];
     assert_eq!(main["globalName"], "Main");
     assert_eq!(main["primaryGuildId"], "40");
+    assert_eq!(
+        main["customStatus"],
+        json!({"text":"Busy","emojiId":"77","emojiName":"star","expiresAtMs":"1234"})
+    );
+    assert_eq!(main["avatarDataUrl"], "data:image/gif;base64,AQMEBQ==");
+    assert_eq!(server["avatarDataUrl"], "data:image/png;base64,AgMEBQ==");
+    assert_eq!(server["bannerDataUrl"], main["bannerDataUrl"]);
+    assert_eq!(server["customStatus"], Value::Null);
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            "https://cdn.discordapp.com/avatars/30/a_new.gif?size=512",
+            "https://cdn.discordapp.com/banners/30/cover.png?size=1024",
+            "https://cdn.discordapp.com/guilds/20/users/30/avatars/local.png?size=512",
+            "https://cdn.discordapp.com/banners/30/cover.png?size=1024",
+            "https://cdn.discordapp.com/guilds/20/users/30/avatars/local.png?size=256"
+        ]
+    );
     assert_eq!(main["accentColor"], 123);
     assert_eq!(main["avatarDecoration"]["skuId"], "50");
     assert_eq!(main["profileEffect"]["skuId"], "80");
@@ -21159,6 +22474,25 @@ fn batch9_gateway_and_rest_plugins_watching_typing_unreads_friends_connections_a
 
     assert_eq!(*OPENED.lock().unwrap(), ["https://github.com/alice"]);
     crate::api::state::reset();
+}
+
+#[test]
+fn sort_friends_migrates_request_dates_from_the_old_plugin_name() {
+    let mut rig = Rig::new();
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name SortFriends\n"))
+        .unwrap();
+    let old = "plugins.SortFriendRequests.showDates";
+    let current = "plugins.SortFriends.showDates";
+    settings_model::remove("plugins.SortFriends.enabled");
+    settings_model::remove(current);
+    settings_model::set(old, true);
+    rig.loaded.push("SortFriends".into());
+    rig.engine.load(parse(code, false).unwrap());
+    assert!(settings_model::get_or(current, false));
+    assert!(!settings_model::get_or(old, false));
+    settings_model::remove(current);
 }
 
 #[test]
@@ -21422,9 +22756,11 @@ fn more_user_tags_combines_bot_and_role_badges_and_clears_the_header_rule() {
     let bot = "plugins.MoreUserTags.noAppsAllowed";
     let hide = "plugins.MoreUserTags.dontShowBotTag";
     let tags = "plugins.MoreUserTags.tagSettings";
-    settings_model::set(bot, true);
+    settings_model::set("plugins.NoAppsAllowed.enabled", true);
     settings_model::put(tags, json!({"MODERATOR":{"text":"Helper"}}));
     rig.builtin("MoreUserTags");
+    assert!(settings_model::get(bot));
+    assert!(settings_model::value("plugins.NoAppsAllowed").is_none());
     let rule = || {
         styles::list_styles()
             .as_array()
@@ -21454,6 +22790,17 @@ fn more_user_tags_combines_bot_and_role_badges_and_clears_the_header_rule() {
             .collect::<Vec<_>>()
     };
     assert!(rule());
+    assert_eq!(badges(&mut rig), [json!("BOT"), json!("Helper")]);
+    let member = json!({"guild_id":"55","user":{"id":"200"},"roles":[]});
+    rig.after("GUILD_MEMBER_UPDATE", &member.to_string());
+    assert_eq!(badges(&mut rig), [json!("BOT")]);
+    let chunk = json!({"guild_id":"55","members":[{"user_id":"200","roles":["77"]}]});
+    rig.after("GUILD_MEMBERS_CHUNK", &chunk.to_string());
+    assert_eq!(badges(&mut rig), [json!("BOT"), json!("Helper")]);
+    rig.after("GUILD_MEMBER_REMOVE", &member.to_string());
+    assert_eq!(badges(&mut rig), [json!("BOT")]);
+    let rows = json!({"guild_id":"55","ops":[{"items":[{"member":{"user":{"id":"200"},"roles":["77"]}}]}]});
+    rig.after("GUILD_MEMBER_LIST_UPDATE", &rows.to_string());
     assert_eq!(badges(&mut rig), [json!("BOT"), json!("Helper")]);
     for (permissions, label) in [("8", "Admin"), ("8192", "Helper")] {
         let change = json!({"guild_id":"55","role":{"id":"77","permissions":permissions}}).to_string();
@@ -22524,8 +23871,18 @@ fn channel_tabs_keep_bookmarks_without_a_second_tab_bar() {
             "general [@1]",
         ),
         (
+            "MESSAGE_CREATE",
+            json!({"channel_id":"123","id":"1002","author":{"id":"200"}}),
+            "general [@1]",
+        ),
+        (
             "MESSAGE_ACK",
             json!({"channel_id":"123","message_id":"1001"}),
+            "general [1]",
+        ),
+        (
+            "MESSAGE_ACK",
+            json!({"channel_id":"123","message_id":"1002"}),
             "general",
         ),
         (
@@ -22607,6 +23964,13 @@ fn quick_reply_navigates_eligible_messages_and_only_edits_our_own() {
         }));
         equicord.gateway.on("test:action", ({action,value}) => active?.onAction(action,value));
         equicord.gateway.on("test:guild", () => { guild = "20"; });
+        equicord.gateway.on("test:commands", () => {
+            messages.push(
+                {id:"6", type:0, author:{id:"17", username:"Search"}, embeds:[{title:"Spoiler"}]},
+                {id:"7", type:0, author:{id:"18", username:"Slash", bot:true}, interaction_metadata:{user:{id:"13"}}},
+                {id:"8", type:19, author:{id:"19", username:"Prefix", bot:true}, messageReference:{message_id:"4"}}
+            );
+        });
         ((equicord) => {
         "#,
             code,
@@ -22673,6 +24037,26 @@ fn quick_reply_navigates_eligible_messages_and_only_edits_our_own() {
     rig.before("equicord:keydown", up);
     rig.after("MESSAGE_DELETE_BULK", r#"{"channel_id":"100","ids":["1","2"]}"#);
     assert_eq!(rig.storage("QuickReply")["title"], "closed");
+    settings_model::set("plugins.NoBlockedMessages.enabled", true);
+    settings_model::set("plugins.NoBlockedMessages.alsoHideIgnoredUsers", true);
+    settings_model::set("plugins.BlockKeywords.enabled", true);
+    settings_model::put("plugins.BlockKeywords.blockedWords", json!("spoiler"));
+    rig.after("test:commands", "{}");
+    rig.before("equicord:keydown", up);
+    assert_eq!(rig.storage("QuickReply")["title"], "Reply to Other");
+    rig.after("equicord:channel-select", "{}");
+    settings_model::set("plugins.BlockKeywords.ignoreBlockedMessages", false);
+    rig.before("equicord:keydown", up);
+    assert_eq!(rig.storage("QuickReply")["title"], "Reply to Search");
+    rig.after("equicord:channel-select", "{}");
+    settings_model::set("plugins.NoBlockedMessages.alsoHideIgnoredUsers", false);
+    rig.before("equicord:keydown", up);
+    assert_eq!(rig.storage("QuickReply")["title"], "Reply to Prefix");
+    settings_model::remove("plugins.BlockKeywords.ignoreBlockedMessages");
+    settings_model::remove("plugins.BlockKeywords.blockedWords");
+    settings_model::remove("plugins.BlockKeywords.enabled");
+    settings_model::remove("plugins.NoBlockedMessages.alsoHideIgnoredUsers");
+    settings_model::remove("plugins.NoBlockedMessages.enabled");
     settings_model::remove("plugins.NoReplyMention.roleList");
     settings_model::remove("plugins.NoReplyMention.shouldPingListed");
     settings_model::remove("plugins.NoReplyMention.enabled");
@@ -22942,6 +24326,46 @@ fn rich_presence_migrates_legacy_options_without_mixing_accounts() {
 }
 
 #[test]
+fn rpc_editor_applies_templates_once_before_storing_local_activities() {
+    use crate::api::gateway::drain_queued_sends;
+    use crate::plugin_api::local_activity;
+
+    let mut rig = Rig::new();
+    plugins::natives::register("isLocalActivity", local_activity::contains);
+    rig.builtin("RPCEditor");
+    let panel = "replacedAppIds";
+    rig.ui_action("RPCEditor", panel, "add", None);
+    rig.ui_action("RPCEditor", panel, "set:0:appId", Some("555"));
+    rig.ui_action("RPCEditor", panel, "set:0:newName", Some("Edited :name:"));
+    rig.ui_action("RPCEditor", panel, "set:0:newDetails", Some(":name: / :large_text:"));
+    rig.ui_action("RPCEditor", panel, "type:0", Some("3"));
+    let original = json!({"application_id":"555","name":"Game","type":0,"assets":{"large_text":"Level"}});
+    drain_queued_sends();
+    for _ in 0..2 {
+        assert!(queue_local_activity("mock".to_owned(), original.clone()));
+        rig.pump();
+    }
+    let frames = drain_queued_sends();
+    assert_eq!(frames.len(), 1);
+    let frame: Value = serde_json::from_str(&frames[0]).unwrap();
+    let edited = frame["d"]["activities"].as_array().unwrap().last().unwrap();
+    assert_eq!(edited["name"], "Edited Game");
+    assert_eq!(edited["details"], "Game / Level");
+    assert_eq!(edited["type"], 3);
+    let outgoing = json!({"op":3,"name":"PRESENCE_UPDATE","d":{"activities":[edited, original]}});
+    let Some(Verdict::Replace(result)) = rig.before("equicord:out:PRESENCE_UPDATE", &outgoing.to_string()) else {
+        panic!("missing activity edits");
+    };
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["d"]["activities"], json!([edited, edited]));
+    assert!(queue_local_activity("mock".to_owned(), Value::Null));
+    rig.pump();
+    assert_eq!(local_activity::contains(&json!([edited])).unwrap(), false);
+    assert_eq!(drain_queued_sends().len(), 1);
+    rig.disable("RPCEditor");
+}
+
+#[test]
 fn batch11_tabs_rpc_spoilers_voicebuttons_and_friendcodes_plugins() {
     static VOICE_ACTIONS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
     let mut rig = Rig::new();
@@ -23046,17 +24470,16 @@ fn batch11_tabs_rpc_spoilers_voicebuttons_and_friendcodes_plugins() {
         "VOICE_STATE_UPDATE",
         r#"{"user_id":"100","channel_id":"77","guild_id":"55"}"#,
     );
-    let row = Row::Member {
-        guild: 55,
-        user: 100,
-        owner: false,
-    };
+    let row = Row::Voice { user: 100 };
     let payload =
-        json!({"rows":[{"type":"guild","guildId":"55","userId":"100","channelId":"","isOwner":false}]}).to_string();
+        json!({"rows":[{"type":"voice","guildId":"","userId":"100","channelId":"","isOwner":false}]}).to_string();
     assert!(for_row(row).is_empty());
     rig.after("equicord:member-decorators", &payload);
     let buttons = for_row(row);
     assert_eq!(buttons.len(), 3);
+    assert_eq!(buttons[0].tooltip.as_deref(), Some("Navigate to DMs"));
+    assert_eq!(buttons[1].tooltip.as_deref(), Some("Mute yourself"));
+    assert_eq!(buttons[2].tooltip.as_deref(), Some("Deafen yourself"));
     for button in &buttons[1..] {
         rig.after("equicord:member-decorator-click", button.click.as_deref().unwrap());
     }
@@ -23856,6 +25279,84 @@ fn account_panel_profiles_release_the_user_area_on_disable() {
     assert!(surface_classes::owners("userArea").contains(name));
     rig.disable(name);
     assert!(!surface_classes::owners("userArea").contains(name));
+}
+
+#[test]
+fn rich_presence_uses_named_assets_without_sharing_private_session_urls() {
+    let mut rig = Rig::new();
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name RichPresence\n"))
+        .unwrap();
+    let mut saved = Vec::new();
+    for (key, value) in [
+        ("enabled", json!(true)),
+        ("_migrated", json!(true)),
+        ("servicesEnabled", json!(true)),
+        ("abs_enabled", json!(true)),
+        ("abs_serverUrl", json!("https://books.invalid")),
+        ("abs_username", json!("reader")),
+        ("abs_password", json!("mock")),
+        ("px_enabled", json!(true)),
+        ("px_privacyMode", json!(true)),
+        ("px_serverUrl", json!("https://plex.invalid")),
+        ("px_token", json!("mock")),
+        ("px_username", json!("viewer")),
+        ("sfm_enabled", json!(false)),
+        ("jf_enabled", json!(false)),
+        ("gr_enabled", json!(false)),
+        ("nd_enabled", json!(false)),
+        ("tosu_enabled", json!(false)),
+    ] {
+        let path = format!("plugins.RichPresence.{key}");
+        saved.push((settings_model::value(&path), path.clone()));
+        settings_model::put(&path, value);
+    }
+    rig.load(
+        "RichPresence",
+        &[
+            "((equicord, fetch) => {\n",
+            code,
+            r#"
+        })({
+            ...equicord,
+            native: {...equicord.native, setLocalActivity(id, activity) {
+                if (activity) equicord.storage.set(id, activity);
+            }},
+            RestAPI: {
+                async get({url}) {
+                    if (url === "/oauth2/applications/1571314810077843628/assets") return {body:[{name:"plex",id:"11"}]};
+                    if (url === "/oauth2/applications/1381423044907503636/assets") return {body:[{name:"audiobookshelf",id:"22"}]};
+                    throw new Error("Unexpected asset request");
+                },
+                async post() { equicord.storage.set("external", true); }
+            }
+        }, async url => ({ok:true, json:async () => {
+            if (url.endsWith("/login")) return {user:{token:"mock"}};
+            if (url.endsWith("/listening-sessions")) return {sessions:[{updatedAt:Date.now(),mediaMetadata:{title:"Book"}}]};
+            if (url.includes("/status/sessions")) return {MediaContainer:{Metadata:[
+                {User:{title:"viewer"},Player:{state:"playing"},type:"episode",grandparentTitle:"Private",grandparentThumb:"/cover"}
+            ]}};
+            throw new Error("Unexpected service request");
+        }}));
+        "#,
+        ]
+        .concat(),
+    );
+    rig.pump();
+    let result = rig.storage("RichPresence");
+    rig.disable("RichPresence");
+    for (value, path) in saved {
+        settings_model::write_quiet(&path, value);
+    }
+    let plex = &result["RichPresence_Plex"];
+    assert_eq!(plex["assets"], json!({"large_image":"11"}));
+    assert_eq!(plex["details"], "Watching a TV Show");
+    assert_eq!(result["RichPresence_ABS"]["assets"]["large_image"], "22");
+    assert!(result["external"].is_null());
+    for private in ["Private", "mock", ".invalid"] {
+        assert!(!result.to_string().contains(private));
+    }
 }
 
 #[test]
@@ -25176,10 +26677,15 @@ fn clip_upload_retries_after_an_invalid_slot_and_sends_the_reserved_attachment()
             r#"
     })((store=>{
         let attempt = 0;
+        let picks = 0;
         const notices = [];
         return {...equicord,
             stores:{...equicord.stores,activeChannelId:()=>"44",me:()=>({id:"10"}),channel:()=>({type:1})},
-            files:{...equicord.files,pickFiles:async()=>[{name:"test.m4v",bytes:new Uint8Array([1,2,3])}]},
+            files:{...equicord.files,pickFiles:async()=>{
+                store.set("picked",true);
+                if (++picks === 2) return null;
+                return [{name:"test.m4v",bytes:new Uint8Array([1,2,3])}];
+            }},
             native:{...equicord.native,showToast(text){notices.push(text);store.set("notices",notices)}},
             RestAPI:{async post({url,body}){
                 if(url==="/channels/44/attachments"){
@@ -25193,14 +26699,26 @@ fn clip_upload_retries_after_an_invalid_slot_and_sends_the_reserved_attachment()
                 return {ok:true};
             }},
             ui:{...equicord.ui,modals:{...equicord.ui.modals,open(options){
+                store.set("initial",[!!store.get("picked"),options.footer.find(x=>x.action==="upload").disabled,
+                    options.body.children.find(x=>x.action==="metadata")?.value]);
                 Promise.resolve().then(async()=>{
+                    await options.onAction("upload");
+                    await options.onAction("select");
+                    await options.onAction("select");
+                    await options.onAction("Created at","invalid");
+                    store.set("invalid",store.get("disabled"));
+                    await options.onAction("Created at","2025-02-03T04:05:06Z");
+                    store.set("valid",!store.get("disabled"));
                     await options.onAction("Message","Replay");
                     await options.onAction("Spoiler");
                     await options.onAction("Application ID","11111111111111111");
                     await options.onAction("upload");
                     await options.onAction("upload");
                 });
-                return {update(){},close(){store.set("closed",true)}};
+                return {update({body,footer}){
+                    if(footer) store.set("disabled",footer.find(x=>x.action==="upload").disabled);
+                    if(body) store.set("title",body.children.find(x=>x.id==="Title")?.value);
+                },close(){store.set("closed",true)}};
             }}}
         };
     })(equicord.storage),async(url,{method,headers,body})=>{
@@ -25223,6 +26741,11 @@ fn clip_upload_retries_after_an_invalid_slot_and_sends_the_reserved_attachment()
     );
     rig.pump();
     let data = rig.storage(plugin);
+    assert_eq!(data["initial"], json!([false, true, false]), "{data}");
+    assert_eq!(data["invalid"], true);
+    assert_eq!(data["valid"], true);
+    assert_eq!(data["title"], "test");
+    assert_eq!(data["disabled"], true);
     assert_eq!(
         data["transfer"],
         json!(["https://upload.invalid/fixture", "PUT", "video/mp4", 1, 2, 3]),
@@ -25243,6 +26766,9 @@ fn clip_upload_retries_after_an_invalid_slot_and_sends_the_reserved_attachment()
     let attachment = &sent["attachments"][0];
     assert_eq!(attachment["is_spoiler"], true);
     assert_eq!(attachment["uploaded_filename"], "stored.m4v");
+    assert_eq!(attachment["filename"], "test.m4v");
+    assert_eq!(attachment["title"], "test");
+    assert_eq!(attachment["clip_created_at"], "2025-02-03T04:05:06.000Z");
     assert_eq!(attachment["application_id"], "11111111111111111");
     rig.disable(plugin);
 }
@@ -25269,14 +26795,22 @@ fn clip_upload_imports_unique_participants_and_preserves_manual_ids() {
             let count = 0;
             Promise.resolve().then(async()=>{
                 await options.onAction("Application ID","44444444444444444");
+                await options.onAction("select");
                 await options.onAction("metadata");
+                await options.onAction("select");
                 await options.onAction("Participant IDs","55555555555555555");
                 await options.onAction("Title","My replay");
                 await options.onAction("Created at","2025-02-03T04:05:06Z");
-                await options.onAction("metadata");
+                await options.onAction("File name","edited.mp4");
+                await options.onAction("select");
+                const pending = options.onAction("select");
+                await options.onAction("cancel");
+                await pending;
+                store.set("updates",count);
             });
-            return {update:({body})=>store.set("fields"+count++,
-                Object.fromEntries(body.children.filter(x=>x.type==="input").map(x=>[x.id,x.value])))};
+            return {close(){store.set("closed",true)},update:({body})=>{
+                if(body) store.set("fields"+count++,Object.fromEntries(body.children.filter(x=>x.type==="input").map(x=>[x.id,x.value])));
+            }};
         }}}
     }))(equicord.storage));
     "#].concat());
@@ -25292,17 +26826,60 @@ fn clip_upload_imports_unique_participants_and_preserves_manual_ids() {
     );
     rig.pump();
     let data = rig.storage(plugin);
-    assert_eq!(data["fields0"]["Title"], "Game", "{data}");
-    assert_eq!(data["fields0"]["Created at"], "2024-01-01T00:00:00.000Z");
-    assert_eq!(data["fields1"]["Title"], "My replay");
-    assert_eq!(data["fields1"]["Created at"], "2025-02-03T04:05:06Z");
-    assert_eq!(data["fields0"]["Application ID"], "44444444444444444");
+    assert_eq!(data["fields0"]["Title"], "test", "{data}");
+    assert_eq!(data["fields0"]["Participant IDs"], "");
+    assert_eq!(data["fields2"]["Title"], "Game");
+    assert_eq!(data["fields2"]["Created at"], data["fields0"]["Created at"]);
+    assert_eq!(data["fields3"]["Created at"], "2025-02-03T04:05:06Z");
+    assert_eq!(data["fields2"]["Application ID"], "44444444444444444");
     assert_eq!(
-        data["fields0"]["Participant IDs"],
+        data["fields2"]["Participant IDs"],
         "22222222222222222, 33333333333333333"
     );
-    assert_eq!(data["fields1"]["Participant IDs"], "55555555555555555");
+    assert_eq!(data["fields3"]["Participant IDs"], "55555555555555555");
+    assert_eq!(data["fields3"]["File name"], "edited.mp4");
+    assert_eq!(data["closed"], true);
+    assert_eq!(data["updates"], 4);
     rig.disable(plugin);
+}
+
+#[test]
+fn console_janitor_level_checkboxes_control_the_logger() {
+    let mut rig = Rig::new();
+    rig.builtin("ConsoleJanitor");
+    settings_model::set("plugins.ConsoleJanitor.disableLoggers", true);
+    let view = rig.render_ui("ConsoleJanitor", "allowLevel").unwrap();
+    let row = &view["children"][1];
+    assert_eq!(row["type"], "row");
+    let boxes = row["children"].as_array().unwrap();
+    assert_eq!(boxes.len(), 6);
+    for (index, level) in ["error", "warn", "trace", "log", "info", "debug"].iter().enumerate() {
+        assert_eq!(boxes[index]["type"], "checkbox");
+        assert_eq!(boxes[index]["action"], format!("toggle:{level}"));
+        assert_eq!(boxes[index]["value"], index == 0);
+    }
+    rig.ui_action("ConsoleJanitor", "allowLevel", "toggle:warn", None);
+    rig.ui_action("ConsoleJanitor", "allowLevel", "toggle:error", None);
+    rig.pump();
+    let view = rig.render_ui("ConsoleJanitor", "allowLevel").unwrap();
+    assert_eq!(view["children"][1]["children"][1]["value"], true);
+    assert_eq!(view["children"][1]["children"][0]["value"], false);
+    rig.load(
+        "LevelProbe",
+        r#"
+        const seen = [];
+        for (const [level, message] of [["warn","allowed"],["error","hidden"],["error","[GatewaySocket] allowed"]]) {
+            console[level](message, { toJSON() { seen.push(message); } });
+        }
+        equicord.storage.set("seen",seen);
+    "#,
+    );
+    rig.pump();
+    assert_eq!(
+        rig.storage("LevelProbe")["seen"],
+        json!(["allowed", "[GatewaySocket] allowed"])
+    );
+    rig.disable("ConsoleJanitor");
 }
 
 #[test]
@@ -25530,6 +27107,70 @@ fn batch15_animalese_client_theme_font_loader_keyboard_sounds_and_media_plugins(
     );
 
     crate::api::state::reset();
+}
+
+#[test]
+fn better_backreading_syncs_history_for_the_current_account() {
+    use crate::api::{datastore, state};
+    use crate::patches::better_backreading::position;
+
+    let _rig = Rig::new();
+    let key = "BetterBackreading:positions:v1:848339671629299742";
+    let ready = r#"{"user":{"id":"848339671629299742","username":"thororen"}}"#;
+    state::ingest("READY", ready);
+    let manual = r#"{"channel_id":"11","message_id":"42","manual":true}"#;
+    settings_model::set("plugins.BetterBackreading.enabled", false);
+    state::ingest("MESSAGE_ACK", manual);
+    assert!(datastore::get(None, key).is_none());
+    settings_model::set("plugins.BetterBackreading.enabled", true);
+    state::ingest("MESSAGE_ACK", manual);
+    let mut saved = datastore::get(None, key).unwrap();
+    assert_eq!(saved["version"], 1);
+    assert_eq!(saved["channels"]["11"]["readThroughMessageId"], "42");
+    let view = json!({"messageId":"38","offset":-3.5});
+    saved["channels"]["11"]["view"] = view.clone();
+    datastore::set(None, key.to_owned(), saved.clone()).unwrap();
+    assert_eq!(position(11, 0).view, Some(38));
+    assert_eq!(position(11, 0).read_through, 42);
+    state::ingest("MESSAGE_ACK", r#"{"channel_id":"11","message_id":"41"}"#);
+    state::ingest("MESSAGE_ACK", r#"{"channel_id":"11","message_id":"55","ack_type":1}"#);
+    state::ingest("READY", r#"{"user":{"id":"1","username":"nobody"}}"#);
+    assert_eq!(position(11, 0), Default::default());
+    state::ingest("CHANNEL_DELETE", r#"{"id":"11"}"#);
+    assert_eq!(datastore::get(None, key), Some(saved));
+    state::ingest("READY", ready);
+    state::ingest("MESSAGE_ACK", r#"{"channel_id":"11","message_id":"42"}"#);
+    let record = &datastore::get(None, key).unwrap()["channels"]["11"];
+    assert_eq!(record["view"], view);
+    assert!(record.get("readThroughMessageId").is_none());
+    state::ingest("MESSAGE_ACK", manual);
+    assert!(
+        datastore::get(None, key).unwrap()["channels"]["11"]
+            .get("view")
+            .is_none()
+    );
+    state::ingest("THREAD_DELETE", r#"{"id":"11"}"#);
+    assert!(datastore::get(None, key).is_none());
+    assert_eq!(position(11, 0), Default::default());
+    state::ingest("MESSAGE_ACK", manual);
+    state::ingest("MESSAGE_ACK", r#"{"channel_id":"11","message_id":"43"}"#);
+    assert!(datastore::get(None, key).is_none());
+    let newer = json!({"version":2,"channels":{"11":{"updatedAt":0}}});
+    datastore::set(None, key.to_owned(), newer.clone()).unwrap();
+    state::ingest("READY", ready);
+    state::ingest("MESSAGE_ACK", manual);
+    assert_eq!(position(11, 0), Default::default());
+    assert_eq!(datastore::get(None, key), Some(newer));
+    datastore::set(
+        None,
+        key.to_owned(),
+        json!({"version":1,"channels":{"11":{"updatedAt":0,"view":null}}}),
+    )
+    .unwrap();
+    state::ingest("READY", ready);
+    assert!(datastore::get(None, key).is_none());
+    settings_model::remove("plugins.BetterBackreading.enabled");
+    state::reset();
 }
 
 #[test]
@@ -26046,7 +27687,6 @@ fn user_settings_proto_get_update_and_ingest() {
 fn backend_user_settings_local_socket_and_debug_info() {
     let mut rig = Rig::new();
     crate::api::state::reset();
-    let _ = crate::api::gateway::drain_queued_sends();
     let rest_log = rig.record_rest();
 
     // 1. userSettings: READY + USER_SETTINGS_UPDATE + update() PATCH
@@ -26235,7 +27875,25 @@ fn backend_user_settings_local_socket_and_debug_info() {
     });
 
     settings_model::put("plugins.OrbolayBridge.port", json!(ws_port));
-    rig.builtin("OrbolayBridge");
+    settings_model::set("plugins.OrbolayBridge.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name OrbolayBridge\n"))
+        .unwrap();
+    rig.load(
+        "OrbolayBridge",
+        &[
+            "((equicord) => {\n",
+            code,
+            r#"
+        })({...equicord, native: {...equicord.native, disconnectVoice() {
+            equicord.storage.set("disconnected", true);
+            return true;
+        }}});
+        "#,
+        ]
+        .concat(),
+    );
     // Pump incoming LocalWsEvent tasks until server finishes
     for i in 0..60 {
         rig.pump();
@@ -26264,14 +27922,7 @@ fn backend_user_settings_local_socket_and_debug_info() {
             .iter()
             .any(|m| m["userId"] == "300" && m["username"] == "Sam" && m["avatarUrl"] == "av")
     );
-    let gw_sent = crate::api::gateway::drain_queued_sends();
-    assert!(
-        gw_sent.iter().any(|s| {
-            let v: Value = serde_json::from_str(s).unwrap();
-            v["op"] == 4 && v["d"]["channel_id"].is_null()
-        }),
-        "OrbolayBridge DISCONNECT should queue gateway op 4 disconnect: {gw_sent:?}"
-    );
+    assert_eq!(rig.storage("OrbolayBridge")["disconnected"], true);
     rig.disable("OrbolayBridge");
     assert_eq!(crate::api::local_net::active_count(), 0);
     settings_model::put("plugins.OrbolayBridge.port", json!(6888));
@@ -26353,9 +28004,9 @@ fn better_audio_scales_the_spectrum_and_colors_the_waveform_for_full_and_short_f
         201,
         json!({
             "attachments": [
-                {"id":"10","filename":"quiet.wav","url":"https://example.org/quiet.wav"},
-                {"id":"11","filename":"signal.wav","url":"https://example.org/signal.wav"},
-                {"id":"12","filename":"tail.wav","url":"https://example.org/tail.wav"}
+                {"id":"10","filename":"quiet.wav","url":"https://cdn.discordapp.com/quiet.wav"},
+                {"id":"11","filename":"signal.wav","url":"https://media.discordapp.net/signal.wav"},
+                {"id":"12","filename":"tail.wav","url":"https://cdn.discordapp.com/tail.wav"}
             ]
         }),
     );
@@ -26397,12 +28048,22 @@ fn better_audio_analyzes_only_the_selected_attachment_and_stops_on_disable() {
         200,
         json!({
             "attachments": [
-                {"id": "201", "filename": "image.png", "url": "https://example.com/image.png"},
-                {"id": "202", "filename": "clip.wav", "url": "https://example.com/clip.wav"}
+                {"id": "201", "filename": "image.png", "url": "https://cdn.discordapp.com/image.png"},
+                {"id": "202", "filename": "clip.wav", "url": "https://media.discordapp.net/clip.wav?ex=123"},
+                {"id": "203", "filename": "other.wav", "url": "https://example.com/other.wav"},
+                {"id": "204", "filename": "other.wav", "url": "https://cdn.discordapp.com.example.org/other.wav"},
+                {"id": "205", "filename": "other.wav", "url": "https://media.discordapp.net@example.org/other.wav"},
+                {"id": "206", "filename": "other.wav", "url": "http://cdn.discordapp.com/other.wav"}
             ]
         }),
     );
     assert_eq!(row["children"].as_array().unwrap().len(), 1);
+    rig.after(
+        "equicord:extension-action",
+        &json!({"slot":"message_accessory", "owner":"BetterAudioPlayer", "id":"BetterAudioPlayer", "action":"100:200:203"})
+            .to_string(),
+    );
+    rig.pump();
     assert!(take_ops().is_empty());
     let action = &row["children"][0]["action"];
     rig.after(
@@ -26413,7 +28074,7 @@ fn better_audio_analyzes_only_the_selected_attachment_and_stops_on_disable() {
     rig.pump();
     let ops = take_ops();
     assert!(
-        matches!(ops.as_slice(), [(_, _, Op::Analyze(sound)), (_, _, Op::Play { .. })] if sound.audio == "https://example.com/clip.wav"),
+        matches!(ops.as_slice(), [(_, _, Op::Analyze(sound)), (_, _, Op::Play { .. })] if sound.audio == "https://media.discordapp.net/clip.wav?ex=123"),
         "{ops:?}, action {action}"
     );
     rig.engine.handle(Task::AudioEvent {
@@ -27050,6 +28711,7 @@ fn menu_rows_use_only_the_current_role_or_expression() {
             "s",
         ),
         ("InRole", "dev-context", "vc-view-inrole", "roleId", "r"),
+        ("ViewRaw", "dev-context", "vc-view-role-raw", "roleId", "r"),
         ("BetterRoleContext", "dev-context", "vc-copy-role-color", "roleId", "r"),
         ("ShowRolesInChat", "dev-context", "vc-toggle-role-chat", "roleId", "r"),
     ] {
@@ -27306,7 +28968,8 @@ fn better_role_dot_copies_rendered_colors_and_respects_the_profile_option() {
             "((equicord) => {\n",
             code,
             r#"
-            })({...equicord, native: {...equicord.native, showToast() {},
+            })({...equicord, native: {...equicord.native,
+                showToast(text, kind) { equicord.storage.set("toast", [text, kind]); },
                 copyToClipboard(text) {equicord.storage.set("copied", text); return true;}
             }});
             "#,
@@ -27317,6 +28980,7 @@ fn better_role_dot_copies_rendered_colors_and_respects_the_profile_option() {
     let profile = r#"{"guildId":"55","roleId":"11"}"#;
     rig.after(click, r##"{"color":"#123abc"}"##);
     assert_eq!(rig.storage(plugin)["copied"], "#123abc");
+    assert_eq!(rig.storage(plugin)["toast"], json!(["Copied to clipboard!", "success"]));
     rig.after(click, profile);
     rig.after(click, r#"{"color":"invalid"}"#);
     assert_eq!(rig.storage(plugin)["copied"], "#123abc");
@@ -27651,6 +29315,7 @@ fn a_member_list_decorator_shows_in_the_lists_it_is_for_and_gets_its_clicks() {
                     onClick: () => equicord.storage.set("clicked", user.id),
                 },
             ],
+            renderVoiceUserDecorator: ({ user }) => ({ text: "voice " + user.id }),
             start() {
                 equicord.memberListDecorators.addMemberListDecorator("dms", () => ({ text: "dm only" }), "dms");
                 equicord.memberListDecorators.addMemberListDecorator("guilds", () => ({ text: "guild only" }), "guilds");
@@ -27665,17 +29330,21 @@ fn a_member_list_decorator_shows_in_the_lists_it_is_for_and_gets_its_clicks() {
         owner: true,
     };
     let dm = Row::Dm { channel: 77 };
+    let voice = Row::Voice { user: 1 };
     let texts = |row: Row| -> Vec<String> { for_row(row).into_iter().filter_map(|shown| shown.text).collect() };
     assert!(texts(member).is_empty());
     assert!(texts(dm).is_empty());
+    assert!(texts(voice).is_empty());
     let rows = json!({ "rows": [
         { "type": "guild", "guildId": "55", "userId": "1", "channelId": "", "isOwner": true },
         { "type": "dm", "guildId": "", "userId": "", "channelId": "77", "isOwner": false },
+        { "type": "voice", "guildId": "", "userId": "1", "channelId": "", "isOwner": false },
         { "type": "guild", "guildId": "55", "userId": "2", "channelId": "", "isOwner": false },
     ] });
     rig.after("equicord:member-decorators", &rows.to_string());
     assert_eq!(texts(member), ["guild,1,,true,55", "guild only"]);
     assert_eq!(texts(dm), ["dm,848339671629299742,77,,", "dm only"]);
+    assert_eq!(texts(voice), ["voice 1"]);
     assert_eq!(for_row(member)[0].background, Some([0.0, 0.0, 1.0, 1.0]));
 
     let click = for_row(dm)[0].click.clone().unwrap();
@@ -28930,6 +30599,7 @@ fn a_backend_that_only_answers_v1_is_used_as_v1() {
 #[test]
 fn cloud_calls_answer_the_plugin_when_they_end() {
     let mut rig = Rig::new();
+    settings_model::set("cloud.authenticated", true);
     crate::api::rest::set_test_mock(Some(|request: &Value| {
         let status = if request["path"] == "/users/@me" { 200 } else { 404 };
         Ok(crate::api::rest::Response {
@@ -29637,13 +31307,21 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
             })({
                 ...equicord,
                 stores: { ...equicord.stores, me: () => ({ id: "848339671629299742", username: "thororen" }) },
+                native: { ...equicord.native, openExternal: url => equicord.storage.set("opened", url) },
                 ui: {
                     ...equicord.ui,
                     modals: {
                         ...equicord.ui.modals,
+                        confirm(options) {
+                            equicord.storage.set("prompt", options.body);
+                            options.onConfirm();
+                        },
                         open(options) {
                             equicord.storage.set("body", options.body);
                             Promise.resolve().then(async () => {
+                                await options.onAction("badge:2:3");
+                                await options.onAction("badge:2:1");
+                                await options.onAction("expand:2");
                                 await options.onAction("draft", "hello");
                                 await options.onAction("emojis");
                                 await options.onAction("emoji:🔥");
@@ -29655,7 +31333,13 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
             }, async () => ({
                 ok: true,
                 json: async () => ({ reviewCount: 2, reviews: [
-                    { id: 2, score: -4, comment: "hello", sender: { username: "nobody", discordID: "1", profilePhoto: "https://example.com/photo.png" } },
+                    { id: 2, score: -4, comment: "a".repeat(201), sender: {
+                        username: "nobody", discordID: "1", profilePhoto: "https://example.com/photo.png",
+                        badges: [
+                            {name:"First"}, {name:"Second", redirectURL:"javascript:void(0)"}, {name:"Third"},
+                            {name:"Supporter", icon:"https://example.invalid/badge.png", redirectURL:"https://example.invalid/support"}
+                        ]
+                    } },
                     { id: 3, score: 1, comment: "mine", sender: { username: "thororen", discordID: "848339671629299742" } }
                 ] })
             }));
@@ -29673,6 +31357,19 @@ fn reviewdb_shows_photos_and_keeps_the_viewers_review_outside_the_scroll() {
     let rows = body[0]["children"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["children"][0]["src"], "https://example.com/photo.png");
+    let meta = &rows[0]["children"][1]["children"][0]["children"];
+    assert_eq!(meta[0]["action"], "profile:2");
+    assert!(meta[2]["action"].is_null());
+    assert_eq!(meta[4]["action"], "badge:2:3");
+    assert_eq!(meta[4]["children"][0]["tooltip"], "Supporter");
+    assert_eq!(meta[4]["children"][0]["size"], 22);
+    assert_eq!(result["prompt"], "https://example.invalid/support");
+    assert_eq!(result["opened"], result["prompt"]);
+    let content = &rows[0]["children"][1]["children"];
+    assert_eq!(content[1]["text"], "a".repeat(200) + "...");
+    assert_eq!(content[2]["action"], "expand:2");
+    let updated = &result["updated"]["children"][0]["children"][0]["children"][1]["children"];
+    assert_eq!(updated[1]["text"], "a".repeat(201));
     assert_eq!(rows[0]["children"][2]["text"], "-4");
     assert_eq!(rows[0]["children"][3]["children"][0]["action"], "up:2");
     assert_eq!(body[1]["children"][0]["children"][1]["children"][1]["text"], "mine");
@@ -29788,6 +31485,10 @@ fn usrbg_shares_the_banner_index_and_respects_nitro_priority() {
     test_sections(user + 1, true);
     rig.pump();
     assert_eq!(test_sections(user + 1, true)[0].2["type"], "image");
+    assert_eq!(
+        crate::plugin_api::profile_sections::usrbg_source(user + 1, true),
+        Some("https://example.invalid/usrbg/v2/848339671629299743?b".into())
+    );
     rig.disable("USRBG");
     assert!(lookup().is_null());
     settings_model::set("plugins.USRBG.nitroFirst", true);
@@ -29876,7 +31577,7 @@ fn profile_collections_hide_empty_songs_and_system_only_reviews() {
 #[test]
 fn song_spotlight_limits_popout_cards_and_shows_the_full_profile_list() {
     use crate::components::settings::tabs::plugins::dispatch_ext_action;
-    use crate::plugin_api::profile_sections::{select_tab, test_modal_sections, test_sections, test_tabs};
+    use crate::plugin_api::profile_sections::{start_tab, test_modal_sections, test_sections, test_tabs};
     let mut rig = Rig::new();
     let plugin = "SongSpotlight";
     settings_model::set("plugins.SongSpotlight.enabled", true);
@@ -29917,12 +31618,25 @@ fn song_spotlight_limits_popout_cards_and_shows_the_full_profile_list() {
         children[1]["children"][2]["action"],
         "preview:https://music.apple.com/song/12"
     );
-    assert_eq!(children[2]["action"], user.to_string());
-    test_tabs(user);
+    assert_eq!(children[2]["label"], "Show 1 more");
+    test_sections(user, true);
+    rig.pump();
+    dispatch_ext_action(
+        "profile_section",
+        plugin,
+        plugin,
+        children[2]["action"].as_str().unwrap(),
+        None,
+    );
+    rig.pump();
+    assert_eq!(test_sections(user, false)[0].2["children"][2]["type"], "row");
+    assert_eq!(test_sections(user, true)[0].2["children"][2]["label"], "Show 1 more");
+    start_tab(user, plugin, plugin);
     rig.pump();
     assert!(test_modal_sections(user).is_empty());
-    select_tab(user, Some((plugin, plugin)));
-    rig.pump();
+    assert_eq!(test_tabs(user).1, Some(0));
+    start_tab(user, plugin, "missing");
+    assert_eq!(test_tabs(user).1, Some(0));
     let full = test_tabs(user).0;
     assert_eq!(full[0].0, "Song Spotlight");
     let cover = &full[0].1["children"][0]["children"][0];
@@ -30172,6 +31886,8 @@ fn profile_collections_show_four_icons_when_no_overflow_tile_is_needed() {
             r#"
             })({
                 ...equicord,
+                ui: {...equicord.ui, profileTabs: {...equicord.ui.profileTabs,
+                    open: user => equicord.storage.set("openedTab", user)}},
                 stores: {
                     ...equicord.stores,
                     profile: id => ({ connected_accounts: [{ type: "github", name: id === "123456789012345678" ? "orgonly" : "thororen" }] }),
@@ -30201,7 +31917,11 @@ fn profile_collections_show_four_icons_when_no_overflow_tile_is_needed() {
         .map(|(_, _, node, collection)| {
             assert!(*collection);
             assert_eq!(node["type"], "profile_collection");
-            let expected = if node["count"] == 4 { 4 } else { 3 };
+            let expected = if node["count"] == 4 || node["label"] == "Song Spotlight" {
+                4
+            } else {
+                3
+            };
             assert_eq!(node["previews"].as_array().unwrap().len(), expected);
             (node["label"].as_str().unwrap(), node["count"].as_u64().unwrap())
         })
@@ -30218,6 +31938,14 @@ fn profile_collections_show_four_icons_when_no_overflow_tile_is_needed() {
         "https://raw.githubusercontent.com/github/explore/main/topics/markdown/markdown.png"
     );
     assert_eq!(rows[2].2["previews"][0]["src"], "https://example.com/art.jpg");
+    assert_eq!(rows[2].2["previews"][3]["src"], "https://example.com/art.jpg");
+    rig.click(
+        "profile_collection",
+        "SongSpotlight",
+        "SongSpotlight",
+        json!({"action":rows[2].2["action"]}),
+    );
+    assert_eq!(rig.storage("SongSpotlight")["openedTab"], user.to_string());
     let org_user = 123456789012345678;
     test_sections(org_user, false);
     rig.pump();
@@ -30417,6 +32145,57 @@ fn github_repos_retries_a_failed_tab_without_reloading_on_each_render() {
     rig.pump();
     assert_eq!(test_tabs(user).0[0].1["text"], "No public repositories.");
     rig.disable(plugin);
+}
+
+#[test]
+fn show_connections_displays_accounts_while_github_organizations_load() {
+    use crate::plugin_api::profile_sections::{test_modal_sections, test_sections};
+    let mut rig = Rig::new();
+    let plugin = "ShowConnections";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ShowConnections\n"))
+        .unwrap();
+    settings_model::set("plugins.ShowConnections.enabled", true);
+    settings_model::set("plugins.ShowConnections.showOnModal", true);
+    settings_model::set("plugins.ShowConnections.showGithubOrgs", true);
+    rig.load(
+        plugin,
+        &[
+            "((equicord,fetch)=>{\n",
+            code,
+            r#"
+        })({...equicord,stores:{...equicord.stores,profile:()=>({
+            connected_accounts:[{type:"github",name:"dev"},{type:"twitch",name:"viewer"}]
+        })}},url=>new Promise(resolve=>{
+            equicord.storage.set("calls",(equicord.storage.get("calls")??0)+1);
+            equicord.gateway.on("TEST_ORGS",()=>resolve({ok:true,json:async()=>[{login:"example"}]}));
+        }));
+    "#,
+        ]
+        .concat(),
+    );
+    let user = 848339671629299742;
+    test_sections(user, false);
+    test_sections(user, true);
+    test_modal_sections(user);
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["calls"], 1);
+    let initial = &test_sections(user, false)[0].2["children"];
+    assert_eq!(initial[0]["action"], "https://github.com/dev");
+    assert_eq!(initial[1]["action"], "https://www.twitch.tv/viewer");
+    rig.after("TEST_ORGS", "{}");
+    rig.pump();
+    for sections in [
+        test_sections(user, false),
+        test_sections(user, true),
+        test_modal_sections(user),
+    ] {
+        let children = &sections[0].2["children"];
+        assert_eq!(children[1]["action"], "https://github.com/example");
+        assert_eq!(children[2]["action"], "https://www.twitch.tv/viewer");
+    }
+    assert_eq!(rig.storage(plugin)["calls"], 1);
 }
 
 #[test]
@@ -31579,13 +33358,16 @@ fn view_icons_opens_animated_profile_banners_and_group_icons_in_image_modals() {
     );
     let banner = rig.storage(plugin)["image"].clone();
     assert_eq!(banner["height"], 288);
+    assert_eq!(banner["animated"], true);
     assert_eq!(
         banner["src"],
         "https://cdn.discordapp.com/banners/248339671629299742/a_banner.webp?size=1024&animated=true"
     );
     rig.click("header_bar", plugin, plugin, json!({}));
     let icon = rig.storage(plugin)["image"].clone();
-    assert_eq!(icon["height"], 720);
+    assert_eq!(icon["animated"], false);
+    assert_eq!(icon["width"], 512);
+    assert_eq!(icon["height"], 512);
     assert_eq!(
         icon["src"],
         "https://cdn.discordapp.com/channel-icons/123/group.png?size=1024"
@@ -31680,7 +33462,8 @@ fn sidebar_chat_keeps_message_changes_while_loading_history() {
     crate::api::state::reset();
     crate::api::rest::set_test_mock(Some(|req: &Value| {
         assert_eq!(req["method"], "GET");
-        assert!(req["path"].as_str().unwrap().starts_with("/channels/154/messages"));
+        let path = req["path"].as_str().unwrap();
+        assert!(path.starts_with("/channels/154/messages") || path.starts_with("/channels/155/messages"));
         let text = json!([
             {"id":"4","content":"duplicate"},
             {"id":"3","content":"bulk deleted"},
@@ -31707,9 +33490,12 @@ fn sidebar_chat_keeps_message_changes_while_loading_history() {
             "((equicord) => {\n",
             code,
             r#"
-        })({...equicord, native:{...equicord.native,
-            openChannel(...args) { equicord.storage.set("jump",args); return true; }
-        }});
+        })({...equicord,
+            stores: {...equicord.stores, activeChannelId: () => "155",
+                channel: id => ({id, type:0, name:"channel" + id, guild_id:"17"})},
+            native:{...equicord.native,
+                openChannel(...args) { equicord.storage.set("jump",args); return true; }}
+        });
         "#,
         ]
         .concat(),
@@ -31741,9 +33527,22 @@ fn sidebar_chat_keeps_message_changes_while_loading_history() {
     let jump = &panel["children"][1]["children"][1]["action"];
     rig.click("header_bar", plugin, "sidebar-chat", json!({"action":jump}));
     rig.click("header_bar", plugin, "sidebar-chat", json!({"action":"jump:2"}));
-    rig.click("header_bar", plugin, "sidebar-chat", json!({"action":"close"}));
     assert_eq!(lines, ["Ada: edited", "Unknown: new"]);
-    assert_eq!(rig.storage(plugin)["jump"], json!(["154", null, "1"]));
+    assert_eq!(rig.storage(plugin)["jump"], json!(["154", "17", "1"]));
+    let switch = panel["children"].as_array().unwrap().last().unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|button| button["label"] == "Switch Channels")
+        .expect("switch available on the first sidebar chat");
+    rig.click("header_bar", plugin, "sidebar-chat", json!({"action":switch["action"]}));
+    assert_eq!(rig.storage(plugin)["jump"], json!(["154", "17"]));
+    let switched = crate::plugin_api::extensions::all_entries()
+        .into_iter()
+        .find(|entry| entry.owner == plugin && entry.slot == "header_bar")
+        .unwrap();
+    assert_eq!(switched.meta["popout"]["children"][0]["title"], "channel155");
+    rig.click("header_bar", plugin, "sidebar-chat", json!({"action":"close"}));
     rig.disable(plugin);
 }
 
@@ -31806,14 +33605,17 @@ fn channel_badges_configure_rows_and_remove_them_on_stop() {
         Ok(json!(true))
     });
     settings_model::set("plugins.ChannelBadges.showVoiceBadge", false);
-    settings_model::put("plugins.ChannelBadges.textBadgeLabel", json!("Chat"));
+    settings_model::put("plugins.ChannelBadges.textBadgeLabel", json!("\u{a0}Chat\u{a0}"));
     settings_model::put("plugins.ChannelBadges.textBadgeColor", json!("#ff8800"));
     rig.builtin("ChannelBadges");
     let settings = LAST.lock().unwrap().clone();
-    assert_eq!(settings[0]["0"], json!({"text":"Chat","color":"#ff8800"}));
+    assert_eq!(settings[0]["0"]["text"], "\u{a0}Chat\u{a0}");
+    assert_eq!(settings[0]["0"]["color"], "#ff8800");
+    assert_eq!(settings[0]["0"]["defaultColor"], "#5865f2");
     assert!(settings[0].get("2").is_none());
     assert_eq!(settings[0]["11"]["text"], "Thread");
     assert_eq!(settings[0]["nsfw"]["color"], "#e91e63");
+    assert_eq!(settings[0]["nsfw"]["defaultColor"], "#e91e63");
     assert_eq!(settings[1], false);
     assert!(
         !crate::plugin_api::extensions::all_entries()
@@ -31954,6 +33756,45 @@ fn character_counter_keeps_selection_on_refresh_and_clears_it_on_switch() {
             .any(|entry| entry.owner == "CharacterCounter")
     );
     extensions::clear_active_channel();
+}
+
+#[test]
+fn preview_message_uses_the_current_author_and_ignores_stale_channels() {
+    use crate::api::{gateway, state};
+
+    let mut rig = Rig::new();
+    state::reset();
+    state::ingest("READY", r#"{"user":{"id":"42","username":"Ada"}}"#);
+    plugins::natives::register("getDraft", |args| {
+        Ok(json!(if args[0] == "3" { "hello" } else { "other" }))
+    });
+    gateway::enable_local();
+    rig.builtin("PreviewMessage");
+    rig.after("equicord:channel-select", r#"{"channelId":"3"}"#);
+    rig.pump();
+    rig.click(
+        "chat_button",
+        "PreviewMessage",
+        "preview-message",
+        json!({"channelId":"2"}),
+    );
+    assert!(!gateway::has_local_frames());
+    rig.click(
+        "chat_button",
+        "PreviewMessage",
+        "preview-message",
+        json!({"channelId":"3"}),
+    );
+    let frame = gateway::next_local_frame().unwrap();
+    let event: Value = serde_json::from_slice(&frame.bytes).unwrap();
+    assert_eq!(event["d"]["channel_id"], "3");
+    assert_eq!(event["d"]["content"], "hello");
+    assert_eq!(event["d"]["author"]["id"], "42");
+    assert_eq!(event["d"]["author"]["bot"], false);
+    assert!(!gateway::has_local_frames());
+    rig.disable("PreviewMessage");
+    gateway::disable_local();
+    state::reset();
 }
 
 #[test]
@@ -32116,26 +33957,40 @@ fn server_info_opens_profiles_and_lists_shared_guild_icons() {
         .find(|(_, code)| code.starts_with("// @name ServerInfo\n"))
         .unwrap();
     settings_model::set("plugins.ServerInfo.enabled", true);
+    settings_model::put("plugins.ServerInfo.sorting", json!("displayname"));
     rig.load(plugin,&["((equicord)=>{\n",code,r#"
         })({...equicord,
+            gateway:{...equicord.gateway,send(op,data){
+                equicord.storage.set("requests",[...(equicord.storage.get("requests")??[]),[op,data]]);
+            }},
             stores:{...equicord.stores,guilds:()=>Array.from({length:4},(_,i)=>({
-                id:String(i+1),name:"Guild "+i,icon:i===0?"a_one":null,members:[{user_id:"42"}]
-            })),guild:()=>({id:"1",members:[{user_id:"42"}]})},
+                id:String(i+1),name:"Guild "+i,icon:i===0?"a_one":null,members:i===3?[{user_id:"43"}]:[{user_id:"43"},{user_id:"42"}]
+            })),guild:()=>({id:"1",members:[{user_id:"42",avatar:"a_owner"},{user_id:"43"}]}),
+            user:id=>({id,username:id==="43"?"Zulu":"Alice"}),friends:()=>[{id:"42"},{id:"44"}]},
             native:{...equicord.native,openUserProfile:id=>equicord.storage.set("user",id)},
             RestAPI:{...equicord.RestAPI,get:async()=>({body:{id:"1",name:"Guild",icon:"a_one",banner:"two",owner_id:"42"}})},
             ui:{...equicord.ui,modals:{...equicord.ui.modals,open(opts) {
                 if(opts.body.type==="image") {
-                    equicord.storage.set("large"+opts.body.height,opts.body.src);
+                    equicord.storage.set(opts.title==="Alice"?"owner":"large"+opts.body.height,opts.body.src);
                     return {};
                 }
                 Promise.resolve().then(()=>{
                     opts.onAction("icon");
                     opts.onAction("banner");
+                    opts.onAction(opts.body.children.at(-1).children[1].children[0].action);
                     opts.onAction("tab:mutual");
+                    opts.onAction("tab:friends");
+                    opts.onAction("tab:mutual");
+                    opts.onAction("tab:friends");
                 });
                 return {update({body}) {
+                    if(body.children[1].active==="friends") {
+                        equicord.storage.set("friends",body.children.at(-1).children.map(row=>row.action));
+                        return;
+                    }
                     const row=body.children.at(-1).children[0];
                     equicord.storage.set("row",row);
+                    equicord.storage.set("other",body.children.at(-1).children[1]);
                     opts.onAction(row.action);
                 }};
             }}}
@@ -32164,7 +34019,94 @@ fn server_info_opens_profiles_and_lists_shared_guild_icons() {
     );
     assert_eq!(data["user"], "42");
     assert_eq!(data["row"]["children"][2]["name"], "Guild 0");
-    assert_eq!(data["row"]["children"][5]["text"], "+1");
+    assert_eq!(data["other"]["children"][5]["text"], "+1");
+    assert_eq!(
+        data["owner"],
+        "https://cdn.discordapp.com/guilds/1/users/42/avatars/a_owner.gif?size=2048"
+    );
+    assert_eq!(data["requests"], json!([[8, {"guild_id":"1","user_ids":["44"]}]]));
+    rig.after(
+        "GUILD_MEMBERS_CHUNK",
+        r#"{"guild_id":"2","members":[{"user":{"id":"44"}}]}"#,
+    );
+    assert_eq!(rig.storage(plugin)["friends"], json!(["user:42"]));
+    rig.after(
+        "GUILD_MEMBERS_CHUNK",
+        r#"{"guild_id":"1","members":[{"user":{"id":"44","username":"Bob"}}]}"#,
+    );
+    assert_eq!(rig.storage(plugin)["friends"], json!(["user:42", "user:44"]));
+}
+
+#[test]
+fn view_raw_uses_the_selected_role_cached_profile_and_forwarded_copy() {
+    let mut rig = Rig::new();
+    let plugin = "ViewRaw";
+    settings_model::set("plugins.ViewRaw.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name ViewRaw\n"))
+        .unwrap();
+    rig.load(
+        plugin,
+        &[
+            "((equicord)=>{\n",
+            code,
+            r#"
+    })({...equicord,stores:{...equicord.stores,
+        guild:()=>({roles:[{id:"1",name:"first"},{id:"2",name:"second"}]}),
+        profile:(id,guild)=>guild==="10"?{guild_member_profile:{bio:"server"}}:
+            {user_profile:{bio:"global"},premium_since:"2025-06-01T00:00:00Z"},
+        message:(_,id)=>({id,content:"outer",messageSnapshots:[{message:{content:"inner"}}]})},
+        native:{...equicord.native,copyToClipboard:text=>equicord.storage.set("copied",text),showToast:()=>{}},
+        ui:{...equicord.ui,modals:{...equicord.ui.modals,open:opts=>equicord.storage.set("body",opts.body)}}});
+    "#,
+        ]
+        .concat(),
+    );
+    for (nav, row, guild, key, value) in [
+        (
+            "guild-settings-role-context",
+            "vc-view-role-raw",
+            "10",
+            "name",
+            "second",
+        ),
+        (
+            "user-profile-overflow-menu",
+            "vc-view-profile-raw",
+            "10",
+            "bio",
+            "server",
+        ),
+        (
+            "user-profile-overflow-menu",
+            "vc-view-profile-raw",
+            "11",
+            "bio",
+            "global",
+        ),
+    ] {
+        let menu = json!({
+            "navId":nav,"guildId":guild,"roleId":"2","userId":"3",
+            "rows":[{"owner":plugin,"target":nav,"id":row}],"answers":{}
+        });
+        let _ = rig.before(crate::plugin_api::context_menu::OPEN_EVENT, &menu.to_string());
+        rig.click("context_menu", plugin, row, json!({"target":nav}));
+        let body = &rig.storage(plugin)["body"]["children"][0];
+        assert_eq!(body["selectable"], true);
+        let data: Value = serde_json::from_str(body["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data[key], value);
+        if guild == "11" {
+            assert_eq!(data["premiumSince"], "2025-06-01T00:00:00.000Z");
+        }
+    }
+    let event = json!({"slot":"message_popover","owner":plugin,"id":"view-raw","channelId":"4","messageId":"5"});
+    rig.click("message_popover", plugin, "view-raw", event.clone());
+    assert_eq!(rig.storage(plugin)["body"]["children"][1]["text"], "outer");
+    assert_eq!(rig.storage(plugin)["body"]["children"][1]["selectable"], true);
+    rig.after("equicord:extension-context", &event.to_string());
+    rig.pump();
+    assert_eq!(rig.storage(plugin)["copied"], "inner");
 }
 
 #[test]
@@ -32321,19 +34263,50 @@ fn modal_plugins_open_code_image_and_markdown_nodes() {
 }
 
 #[test]
+fn a_late_member_popout_cannot_replace_a_new_role_menu() {
+    use crate::plugin_api::extensions::visible_for_slot;
+    let mut rig = Rig::new();
+    rig.load(
+        "RolePopout",
+        r#"equicord.definePlugin({
+            start() {
+                const pointer = { clientX: 10, clientY: 20 };
+                const menus = equicord.ui.contextMenus;
+                menus.open(pointer, "roles", [{
+                    id: "members", label: "Members",
+                    async popout() {
+                        menus.open(pointer, "roles", [{ id: "new", label: "Other role" }]);
+                        return { type: "text", text: "Old role" };
+                    },
+                }]);
+            }
+        });"#,
+    );
+    let event = json!({"slot":"window_menu","owner":"RolePopout","id":"roles","item":"members","open":true});
+    rig.after("equicord:extension-menu", &event.to_string());
+    rig.pump();
+    let menu = visible_for_slot("window_menu").pop().unwrap();
+    assert_eq!(menu.meta["menu"][0]["id"], "new");
+    assert!(menu.meta["popout"].is_null());
+    rig.disable("RolePopout");
+}
+
+#[test]
 fn permission_rows_copy_the_clicked_role_or_member_id() {
-    use crate::api::state;
+    use crate::api::{rest, state};
+    use crate::plugin_api::extensions::visible_for_slot;
     let mut rig = Rig::new();
     state::reset();
     state::ingest(
         "GUILD_CREATE",
-        r#"{"id":"10","roles":[{"id":"11","name":"Mod","position":1,"permissions":"8"}],"channels":[{"id":"20","type":0,"name":"chat","permission_overwrites":[{"id":"11","type":0,"allow":"8","deny":"0"},{"id":"12","type":1,"allow":"4","deny":"0"}]}]}"#,
+        r#"{"id":"10","roles":[{"id":"11","name":"Mod","color":255,"icon":"shield","position":1,"permissions":"8"}],"members":[{"user":{"id":"12","username":"Ada"},"nick":"Mod Ada"}],"channels":[{"id":"20","type":0,"name":"chat","permission_overwrites":[{"id":"11","type":0,"allow":"8","deny":"0"},{"id":"12","type":1,"allow":"4","deny":"0"}]}]}"#,
     );
     let (_, code) = BUILTIN
         .iter()
         .find(|(_, code)| code.starts_with("// @name PermissionsViewer\n"))
         .unwrap();
     settings_model::set("plugins.PermissionsViewer.enabled", true);
+    settings_model::put("plugins.BetterRoleContext.roleIconFileFormat", json!("webp"));
     rig.load(
         "PermissionsViewer",
         &[
@@ -32345,14 +34318,18 @@ fn permission_rows_copy_the_clicked_role_or_member_id() {
         native: {...equicord.native, copyToClipboard(text) { equicord.storage.set("copied", text); }},
         ui: {...equicord.ui,
             modals: {...equicord.ui.modals, open(options) {
+                if (options.body.type === "image") return equicord.storage.set("image", options.body.src);
                 for (const row of options.body.children[0].children) {
                     options.onAction(row.contextAction, undefined, {clientX:30,clientY:40});
                 }
                 return { update() {}, close() {} };
             }},
             contextMenus: {...equicord.ui.contextMenus, open(pointer, id, items) {
-                items[0].action();
-                equicord.storage.set(items[0].id, [pointer, equicord.storage.get("copied")]);
+                const copy = items.find(item => item.id.endsWith("-id"));
+                copy.action();
+                equicord.storage.set(copy.id, [pointer, equicord.storage.get("copied")]);
+                equicord.storage.set(copy.id + "-items", items.map(item => item.id));
+                if (copy.id === "copy-role-id") equicord.ui.contextMenus.open(pointer, id, items);
             }},
         },
     });"#,
@@ -32384,6 +34361,51 @@ fn permission_rows_copy_the_clicked_role_or_member_id() {
     let point = json!({"clientX":30,"clientY":40});
     assert_eq!(modal["copy-role-id"], json!([point, "11"]));
     assert_eq!(modal["copy-user-id"], json!([point, "12"]));
+    assert_eq!(modal["copy-user-id-items"], json!(["copy-user-id"]));
+    assert_eq!(
+        modal["copy-role-id-items"],
+        json!([
+            "vc-copy-role-color",
+            "copy-role-id",
+            "vc-view-role-icon",
+            "vc-view-role-members"
+        ])
+    );
+    let click = |rig: &mut Rig, item: &str| {
+        let event = json!({"slot":"window_menu","owner":"PermissionsViewer","id":"pv-copy-id","item":item,"open":true});
+        rig.after("equicord:extension-menu", &event.to_string());
+        rig.pump();
+    };
+    click(&mut rig, "vc-copy-role-color");
+    assert_eq!(rig.storage("PermissionsViewer")["copied"], "#0000ff");
+    click(&mut rig, "vc-view-role-icon");
+    assert_eq!(
+        rig.storage("PermissionsViewer")["image"],
+        "https://cdn.discordapp.com/role-icons/11/shield.webp"
+    );
+    let menu = visible_for_slot("window_menu").pop().unwrap();
+    assert_eq!(menu.meta["menu"][3]["dontCloseOnAction"], true);
+    assert!(menu.meta["popout"].is_null());
+    rest::set_test_mock(Some(|req: &Value| {
+        assert_eq!(req["path"], "/guilds/10/roles/11/member-ids");
+        let text = json!(["12", "12"]).to_string();
+        Ok(rest::Response {
+            status: 200,
+            headers: Default::default(),
+            bytes: text.as_bytes().to_vec(),
+            text,
+        })
+    }));
+    click(&mut rig, "vc-view-role-members");
+    rest::clear_test_mock();
+    let menu = visible_for_slot("window_menu").pop().unwrap();
+    let rows = &menu.meta["popout"]["children"];
+    assert_eq!(rows[0]["text"], "Mod (1)");
+    assert_eq!(
+        rows[1]["children"][1],
+        json!({"type":"user_mention","userId":"12","name":"Mod Ada"})
+    );
+    rig.disable("PermissionsViewer");
     state::reset();
 }
 
@@ -32494,21 +34516,41 @@ fn cursor_buddy_fades_near_the_pointer_and_stops_roaming_when_it_moves() {
     assert_eq!(resized["x"], 0);
     assert_eq!(resized["y"], 0);
     assert_eq!(resized["opacity"], 0.15);
+    let mut roam = |time| {
+        let view = json!({"time":time,"width":240,"height":240,"x":60,"y":0});
+        rig.after("test:pointer", &view.to_string());
+        rig.engine.fire_all_timers();
+        rig.storage(plugin)["sprite"].clone()
+    };
+    roam(9600);
+    assert_ne!(roam(18600)["opacity"], 0.8);
+    let nearby = roam(18700);
+    assert_eq!(nearby["opacity"], 0.8);
+    assert_eq!(nearby["y"], 0);
+    assert_eq!(roam(18800)["y"], 12);
     let buddy = "plugins.CursorBuddy.buddy";
     settings_model::put(buddy, json!("oneko"));
     rig.engine.handle(Task::Setting(buddy.to_owned()));
-    rig.after("test:pointer", r#"{"time":9510,"x":32,"y":32}"#);
+    rig.after("test:pointer", r#"{"time":18810,"x":32,"y":32}"#);
     rig.engine.fire_all_timers();
     let cat = rig.storage(plugin)["sprite"].clone();
     assert_eq!(cat["x"], 16);
     assert_eq!(cat["y"], 16);
     assert_eq!(cat["sprite"]["columns"], 8);
-    rig.after("test:pointer", r#"{"time":9600,"x":320,"y":32}"#);
+    rig.after("test:pointer", r#"{"time":18900,"x":320,"y":32}"#);
     rig.engine.fire_all_timers();
     let walking = rig.storage(plugin)["sprite"].clone();
     assert_eq!(walking["x"], 46);
     assert_eq!(walking["sprite"]["column"], 3);
     assert_eq!(walking["sprite"]["row"], 0);
+    rig.after("test:pointer", r#"{"time":19000,"x":62,"y":32}"#);
+    rig.engine.fire_all_timers();
+    rig.after("test:pointer", r#"{"time":19100,"x":320,"y":32}"#);
+    rig.engine.fire_all_timers();
+    let alert = rig.storage(plugin)["sprite"].clone();
+    assert_eq!(alert["x"], 46);
+    assert_eq!(alert["sprite"]["column"], 7);
+    assert_eq!(alert["sprite"]["row"], 3);
     settings_model::remove("plugins.CursorBuddy.speed");
     settings_model::remove("plugins.CursorBuddy.buddy");
 }
@@ -32530,7 +34572,8 @@ fn recent_dm_switcher_pages_in_reverse_and_respects_toast_duration() {
             r#"
         })({...equicord,
             stores: {...equicord.stores, activeChannelId: () => "1", channel: id => ({id, name:"Group " + id, type:3})},
-            native: {...equicord.native, openChannel: id => equicord.storage.set("opened",id)},
+            native: {...equicord.native, getDebugInfo: () => ({os:"macos"}),
+                openChannel: id => equicord.storage.set("opened",id)},
             notifications: {...equicord.notifications, show: data => equicord.storage.set("notice",data)},
             ui: {...equicord.ui, overlay: {
                 viewport: () => ({width:900,height:600}),
@@ -32552,6 +34595,9 @@ fn recent_dm_switcher_pages_in_reverse_and_respects_toast_duration() {
     assert_eq!(frame[2]["text"], "Group 4");
     assert_eq!(frame[4]["color"], "#5865f2");
     assert!(saved["opened"].is_null());
+    rig.after("equicord:channel-select", r#"{"channelId":"50","guildId":"60"}"#);
+    assert_eq!(rig.storage("RecentDMSwitcher")["opened"], "4");
+    rig.after("equicord:channel-select", r#"{"channelId":"4","guildId":null}"#);
     rig.after("CHANNEL_DELETE", r#"{"id":"3"}"#);
     let frame = rig.storage("RecentDMSwitcher");
     assert!(
@@ -32565,6 +34611,17 @@ fn recent_dm_switcher_pages_in_reverse_and_respects_toast_duration() {
     let saved = rig.storage("RecentDMSwitcher");
     assert_eq!(saved["frame"], json!([]));
     assert_eq!(saved["opened"], "4");
+    let command_tab = r#"{"key":"tab","ctrl":false,"meta":true}"#;
+    assert!(matches!(
+        rig.before("equicord:keydown", command_tab),
+        Some(Verdict::Drop)
+    ));
+    rig.before("equicord:keydown", command_tab);
+    rig.after("equicord:modifiers", r#"{"ctrl":true,"meta":true}"#);
+    rig.after("equicord:modifiers", r#"{"ctrl":false,"meta":true}"#);
+    assert_eq!(rig.storage("RecentDMSwitcher")["opened"], "4");
+    rig.after("equicord:modifiers", r#"{"ctrl":false,"meta":false}"#);
+    assert_eq!(rig.storage("RecentDMSwitcher")["opened"], "2");
     settings_model::put("plugins.RecentDMSwitcher.visualStyle", json!("toast"));
     settings_model::put("plugins.RecentDMSwitcher.toastDurationMs", json!(800));
     rig.before("equicord:keydown", r#"{"key":"tab","ctrl":true}"#);
@@ -32577,7 +34634,7 @@ fn recent_dm_switcher_pages_in_reverse_and_respects_toast_duration() {
 }
 
 #[test]
-fn party_mode_shows_combos_for_typing_at_each_intensity() {
+fn party_mode_exposes_the_three_native_intensities() {
     let mut rig = Rig::new();
     let (_, code) = BUILTIN
         .iter()
@@ -32590,31 +34647,101 @@ fn party_mode_shows_combos_for_typing_at_each_intensity() {
             "((equicord) => {\n",
             code,
             r#"
-    })({...equicord, ui: {...equicord.ui, overlay: {
-        viewport: () => ({ width: 900, height: 600 }),
-        draw: frame => equicord.storage.set("frame", frame)
-    }}});
-    "#,
+            })({...equicord, native:{...equicord.native, setPartyMode(...args) {
+                equicord.storage.set("update", args);
+                return true;
+            }}});
+            "#,
         ]
         .concat(),
     );
-    rig.after("equicord:keydown", r#"{"key":"a","textInputFocused":false}"#);
-    for _ in 0..4 {
-        rig.after("equicord:keydown", r#"{"key":"a","textInputFocused":true}"#);
+    let plugin = plugins::all().into_iter().find(|p| p.name == "PartyMode").unwrap();
+    let setting = &plugin.settings[0];
+    assert_eq!(setting.key, "plugins.PartyMode.superIntensePartyMode");
+    assert!(!setting.restart_needed);
+    assert_eq!(meta_default("PartyMode"), Some(0.0));
+    let choices = setting.choices.list();
+    assert_eq!(choices.len(), 3);
+    for (value, label) in ["Normal", "Better", "Project X"].into_iter().enumerate() {
+        assert_eq!(choices[value].label, label);
+        assert!(choices[value].value.is(&json!(value)));
     }
-    rig.engine.fire_all_timers();
-    assert!(rig.storage("PartyMode")["frame"].is_null());
-    for (level, count, label, size) in [(0, 6, "5x", 16), (1, 14, "6x", 12), (2, 29, "7x", 25)] {
-        settings_model::put("plugins.PartyMode.superIntensePartyMode", json!(level));
-        rig.after("equicord:keydown", r#"{"key":"b","textInputFocused":true}"#);
-        rig.engine.fire_all_timers();
-        let stored = rig.storage("PartyMode");
-        let items = stored["frame"].as_array().unwrap();
-        assert_eq!(items.len(), count);
-        assert_eq!(items[count - 2]["size"], size);
-        assert_eq!(items[count - 1]["text"], label);
-    }
-    settings_model::remove("plugins.PartyMode.superIntensePartyMode");
+    assert_eq!(rig.storage("PartyMode")["update"], json!([true, 0]));
+    settings_model::put(setting.key, json!(2));
+    rig.engine.handle(Task::Setting(setting.key.to_owned()));
+    assert_eq!(rig.storage("PartyMode")["update"], json!([null, 2]));
+    rig.disable("PartyMode");
+    assert_eq!(rig.storage("PartyMode")["update"], json!([false, null]));
+    settings_model::remove(setting.key);
+}
+
+#[test]
+fn snowfall_keeps_each_flakes_path_and_duration_across_resizes() {
+    let mut rig = Rig::new();
+    let plugin = "Snowfall";
+    settings_model::set("plugins.Snowfall.enabled", true);
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name Snowfall\n"))
+        .unwrap();
+    rig.load(
+        plugin,
+        &[
+            r#"
+            let now = 0, focused = true, size = 200;
+            const timers = new Map();
+            Date.now = () => now;
+            Math.random = () => 0.5;
+            equicord.gateway.on("test:tick", data => {
+                now = data.now;
+                focused = data.focused ?? true;
+                size = data.size ?? 200;
+                timers.get(data.interval)?.();
+                timers.get(33)();
+            });
+            ((equicord, setInterval, clearInterval) => {
+            "#,
+            code,
+            r#"
+            })({...equicord,
+                stores: {...equicord.stores, windowFocused: () => focused},
+                ui: {...equicord.ui, overlay: {
+                    viewport: () => ({width:size, height:size}),
+                    draw: frame => equicord.storage.set("frame", frame)
+                }}
+            }, (fn, delay) => { timers.set(delay, fn); return delay; }, id => timers.delete(id));
+            "#,
+        ]
+        .concat(),
+    );
+    rig.pump();
+    rig.after("test:tick", r#"{"now":50,"interval":50}"#);
+    let first = &rig.storage(plugin)["frame"][0];
+    assert_eq!(first["size"], 20);
+    assert_eq!(first["text"], "❄");
+    assert_eq!(first["y"], -40);
+    assert_eq!(first["opacity"], 0.8);
+    settings_model::put("plugins.Snowfall.speed", json!(500));
+    rig.after("test:tick", r#"{"now":100,"interval":50,"size":400}"#);
+    assert_eq!(rig.storage(plugin)["frame"][1]["x"], 190);
+    rig.after("test:tick", r#"{"now":1150,"size":400,"focused":false}"#);
+    let midway = &rig.storage(plugin)["frame"];
+    assert_eq!(midway.as_array().unwrap().len(), 1);
+    assert_eq!(midway[0]["x"], 90);
+    assert_eq!(midway[0]["y"], 80);
+    assert_eq!(midway[0]["opacity"], 0.4);
+    rig.after("test:tick", r#"{"now":2200,"interval":50,"focused":false}"#);
+    assert_eq!(rig.storage(plugin)["frame"], json!([]));
+    settings_model::put("plugins.Snowfall.typeOfSnow", json!("image"));
+    rig.after("test:tick", r#"{"now":5000,"interval":5000}"#);
+    rig.after("test:tick", r#"{"now":5200,"interval":200}"#);
+    rig.after("test:tick", r#"{"now":5400}"#);
+    let frame = &rig.storage(plugin)["frame"];
+    assert_eq!(frame[0]["icon"], "equicord/snowfall/1-8.svg");
+    assert_eq!(frame[0]["y"], 80);
+    rig.disable(plugin);
+    settings_model::remove("plugins.Snowfall.speed");
+    settings_model::remove("plugins.Snowfall.typeOfSnow");
 }
 
 #[test]
@@ -32675,6 +34802,67 @@ fn pin_icon_tracks_uncached_rows_until_history_arrives() {
             assert_eq!(rows[0].meta["node"]["icon"], "icons/Pin.svg");
         }
     }
+    state::reset();
+}
+
+#[test]
+fn platform_indicators_use_active_sessions_when_enabled_after_ready() {
+    use crate::api::state;
+    use crate::plugin_api::extensions::visible_for_slot;
+    use crate::plugin_api::message_accessories::{DECORATION, resolve_nodes};
+
+    let mut rig = Rig::new();
+    state::reset();
+    let user = json!({"id":"848339671629299742","username":"thororen"});
+    let sessions = json!([
+        {"session_id":"test","client_info":{"client":"mobile","os":"test"},"status":"online"},
+        {"client_info":{"client":"mobile"},"status":"idle"},
+        {"client_info":{"client":"unknown"},"status":"dnd"}
+    ]);
+    state::ingest("READY", &json!({"user":user,"sessions":sessions}).to_string());
+    assert_eq!(
+        state::query("sessionPlatforms", "", ""),
+        json!([
+            {"client_info":{"client":"mobile"},"status":"online"},
+            {"client_info":{"client":"mobile"},"status":"idle"},
+            {"client_info":{"client":"unknown"},"status":"dnd"}
+        ])
+    );
+    const CHANNEL: u64 = 234567890123456789;
+    const MESSAGE: u64 = 345678901234567890;
+    state::ingest(
+        "MESSAGE_CREATE",
+        &json!({"id":MESSAGE.to_string(),"channel_id":CHANNEL.to_string(),"author":user}).to_string(),
+    );
+    settings_model::remove("plugins.PlatformIndicators.profiles");
+    settings_model::set("plugins.PlatformIndicators.badges", false);
+    rig.builtin("PlatformIndicators");
+    assert_eq!(
+        settings_model::value("plugins.PlatformIndicators.profiles"),
+        Some(json!(false))
+    );
+    settings_model::remove("plugins.PlatformIndicators.profiles");
+    let icons = || resolve_nodes(DECORATION, CHANNEL, MESSAGE, visible_for_slot(DECORATION));
+    for event in [
+        None,
+        Some(r#"{"user_id":"848339671629299742","client_status":{"web":"idle"}}"#),
+    ] {
+        if let Some(data) = event {
+            rig.after("PRESENCE_UPDATE", data);
+        }
+        icons();
+        rig.pump();
+        let nodes = icons();
+        let row = nodes[0].meta["node"]["children"].as_array().unwrap();
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0]["icon"], "equicord/platform/mobile.svg");
+        assert_eq!(row[0]["color"], "positive");
+    }
+    state::ingest("SESSIONS_REPLACE", "[]");
+    assert_eq!(state::query("sessionPlatforms", "", ""), json!([]));
+    state::ingest("READY", r#"{"user":{"id":"1","username":"nobody"}}"#);
+    assert!(state::query("sessionPlatforms", "", "").is_null());
+    rig.disable("PlatformIndicators");
     state::reset();
 }
 

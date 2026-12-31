@@ -87,6 +87,35 @@ pub(super) fn member_row_calls(image: &Image) -> Result<Vec<(usize, usize)>, Str
 }
 
 pub fn locate(image: &Image) -> Result<Targets, String> {
+    image.cached_locate(
+        "force_owner_crown",
+        |t: &Targets, w| {
+            w.bool(t.props_first);
+            w.usize(t.rows.len());
+            for row in &t.rows {
+                w.code(row.at);
+                w.usize(row.user_id);
+                w.usize(row.is_owner);
+            }
+        },
+        |r| {
+            let props_first = r.bool()?;
+            let len = r.count()?;
+            let mut rows = Vec::with_capacity(len);
+            for _ in 0..len {
+                rows.push(Row {
+                    at: r.code()?,
+                    user_id: r.usize()?,
+                    is_owner: r.usize()?,
+                });
+            }
+            Some(Targets { rows, props_first })
+        },
+        || locate_uncached(image),
+    )
+}
+
+fn locate_uncached(image: &Image) -> Result<Targets, String> {
     let sites = member_row_calls(image)?;
     let abi = arguments::abi(image).map_err(|r| r.describe("owner crown"))?;
     let mut rows = Vec::new();

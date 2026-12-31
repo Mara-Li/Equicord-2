@@ -54,13 +54,16 @@ const settings = definePluginSettings({
                 gap: 6,
                 children: [
                     { type: "heading", title: "Filter List", description: "Always allow loggers of these types" },
-                    ...LEVEL_KEYS.map(lvl => ({
-                        type: "switch" as const,
-                        id: `cj-lvl-${lvl}`,
-                        label: lvl[0].toUpperCase() + lvl.slice(1),
-                        value: Boolean(levels[lvl]),
-                        action: `toggle:${lvl}`,
-                    })),
+                    {
+                        type: "row",
+                        wrap: true,
+                        children: LEVEL_KEYS.map(lvl => ({
+                            type: "checkbox" as const,
+                            label: lvl[0].toUpperCase() + lvl.slice(1),
+                            value: Boolean(levels[lvl]),
+                            action: `toggle:${lvl}`,
+                        })),
+                    },
                 ],
             };
         },

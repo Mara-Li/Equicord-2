@@ -114,6 +114,7 @@ let selfId: string | null = null;
 let testInput = "";
 const searchQueries: Record<RuleKind, string> = { stringRules: "", regexRules: "" };
 const expandedIds = new Set<string>();
+let dragged: { kind: RuleKind; index: number; target?: number; after?: boolean } | undefined;
 
 function readRules(kind: RuleKind): Rule[] {
     return normalizeRules(settings.store[kind]);
@@ -225,7 +226,10 @@ function renderRuleSection(
                 gap: 8,
                 justify: "between",
                 children: [
-                    { type: "text", text: label, size: 14, weight: 600, color: "text" },
+                    {
+                        type: "stack", dragAction: query ? undefined : `drag:${kind}:${index}`,
+                        children: [{ type: "text", text: label, size: 14, weight: 600, color: "text" }],
+                    },
                     { type: "row", gap: 6, children: headerActions },
                 ],
             },
@@ -294,7 +298,13 @@ function renderRuleSection(
             });
         }
 
-        children.push({ type: "card", gap: 8, padding: 10, bordered: true, children: cardChildren });
+        const target = dragged?.kind === kind && dragged.target === index;
+        if (target && !dragged?.after) children.push({ type: "divider" });
+        children.push({
+            type: "card", gap: 8, padding: 10, bordered: true, children: cardChildren,
+            dragAction: query ? undefined : `drop:${kind}:${index}`,
+        });
+        if (target && dragged?.after) children.push({ type: "divider" });
     }
 
     const lastIsEmpty = rules.length > 0 && isEmptyRule(rules[rules.length - 1]);
@@ -447,6 +457,7 @@ function handleAction(action: string, value?: string) {
         return;
     }
     if (action.startsWith("search:")) {
+        dragged = undefined;
         const kind = action.slice("search:".length) as RuleKind;
         if (kind === "stringRules" || kind === "regexRules") {
             searchQueries[kind] = value ?? "";
@@ -474,6 +485,35 @@ function handleAction(action: string, value?: string) {
         const [removed] = rules.splice(index, 1);
         if (removed) expandedIds.delete(removed.id);
         writeRules(kind, rules.length > 0 ? rules : [makeEmptyRule()]);
+        return;
+    }
+    if (action.startsWith("drag:") || action.startsWith("drop:")) {
+        const [event, kind, raw] = action.split(":");
+        if (kind !== "stringRules" && kind !== "regexRules" || searchQueries[kind]) return;
+        const index = Number(raw);
+        const [phase, position] = (value ?? "").split(",");
+        if (event === "drag") {
+            if (phase === "down") dragged = { kind, index };
+            return;
+        }
+        if (!dragged) return;
+        const after = position === "after";
+        if (phase === "drag" && dragged.kind === kind) {
+            dragged.target = index;
+            dragged.after = after;
+        } else if (phase === "up") {
+            const source = dragged;
+            dragged = undefined;
+            if (source.kind !== kind) return;
+            const rules = readRules(kind);
+            if (!rules[source.index] || !rules[index]) return;
+            let target = after ? index + 1 : index;
+            if (target > source.index) target--;
+            if (target === source.index) return;
+            const [moved] = rules.splice(source.index, 1);
+            rules.splice(target, 0, moved);
+            writeRules(kind, rules);
+        }
         return;
     }
     if (action.startsWith("move:")) {
@@ -554,6 +594,7 @@ definePlugin({
     },
 
     stop() {
+        dragged = undefined;
         display.restoreAll();
         selfId = null;
         testInput = "";
@@ -579,7 +620,6 @@ definePlugin({
     },
 
     onBeforeMessageSend(channelId, msg) {
-        if (msg.content.trim().startsWith("/")) return;
         if (TEXT_REPLACE_RULES_EXEMPT_CHANNEL_IDS.includes(channelId)) return;
         msg.content = applyRules(msg.content, "myMessages");
     },

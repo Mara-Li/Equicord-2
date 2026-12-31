@@ -18,7 +18,6 @@ static TOGGLE_FOLDER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static SET_FOLDER_EXP_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static COLLAPSE_ALL_FOLDERS_FN: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 mod home {
     use super::*;
     use crate::patches::locate::functions_referencing;
@@ -28,28 +27,46 @@ mod home {
 
     fn locate(image: &Image, collapse: usize) -> Option<(usize, usize)> {
         let menu = unique_caller(image, collapse, "collapse folders").ok()?;
+        let (menu, collapse) = if image.arm64 && image.callers(collapse) == [menu] {
+            (unique_caller(image, menu, "collapse folders").ok()?, menu)
+        } else {
+            (menu, collapse)
+        };
         let (start, end) = image.function_bounds(menu)?;
-        let getter = flow::walk(image, start, end, |ins, state| {
-            if ins.op == Op::Call(Target::Direct(collapse))
-                && let Value::Returned(Some(getter)) = state.argument(0)
-            {
-                return ControlFlow::Break(getter);
-            }
-            ControlFlow::Continue(())
-        })?;
+        let calls = image.branches_of(menu, Callees::DIRECT_AND_SLOT_CALLS);
+        let mut pairs = calls.windows(2).filter(|pair| pair[1].1 == collapse);
+        let pair = pairs.next()?;
+        let (get_site, getter) = pair[0];
+        let site = pair[1].0;
+        if pairs.next().is_some() {
+            return None;
+        }
         arguments::forwards_leaf(image, getter, 1).ok()?;
+        let argument = flow::argument_registers(arguments::abi(image).ok()?)[0];
         let code = ops::code(image, getter, getter + 16);
         if !matches!(code.as_slice(), [load, ret, ..]
-            if matches!(load.op, Op::Add { dst: ops::Reg(0), src: ops::Reg(1), .. }) && ret.op == Op::Return)
+            if matches!(load.op, Op::Add { dst: ops::Reg(0), src, .. } if src == argument) && ret.op == Op::Return)
         {
             return None;
+        }
+        if image.arm64 {
+            if get_site + 4 != site {
+                return None;
+            }
+        } else {
+            flow::walk(image, start, end, |ins, state| {
+                if ins.at == site && state.argument(0) == Value::Returned(Some(getter)) {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            })?;
         }
         let sounds = functions_referencing(image, b"discodo failed");
         let [sound] = sounds.into_iter().collect::<Vec<_>>()[..] else {
             return None;
         };
         let click = unique_caller(image, sound, "Home click").ok()?;
-        let calls = image.branches_of(click, Callees::CALLS);
+        let calls = image.branches_of(click, Callees::DIRECT_AND_SLOT_CALLS);
         let mut sites = calls
             .windows(2)
             .filter(|pair| pair[0].1 == getter && pair[1].1 == sound);
@@ -79,14 +96,17 @@ mod home {
 
     #[test]
     fn locates_the_home_click_client() {
-        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let folders = locate_better_folders(&image).unwrap();
-        let (site, getter) = locate(&image, folders.collapse_all_guild_folders).expect("Home click");
-        let mut pins = crate::utils::pins::Pins::open(&image, "better_folders_home");
-        pins.address("home_client_call", site);
-        pins.address("client", getter);
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let folders = locate_better_folders(&image).unwrap();
+            let (site, getter) = locate(&image, folders.collapse_all_guild_folders).expect(variable);
+            assert_eq!(locate(&image, getter), None);
+            let mut pins = crate::utils::pins::Pins::open(&image, "better_folders_home");
+            pins.address("home_client_call", site);
+            pins.address("client", getter);
+        }
     }
 
     #[test]
@@ -651,6 +671,9 @@ pub fn install(image: &Image) -> String {
                 (Ok(ha), Ok(hb)) => {
                     std::mem::forget(ha);
                     std::mem::forget(hb);
+                    if let Err(err) = home::install(image, targets.collapse_all_guild_folders) {
+                        crate::log(&format!("BetterFolders: {err}"));
+                    }
                     format!(
                         "BetterFolders: hooked toggle at {:#x}, set_expanded at {:#x} (collapse_all={:#x})",
                         targets.toggle_guild_folder - image.base,
@@ -690,7 +713,6 @@ pub fn install(image: &Image) -> String {
                 // SAFETY: found from the folder click logger, the detours forward all three arguments.
                 match unsafe { Hook::install_all(&hooks[usize::from(through_setter)..]) } {
                     Ok(()) => {
-                        #[cfg(windows)]
                         if let Err(err) = home::install(image, t.collapse_all_guild_folders) {
                             crate::log(&format!("BetterFolders: {err}"));
                         }

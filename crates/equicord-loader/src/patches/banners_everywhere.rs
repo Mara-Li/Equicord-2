@@ -302,7 +302,11 @@ fn banner(user: u64) -> Option<String> {
         return Some(url);
     }
     let url = native?;
-    Some(if on("animate") { url } else { url.replace(".gif", ".png") })
+    Some(if on("animate") {
+        url
+    } else {
+        url.replace(".gif", ".png")
+    })
 }
 
 extern "C-unwind" fn fill_mask(mask: usize, picture: *mut u8) -> usize {

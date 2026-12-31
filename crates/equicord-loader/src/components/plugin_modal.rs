@@ -793,7 +793,13 @@ pub(super) fn box_background(node: &Value) -> Option<[f32; 4]> {
 
 pub(super) fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> (Div, Option<[f32; 4]>) {
     let active = node["active"].as_bool() == Some(true);
-    let background = box_background(node);
+    let background = box_background(node).map(|color| {
+        if active {
+            color
+        } else {
+            node_text_color(g, node["background"].as_str(), color)
+        }
+    });
     let hover = node["hover"].as_bool() == Some(true) || node["action"].as_str().is_some();
 
     div = g.style(div, |style| {
@@ -834,6 +840,20 @@ pub(super) fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> (Div, Opt
         if let Some(py) = node["paddingY"].as_f64() {
             style.px::<1>(style.layout.padding, py as f32);
             style.px::<1>(style.layout.padding + 16, py as f32);
+        }
+        if let Some(left) = node["paddingLeft"].as_f64() {
+            style.px::<1>(style.layout.padding + 24, left as f32);
+        }
+        if let Some(margin) = style.layout.margin {
+            if let Some(top) = node["marginTop"].as_f64() {
+                style.px::<1>(margin, top as f32);
+            }
+            if let Some(bottom) = node["marginBottom"].as_f64() {
+                style.px::<1>(margin + 16, bottom as f32);
+            }
+            if let Some(left) = node["marginLeft"].as_f64() {
+                style.px::<1>(margin + 24, left as f32);
+            }
         }
         if let Some(r) = node["radius"].as_f64() {
             style.px::<4>(style.layout.corner_radii, r as f32);
@@ -947,11 +967,10 @@ pub(crate) fn render_avatar(g: &Gpui, node: &Value) -> Div {
     let px = node["size"].as_f64().unwrap_or(36.0) as f32;
     let original = node["src"].as_str();
     let custom = crate::plugin_api::user_avatars::source(uid, original);
-    if let Some((asset, _)) = custom
+    if let Some(asset) = custom
         .as_deref()
         .or(original)
-        .filter(|url| url.starts_with("https://"))
-        .and_then(crate::plugin_api::notifications::loaded_image)
+        .and_then(crate::plugin_api::user_avatars::asset)
     {
         let avatar = g.style(g.rounded_image_with_radius(asset, px, px * 0.5), |style| {
             style.flex_shrink(0.0)
@@ -1018,6 +1037,33 @@ pub(crate) fn render_avatar(g: &Gpui, node: &Value) -> Div {
         style.background(bg);
     });
     g.child(circle, g.text(&initial, (px * 0.44).max(10.0), 700.0, TEXT))
+}
+
+pub(super) fn render_checkbox(g: &Gpui, node: &Value) -> Div {
+    let checked = node["value"].as_bool() == Some(true);
+    let box_div = g.style(g.flex(g.div()), |style| {
+        style.px::<2>(style.layout.size, 20.0);
+        style.px::<4>(style.layout.corner_radii, 5.0);
+        style.put(style.layout.align_items, CENTER);
+        style.put(style.layout.justify_content, CENTER);
+        style.flex_shrink(0.0);
+        if checked {
+            style.background(BRAND);
+        } else {
+            style.border_with_color(MUTED);
+        }
+    });
+    let box_div = if checked {
+        g.child(box_div, g.hover_icon("icons/CheckmarkLargeBold.svg", 13.0, TEXT, TEXT))
+    } else {
+        box_div
+    };
+    let label = g.text(node["label"].as_str().unwrap_or_default(), 13.0, 500.0, TEXT);
+    let row = g.style(g.flex(g.div()), |style| {
+        style.put(style.layout.align_items, CENTER);
+        style.px::<2>(style.layout.gap, 8.0);
+    });
+    g.child(g.child(row, box_div), label)
 }
 
 pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
@@ -1237,30 +1283,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             )
         }
         "checkbox" => {
-            let checked = node["value"].as_bool() == Some(true);
-            let box_div = g.style(g.flex(g.div()), |style| {
-                style.px::<2>(style.layout.size, 20.0);
-                style.px::<4>(style.layout.corner_radii, 5.0);
-                style.put(style.layout.align_items, CENTER);
-                style.put(style.layout.justify_content, CENTER);
-                style.flex_shrink(0.0);
-                if checked {
-                    style.background(BRAND);
-                } else {
-                    style.border_with_color(MUTED);
-                }
-            });
-            let box_div = if checked {
-                g.child(box_div, g.hover_icon("icons/CheckmarkLargeBold.svg", 13.0, TEXT, TEXT))
-            } else {
-                box_div
-            };
-            let label = g.text(node["label"].as_str().unwrap_or_default(), 13.0, 500.0, TEXT);
-            let row = g.style(g.flex(g.div()), |style| {
-                style.put(style.layout.align_items, CENTER);
-                style.px::<2>(style.layout.gap, 8.0);
-            });
-            let row = g.child(g.child(row, box_div), label);
+            let row = render_checkbox(g, node);
             let action = node["action"].as_str().unwrap_or_default();
             g.attach_left_click_owned(row, action, on_modal_click)
         }
@@ -1443,6 +1466,10 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 }
                 block = g.child(block, row);
             }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if node["selectable"] == true {
+                return g.selectable(block);
+            }
             block
         }
         "markdown" => {
@@ -1504,7 +1531,14 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 .collect();
             let marks: Vec<(f32, String)> = markers
                 .iter()
-                .map(|&marker| (marker as f32, marker.to_string()))
+                .map(|&marker| {
+                    let label = if node["showMarkers"] == false {
+                        String::new()
+                    } else {
+                        marker.to_string()
+                    };
+                    (marker as f32, label)
+                })
                 .collect();
             let joined: Vec<String> = markers.iter().map(f64::to_string).collect();
             let arg = format!(

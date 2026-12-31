@@ -1,5 +1,5 @@
 import { addChatBarButton } from "@api/ChatButtons";
-import { saveBytes } from "@api/Files";
+import { attachImage, saveBytes } from "@api/Files";
 import { canvas, decode, encodePng, text } from "@api/Images";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
@@ -59,7 +59,7 @@ definePlugin({
             chat: "main",
             icon: "icons/Sticker.svg",
             tooltip: "Sekai Stickers",
-            onClick() {
+            onClick({ channelId }) {
                 picker?.close();
                 let character = 3;
                 let pose = 13;
@@ -96,7 +96,7 @@ definePlugin({
                     return { type: "stack", gap: 6, children };
                 }
 
-                async function render(save: boolean) {
+                async function render(action?: "save" | "attach") {
                     const current = revision;
                     const [folder, color] = characters[character];
                     const name = folder[0].toUpperCase() + folder.slice(1) + "_" + String(pose).padStart(2, "0");
@@ -141,8 +141,11 @@ definePlugin({
                         }
                         const png = await encodePng(await canvas(296, 256, layers));
                         if (current !== revision) return;
-                        if (save) {
-                            if (await saveBytes(name + ".png", png) && settings.store.AutoCloseModal && picker === modal) modal.close();
+                        if (action) {
+                            const ok = action === "attach" ? channelId && await attachImage?.(channelId, png) : await saveBytes(name + ".png", png);
+                            if (current !== revision) return;
+                            if (!ok && action === "attach") showToast?.("Could not attach this sticker.", "danger");
+                            if (ok && settings.store.AutoCloseModal && picker === modal) modal.close();
                             return;
                         }
                         let binary = "";
@@ -153,24 +156,28 @@ definePlugin({
                         image = undefined;
                         showToast?.("Could not load or save this sticker.", "danger");
                     } finally {
-                        if (save) saving = false;
+                        if (action) saving = false;
                     }
                 }
 
                 const modal = openModal({
                     title: "Sekai Stickers",
                     body: body(),
-                    footer: [{ id: "save", action: "save", label: "Save PNG", variant: "primary" }],
+                    footer: [
+                        { id: "save", action: "save", label: "Save PNG", variant: "secondary" },
+                        { id: "attach", action: "attach", label: "Upload as Attachment", variant: "primary" },
+                    ],
                     onClose() {
                         revision++;
                         clearTimeout(timer);
                         if (picker === modal) picker = undefined;
                     },
                     onAction(action, value) {
-                        if (action === "save") {
+                        if (action === "save" || action === "attach") {
                             if (saving) return;
                             saving = true;
-                            return render(true);
+                            clearTimeout(timer);
+                            return render(action);
                         }
                         const n = Math.round(Number(value));
                         if (action === "character" || action === "pose") {
@@ -194,11 +201,11 @@ definePlugin({
                         else if (action === "tilt") tilt = n;
                         revision++;
                         clearTimeout(timer);
-                        timer = setTimeout(() => void render(false), 120);
+                        timer = setTimeout(() => void render(), 120);
                     },
                 });
                 picker = modal;
-                void render(false);
+                void render();
             },
         });
     },

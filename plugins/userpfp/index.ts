@@ -1,4 +1,5 @@
 import * as DataStore from "@api/DataStore";
+import { pickFiles } from "@api/Files";
 import { definePluginSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
@@ -70,30 +71,47 @@ async function load(token: number) {
 
 function edit(userId: string) {
     panel?.close();
-    const user = UserStore.getUser(userId);
     let url = custom[userId] ?? "";
     let saving = false;
+    function body(): Equicord.UiNode {
+        return { type: "stack", gap: 10, children: [
+            { type: "heading", title: "Enter PNG/GIF URL" },
+            { type: "input", id: "url", action: "url", value: url.startsWith("data:") ? "(uploaded file)" : url, placeholder: "https://example.com/image.png" },
+            { type: "button", id: "browse", action: "browse", label: "Upload PNG or JPEG", variant: "secondary" },
+        ] };
+    }
     const modal = openModal({
-        title: "Set Avatar · " + (user?.global_name || user?.username || userId),
-        body: { type: "stack", gap: 10, children: [
-            { type: "text", text: "Only you see this avatar. Use an HTTPS image URL from a host you trust." },
-            { type: "input", id: "url", action: "url", value: url, placeholder: "https://…" },
-            { type: "row", gap: 8, children: [
-                { type: "button", id: "save", action: "save", label: "Save Avatar" },
-                { type: "button", id: "remove", action: "remove", label: "Remove Override", variant: "danger", disabled: !custom[userId] },
-            ] },
-        ] },
+        title: "Custom Avatar",
+        size: "sm",
+        body: body(),
+        footer: [
+            ...(custom[userId] ? [{ action: "remove", label: "Delete", variant: "danger" as const }] : []),
+            { action: "save", label: "Save", variant: "primary" },
+        ],
         async onAction(action, value) {
             if (panel !== modal || saving) return;
+            if (action === "browse") {
+                const file = (await pickFiles({ accept: ".png,.jpg,.jpeg" }).catch(() => null))?.[0];
+                if (!file || panel !== modal || saving) return;
+                const type = /\.png$/i.test(file.name) ? "png" : /\.jpe?g$/i.test(file.name) ? "jpeg" : null;
+                if (!type || !file.bytes.length || file.bytes.length > 3 * 1024 * 1024) {
+                    return showToast?.("Choose a PNG or JPEG up to 3 MB.", "warning");
+                }
+                let binary = "";
+                for (let i = 0; i < file.bytes.length; i += 8192) binary += String.fromCharCode(...file.bytes.subarray(i, i + 8192));
+                url = `data:image/${type};base64,${btoa(binary)}`;
+                modal.update({ body: body() });
+                return;
+            }
             if (action === "url") {
                 url = value?.trim() ?? "";
                 return;
             }
             if (action !== "save" && action !== "remove") return;
             const next = { ...custom };
-            if (action === "remove") delete next[userId];
+            if (action === "remove" || !url) delete next[userId];
             else {
-                if (!/^https:\/\/[^\s/@]+\/\S+$/.test(url)) return showToast?.("Enter an HTTPS image URL.", "warning");
+                if (!/^https:\/\/[^\s/@]+\/\S+$/.test(url) && !/^data:image\/(png|jpeg);base64,/.test(url)) return showToast?.("Enter an HTTPS image URL.", "warning");
                 next[userId] = url;
             }
             saving = true;
@@ -135,10 +153,10 @@ definePlugin({
             await ready;
             if (!ready || token !== generation) return null;
             const src = custom[userId] || remote[userId];
-            if (!src?.startsWith("https://")) return null;
+            if (!src?.startsWith("https://") && !/^data:image\/(png|jpeg);base64,/.test(src)) return null;
             const user = UserStore.getUser(userId);
             if (settings.store.preferNitro && user?.avatar?.startsWith("a_")) return null;
-            return { type: "avatar", userId, name: user?.username, src, size: 72 };
+            return { type: "avatar", userId, name: user?.username, src: src.startsWith("data:") ? undefined : src, size: 72 };
         },
     },
     start() {

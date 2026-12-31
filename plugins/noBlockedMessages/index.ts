@@ -82,20 +82,6 @@ function cacheMessageAuthor(id: unknown, authorId: unknown): void {
     messageAuthors.set(id, authorId);
 }
 
-function parseOverrideUsers(): Set<string> {
-    const set = new Set<string>();
-    for (const part of settings.store.overrideUsers.split(",")) {
-        const id = part.trim();
-        if (id) set.add(id);
-    }
-    return set;
-}
-
-function keepSuppressedMessage(userId: string): boolean {
-    const overrides = parseOverrideUsers();
-    return settings.store.defaultHideUsers ? overrides.has(userId) : !overrides.has(userId);
-}
-
 function isUserSuppressed(userId: string | undefined): boolean {
     if (!userId) return false;
     if (blockedUsers.has(userId)) return true;
@@ -123,7 +109,7 @@ function resolveAuthorId(msg: Record<string, any>): string | undefined {
 
 function referencedMessage(msg: Record<string, any>) {
     if (msg.referenced_message) return msg.referenced_message;
-    const ref = msg.message_reference;
+    const ref = msg.messageReference ?? msg.message_reference;
     if (typeof ref?.message_id !== "string") return;
     const channel = ref.channel_id ?? msg.channel_id;
     const stored = typeof channel === "string" ? MessageStore.getMessage(channel, ref.message_id) : undefined;
@@ -137,24 +123,23 @@ function evaluateMessage(msg: Record<string, any>, includeKeywords: boolean): { 
     const interactionUserId: string | undefined = msg.interaction?.user?.id ?? msg.interaction_metadata?.user?.id;
 
     let prefixCmdAuthorId: string | undefined;
-    if (msg.author?.bot && msg.message_reference?.message_id) {
+    if (msg.author?.bot && (msg.messageReference ?? msg.message_reference)?.message_id) {
         prefixCmdAuthorId = referencedMessage(msg)?.author?.id;
     }
 
     const keywords = Settings.plugins.BlockKeywords;
     const blockedContent = includeKeywords && keywords?.enabled && keywords.ignoreBlockedMessages !== false
-        && authorId !== UserStore.getCurrentUser()?.id && containsBlockedKeywords(msg, keywords);
+        && (!authorId || authorId !== UserStore.getCurrentUser()?.id) && containsBlockedKeywords(msg, keywords);
     const blockedAuthor = blockedContent || isUserSuppressed(authorId);
     const suppressed =
         blockedAuthor ||
         isUserSuppressed(interactionUserId) ||
         isUserSuppressed(prefixCmdAuthorId);
 
-    const hide =
-        (blockedAuthor && !keepSuppressedMessage(authorId ?? "")) ||
-        (isUserSuppressed(interactionUserId) && !keepSuppressedMessage(interactionUserId!)) ||
-        (isUserSuppressed(prefixCmdAuthorId) && !keepSuppressedMessage(prefixCmdAuthorId!));
-
+    if (!suppressed) return { suppressed, hide: false };
+    const overrides = new Set(settings.store.overrideUsers.split(",").map(id => id.trim()).filter(Boolean));
+    const hide = [authorId ?? "", interactionUserId, prefixCmdAuthorId].some(id =>
+        id != null && settings.store.defaultHideUsers !== overrides.has(id));
     return { suppressed, hide };
 }
 

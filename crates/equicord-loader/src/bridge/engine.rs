@@ -21,17 +21,17 @@ use crate::plugin_api::audio_player;
 use crate::plugin_api::images::{Job, Output};
 use crate::plugin_api::settings as settings_api;
 use crate::plugins::{self, Plugin};
-use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 use crate::utils::image::Image;
 use plugin_settings::{leak, settings};
+use twox_hash::XxHash64;
 
 const PRELUDE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude.min.js"));
-static PRELUDE_HASH: LazyLock<u64> = LazyLock::new(|| fnv1a_64(FNV1A_64_OFFSET, PRELUDE.as_bytes()));
+static PRELUDE_HASH: LazyLock<u64> = LazyLock::new(|| XxHash64::oneshot(0, PRELUDE.as_bytes()));
 const TASK_LIMIT: Duration = Duration::from_secs(2);
 // How long past a time limit the jobs still queued keep being run. Each one is
 // interrupted at its next check, so this only has to outlast a long queue.
 const FLUSH_LIMIT: Duration = TASK_LIMIT;
-const MEMORY_LIMIT: usize = 256 << 20;
+const MEMORY_LIMIT: usize = 320 << 20;
 const STACK_LIMIT: usize = 1 << 20;
 // A plugin that keeps hitting the time limit is stopped.
 const MAX_STRIKES: u32 = 3;
@@ -71,7 +71,7 @@ pub struct Engine {
 }
 
 fn meta_hash(code: &str) -> u64 {
-    fnv1a_64(*PRELUDE_HASH, code.as_bytes())
+    XxHash64::oneshot(*PRELUDE_HASH, code.as_bytes())
 }
 
 fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickjs::Result<Object<'js>> {
@@ -200,9 +200,12 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
     let owner = name.to_owned();
     host.set(
         "pickFiles",
-        Function::new(ctx.clone(), move |id: u32, accept: String, multiple: bool| {
-            host::pick_files(&owner, id, &accept, multiple);
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |id: u32, accept: String, multiple: bool, audio: bool| {
+                host::pick_files(&owner, id, &accept, multiple, audio);
+            },
+        )?,
     )?;
     let owner = name.to_owned();
     host.set(
@@ -228,27 +231,43 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
     let owner = name.to_owned();
     host.set(
         "attachImage",
-        Function::new(ctx.clone(),move |id:u32,channel:String,bytes:rquickjs::TypedArray<'js,u8>|{
-            let plugin=owner.clone();
-            // SAFETY: copy the typed array before returning to JS.
-            let bytes=unsafe{bytes.as_bytes()}.filter(|b|b.len()<=25<<20).map(<[u8]>::to_vec);
-            std::thread::spawn(move ||{
-                let result=bytes.ok_or_else(||"Image exceeds 25 MiB".to_string())
-                    .and_then(|bytes|crate::plugin_api::composer::attach_image(channel.parse().unwrap_or_default(),&bytes));
-                let payload=match result {
-                    Ok(())=>json!({"file":true,"saved":true}),
-                    Err(error)=>json!({"file":true,"error":error}),
-                };
-                super::send(Task::Settled{plugin,id,json:payload.to_string()});
-            });
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |id: u32, channel: String, bytes: rquickjs::TypedArray<'js, u8>| {
+                let plugin = owner.clone();
+                // SAFETY: copy the typed array before returning to JS.
+                let bytes = unsafe { bytes.as_bytes() }
+                    .filter(|b| b.len() <= 25 << 20)
+                    .map(<[u8]>::to_vec);
+                std::thread::spawn(move || {
+                    let result = bytes
+                        .ok_or_else(|| "Image exceeds 25 MiB".to_string())
+                        .and_then(|bytes| {
+                            crate::plugin_api::composer::attach_image(channel.parse().unwrap_or_default(), &bytes)
+                        });
+                    let payload = match result {
+                        Ok(()) => json!({"file":true,"saved":true}),
+                        Err(error) => json!({"file":true,"error":error}),
+                    };
+                    super::send(Task::Settled {
+                        plugin,
+                        id,
+                        json: payload.to_string(),
+                    });
+                });
+            },
+        )?,
     )?;
     let owner = name.to_owned();
     host.set(
         "saveBytes",
         Function::new(
             ctx.clone(),
-            move |id: u32, default_name: String, bytes: rquickjs::TypedArray<'js, u8>, open_text: bool, reveal: bool| {
+            move |id: u32,
+                  default_name: String,
+                  bytes: rquickjs::TypedArray<'js, u8>,
+                  open_text: bool,
+                  reveal: bool| {
                 // SAFETY: the bytes are copied out before any JS runs again.
                 let bytes = unsafe { bytes.as_bytes() }.unwrap_or_default().to_vec();
                 host::save_bytes(&owner, id, default_name, bytes, open_text, reveal);
@@ -1171,6 +1190,11 @@ impl Engine {
                     let verdict = self.before(&event, data, deadline);
                     let _ = reply.try_send(verdict);
                 }
+            }
+            Task::LocalActivity { id, activity } => {
+                crate::plugin_api::local_activity::update(id, activity, |data| {
+                    self.before("equicord:local-activity", data, Instant::now() + super::BEFORE_LIMIT)
+                });
             }
             Task::After { event, data } => {
                 for index in self.listeners("after", &event) {

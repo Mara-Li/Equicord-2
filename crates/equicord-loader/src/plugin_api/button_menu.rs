@@ -13,11 +13,13 @@ const GAP: f32 = 8.0;
 const ROW_HEIGHT: f32 = 32.0;
 const PADDING: f32 = 6.0;
 const MOST_ROWS: usize = 64;
+const MOST_CHILDREN: usize = 256;
 const ROW_PREFIX: &str = "button_menu\x1f";
 
 /// One id per row position. Menu rows stay in keyboard navigation after the menu is gone, so their click argument
 /// has to be static, and the row it names is looked up in the menu last drawn when it is clicked.
 static ROWS: Places<MOST_ROWS> = Places::new();
+static CHILD_ROWS: Places<MOST_CHILDREN> = Places::new();
 static ROWS_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
 static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
 
@@ -28,6 +30,7 @@ struct Drawn {
     owner: String,
     id: String,
     rows: Vec<Option<String>>,
+    submenu: Option<String>,
 }
 
 fn drawn() -> std::sync::MutexGuard<'static, Option<Drawn>> {
@@ -40,6 +43,7 @@ fn record_drawn(entry: &ExtensionEntry, rows: Vec<Option<String>>) {
         target: entry.target.clone(),
         owner: entry.owner.clone(),
         id: entry.id.clone(),
+        submenu: entry.meta["submenu"].as_str().map(str::to_owned),
         rows,
     });
 }
@@ -56,6 +60,16 @@ pub enum Placement {
     Window { at: [f32; 2], size: [f32; 2] },
 }
 
+fn item_mark(g: &Gpui, item: &Value) -> MenuMark {
+    item["checked"].as_bool().map_or_else(
+        || MenuMark::Action {
+            icon: g.valid_icon(item),
+            danger: item["danger"] == true,
+        },
+        MenuMark::Checkbox,
+    )
+}
+
 pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement) -> Div {
     let Some(items) = entry.meta["menu"].as_array().filter(|items| !items.is_empty()) else {
         return cell;
@@ -68,20 +82,26 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
             continue;
         };
         let label = item["label"].as_str().unwrap_or(item_id);
-        let mark = item["checked"].as_bool().map_or_else(
-            || MenuMark::Action {
-                icon: g.valid_icon(item),
-                danger: item["danger"].as_bool() == Some(true),
-            },
-            MenuMark::Checkbox,
-        );
+        let has_children = matches!(placement, Placement::Window { .. })
+            && item["children"].as_array().is_some_and(|children| !children.is_empty());
+        let mark = if has_children {
+            MenuMark::Submenu
+        } else {
+            item_mark(g, item)
+        };
         let row = if item["disabled"].as_bool() == Some(true) {
             rows.push(None);
             g.disabled_menu_row(label, mark)
         } else if let Some(id) = row_id(index) {
             rows.resize(index, None);
             rows.push(Some(item_id.to_owned()));
-            g.menu_row(id, label, mark, false, on_item)
+            let selected = has_children && entry.meta["submenu"] == item_id;
+            let row = g.menu_row(id, label, mark, selected, on_item);
+            if !has_children && entry.meta["submenu"].is_string() {
+                g.on_menu_hover(row, id, close_submenu)
+            } else {
+                row
+            }
         } else {
             if !ROWS_FULL_LOGGED.swap(true, Ordering::Relaxed) {
                 crate::log(&format!(
@@ -94,6 +114,83 @@ pub fn attach(g: &Gpui, cell: Div, entry: &ExtensionEntry, placement: Placement)
         panel = g.child(panel, row);
     }
     let height = rows.len() as f32 * ROW_HEIGHT + 2.0 * PADDING;
+    if let Placement::Window { at, size } = placement
+        && let Some(parent) = entry.meta["submenu"].as_str()
+        && let Some(index) = rows.iter().position(|row| row.as_deref() == Some(parent))
+        && let Some(children) = items[index]["children"]
+            .as_array()
+            .filter(|children| !children.is_empty())
+    {
+        let [left, top] = window_position(at, size, height);
+        let count = children.len().min(MOST_CHILDREN);
+        let height = (count as f32 * ROW_HEIGHT).min((size[1] - 2.0 * (GAP + PADDING)).max(ROW_HEIGHT));
+        let x = if left + WIDTH * 2.0 + GAP <= size[0] {
+            WIDTH
+        } else {
+            (-WIDTH).max(GAP - left)
+        };
+        let y = (index as f32 * ROW_HEIGHT)
+            .min(size[1] - top - height - GAP - 2.0 * PADDING)
+            .max(GAP - top);
+        let key = "window-menu-children";
+        g.menu_navigation_panel(1, Some((key, height, ROW_HEIGHT)));
+        let mut list = g.stack(0.0);
+        rows.resize(MOST_ROWS, None);
+        for (i, child) in children.iter().take(count).enumerate() {
+            let Some(id) = CHILD_ROWS.get(i, || format!("{ROW_PREFIX}{}", MOST_ROWS + i)) else {
+                break;
+            };
+            let item = child["id"].as_str().unwrap_or_default();
+            let label = child["label"].as_str().unwrap_or(item);
+            let mark = item_mark(g, child);
+            let row = if child["disabled"] == true || item.is_empty() {
+                rows.push(None);
+                g.disabled_menu_row(label, mark)
+            } else {
+                rows.push(Some(item.to_owned()));
+                g.menu_row(id, label, mark, false, on_item)
+            };
+            list = g.child(list, row);
+        }
+        g.menu_navigation_panel(0, None);
+        let list = g.scroll_box(key, None, Some(height), None, false, list);
+        let submenu = g.style(g.child(g.menu_panel(WIDTH), list), |style| {
+            style.put(style.layout.position, 1u8);
+            style.px::<1>(style.layout.inset, y);
+            style.px::<1>(style.layout.inset + 24, x);
+        });
+        panel = g.child(panel, submenu);
+    }
+    if let Placement::Window { at, size } = placement
+        && let Some(item) = entry.meta["popoutItem"].as_str()
+        && let Some(index) = rows.iter().position(|row| row.as_deref() == Some(item))
+        && let Some(node) = entry.meta.get("popout").filter(|node| node.is_object())
+    {
+        let [left, top] = window_position(at, size, height);
+        let max_height = (size[1] - 2.0 * (GAP + PADDING)).clamp(ROW_HEIGHT, 360.0);
+        let x = if left + WIDTH * 2.0 + 2.0 * GAP <= size[0] {
+            WIDTH + GAP
+        } else {
+            (-WIDTH - GAP).max(GAP - left)
+        };
+        let y = ((index as f32 + 0.5) * ROW_HEIGHT - max_height / 2.0)
+            .min(size[1] - top - max_height - GAP - 2.0 * PADDING)
+            .max(GAP - top);
+        let body = crate::components::settings::tabs::plugins::render_extension_node(
+            g,
+            "window_menu",
+            &entry.owner,
+            &entry.id,
+            node,
+        );
+        let scroll = g.scroll_box("window-menu-popout", None, Some(max_height), None, false, body);
+        let popout = g.style(g.child(g.menu_panel(WIDTH), scroll), |style| {
+            style.put(style.layout.position, 1u8);
+            style.px::<1>(style.layout.inset, y);
+            style.px::<1>(style.layout.inset + 24, x);
+        });
+        panel = g.child(panel, popout);
+    }
     record_drawn(entry, rows);
     let layer = g.style(panel, |style| {
         style.put(style.layout.position, 1u8);
@@ -140,6 +237,19 @@ pub fn window_menu(parent: Div) -> Div {
     attach(&Gpui, parent, &entry, Placement::Window { at, size })
 }
 
+fn close_submenu(_: &'static str) {
+    let menu = drawn();
+    if let Some(menu) = menu.as_ref().filter(|menu| menu.submenu.is_some()) {
+        extensions::update(
+            &menu.owner,
+            &menu.slot,
+            &menu.target,
+            &menu.id,
+            json!({ "submenu": null }),
+        );
+    }
+}
+
 fn on_item(row: &'static str) {
     let Some(index) = row
         .strip_prefix(ROW_PREFIX)
@@ -147,13 +257,14 @@ fn on_item(row: &'static str) {
     else {
         return;
     };
-    let Some((slot, target, owner, id, drawn_item)) = drawn().as_ref().and_then(|menu| {
+    let Some((slot, target, owner, id, drawn_item, submenu)) = drawn().as_ref().and_then(|menu| {
         Some((
             menu.slot.clone(),
             menu.target.clone(),
             menu.owner.clone(),
             menu.id.clone(),
             menu.rows.get(index)?.clone()?,
+            menu.submenu.clone(),
         ))
     }) else {
         return;
@@ -168,10 +279,19 @@ fn on_item(row: &'static str) {
     let Some(mut items) = entry.meta["menu"].as_array().cloned() else {
         return;
     };
-    let Some(item) = items
-        .get_mut(index)
-        .filter(|item| item["disabled"].as_bool() != Some(true))
-    else {
+    let parent = submenu.filter(|_| index >= MOST_ROWS);
+    let item = if let Some(parent) = &parent {
+        if entry.meta["submenu"] != *parent {
+            return;
+        }
+        items
+            .iter_mut()
+            .find(|item| item["id"] == *parent && item["disabled"] != true)
+            .and_then(|item| item["children"].get_mut(index - MOST_ROWS))
+    } else {
+        items.get_mut(index)
+    };
+    let Some(item) = item.filter(|item| item["disabled"] != true) else {
         return;
     };
     let Some(item_id) = item["id"].as_str().map(str::to_owned) else {
@@ -182,6 +302,10 @@ fn on_item(row: &'static str) {
             "button_menu: row {index} of the {owner} menu {id} changed from {drawn_item} to {item_id} since it was drawn, the click is left alone"
         ));
     }
+    if slot == "window_menu" && parent.is_none() && item["children"].as_array().is_some_and(|rows| !rows.is_empty()) {
+        extensions::update(owner, slot, target, id, json!({ "submenu": item_id, "popout": null }));
+        return;
+    }
     let open = match item["checked"].as_bool() {
         Some(checked) => {
             item["checked"] = json!(!checked);
@@ -191,10 +315,11 @@ fn on_item(row: &'static str) {
     };
     let menu = if open { Value::Array(items) } else { Value::Null };
     extensions::update(owner, slot, target, id, json!({ "menu": menu }));
-    crate::bridge::dispatch_event(
-        "equicord:extension-menu",
-        json!({ "slot": slot, "target": target, "owner": owner, "id": id, "item": item_id, "open": open }),
-    );
+    let mut event = json!({ "slot": slot, "target": target, "owner": owner, "id": id, "item": item_id, "open": open });
+    if let Some(parent) = parent {
+        event["parent"] = json!(parent);
+    }
+    crate::bridge::dispatch_event("equicord:extension-menu", event);
 }
 
 fn dismiss(app: *mut c_void) {
@@ -283,6 +408,35 @@ mod tests {
         assert_eq!(drawn_menu[0]["checked"], json!(false));
         assert_eq!(drawn_menu[1]["checked"], json!(true));
         assert_eq!(other_menu, spotify_menu());
+    }
+
+    #[test]
+    fn window_submenus_reject_stale_children_and_apply_the_drawn_choice() {
+        let _serial = DRAWN_TESTS.lock().unwrap_or_else(|err| err.into_inner());
+        let owner = "nested-role-menu";
+        let menu = json!([{"id":"roles","children":[{"id":"writer","checked":false}]}]);
+        extensions::register(owner, "window_menu", "", "role", json!({"menu":menu})).unwrap();
+        draw(owner);
+        on_item(row_id(0).unwrap());
+        let entry = extensions::all_entries()
+            .into_iter()
+            .find(|e| e.owner == owner)
+            .unwrap();
+        assert_eq!(entry.meta["submenu"], "roles");
+        let mut rows = vec![None; MOST_ROWS];
+        rows.push(Some("writer".into()));
+        record_drawn(&entry, rows);
+        let id = super::CHILD_ROWS
+            .get(0, || format!("{}{MOST_ROWS}", super::ROW_PREFIX))
+            .unwrap();
+        let reordered = json!([{"id":"roles","children":[{"id":"reader","checked":false}]}]);
+        extensions::update(owner, "window_menu", "", "role", json!({"menu":reordered}));
+        on_item(id);
+        assert_eq!(menu_of(owner), reordered);
+        extensions::update(owner, "window_menu", "", "role", json!({"menu":menu}));
+        on_item(id);
+        assert_eq!(menu_of(owner)[0]["children"][0]["checked"], true);
+        extensions::clear_owner(owner);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import type { NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { findGroupChildrenByChildId, type NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { pickFiles } from "@api/Files";
 import { canvas, decode, text } from "@api/Images";
 import { MessageStore, SelectedChannelStore } from "@api/Stores";
@@ -17,16 +17,18 @@ type Shape = typeof shapes[number];
 type Stroke = { shape?: Shape; fill?: boolean; erase?: boolean; points: Point[]; color: number; size: number; };
 type Tool = "erase" | "shape" | "draw" | "text" | "sticker" | "crop";
 
-function paint(frame: Equicord.ImageFrame, strokes: Stroke[]) {
+function paint(frame: Equicord.ImageFrame, strokes: Stroke[], origin: Point) {
     const { width, height, data } = frame;
     if (!strokes.length) return frame;
-    const original = strokes.some(s => s.erase) ? data.slice() : undefined;
+    const pixels = new Uint32Array(data.buffer, data.byteOffset, width * height);
+    const original = strokes.some(s => s.erase) ? pixels.slice() : undefined;
     for (const { points: path, color, size, shape, fill, erase } of strokes) {
-        const radius = Math.max(1, Math.round(Math.min(width, height) * size / 200));
-        const pixel = [color >> 16 & 255, color >> 8 & 255, color & 255, 255];
-        let points = path;
-        if (shape && path.length > 1) {
-            const [a, b] = path;
+        const radius = size / 2;
+        const pixel = new Uint32Array(Uint8Array.of(color >> 16, color >> 8, color, 255).buffer)[0];
+        let points = path.map(p => ({ x: p.x + origin.x, y: p.y + origin.y }));
+        if (shape) {
+            if (points.length < 2) continue;
+            const [a, b] = points;
             const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
             const rx = Math.abs(b.x - a.x) / 2;
             const ry = Math.abs(b.y - a.y) / 2;
@@ -35,47 +37,58 @@ function paint(frame: Equicord.ImageFrame, strokes: Stroke[]) {
                 x: mid.x + rx * Math.cos(i * Math.PI / 48), y: mid.y + ry * Math.sin(i * Math.PI / 48),
             }));
             if (shape === "Arrow") {
-                const dx = (a.x - b.x) * width, dy = (a.y - b.y) * height;
-                const angle = Math.atan2(dy, dx);
-                const length = Math.min(Math.hypot(dx, dy) / 2, 8 * radius + 10);
+                const angle = Math.atan2(a.y - b.y, a.x - b.x);
+                const length = 10;
                 const wing = (offset: number) => ({
-                    x: b.x + length * Math.cos(angle + offset) / width,
-                    y: b.y + length * Math.sin(angle + offset) / height,
+                    x: b.x + length * Math.cos(angle + offset),
+                    y: b.y + length * Math.sin(angle + offset),
                 });
-                points = [a, b, wing(0.55), b, wing(-0.55)];
-            }
-            if (fill && (shape === "Rectangle" || shape === "Ellipse") && ry > 0) {
-                const first = Math.ceil((mid.y - ry) * (height - 1));
-                const end = Math.floor((mid.y + ry) * (height - 1));
-                for (let row = first; row <= end; row++) {
-                    const t = (row / Math.max(1, height - 1) - mid.y) / ry;
-                    const half = shape === "Ellipse" ? rx * Math.sqrt(Math.max(0, 1 - t * t)) : rx;
-                    const right = Math.floor((mid.x + half) * (width - 1));
-                    for (let col = Math.ceil((mid.x - half) * (width - 1)); col <= right; col++) {
-                        data.set(pixel, 4 * (row * width + col));
+                const left = wing(Math.PI / 6), right = wing(-Math.PI / 6);
+                points = fill ? [a, b] : [a, b, left, right, b];
+                if (fill) {
+                    const { x, y } = b;
+                    const cos = Math.cos(angle), sin = Math.sin(angle);
+                    for (let row = Math.max(0, Math.ceil(y - length)); row <= Math.min(height - 1, y + length); row++) {
+                        for (let col = Math.max(0, Math.ceil(x - length)); col <= Math.min(width - 1, x + length); col++) {
+                            const along = (col - x) * cos + (row - y) * sin;
+                            const across = (row - y) * cos - (col - x) * sin;
+                            if (along <= length * Math.cos(Math.PI / 6) && Math.abs(across) <= along * Math.tan(Math.PI / 6)) {
+                                pixels[row * width + col] = pixel;
+                            }
+                        }
                     }
                 }
+            }
+            if (fill && (shape === "Rectangle" || shape === "Ellipse")) {
+                if (!rx || !ry) continue;
+                const first = Math.max(0, Math.ceil(mid.y - ry));
+                const end = Math.min(height - 1, Math.floor(mid.y + ry));
+                for (let row = first; row <= end; row++) {
+                    const t = (row - mid.y) / ry;
+                    const half = shape === "Ellipse" ? rx * Math.sqrt(Math.max(0, 1 - t * t)) : rx;
+                    const right = Math.min(width - 1, Math.floor(mid.x + half));
+                    const left = Math.max(0, Math.ceil(mid.x - half));
+                    if (left <= right) pixels.fill(pixel, row * width + left, row * width + right + 1);
+                }
+                continue;
             }
         }
         let last = points[0];
         for (const point of points) {
-            const dx = (point.x - last.x) * (width - 1);
-            const dy = (point.y - last.y) * (height - 1);
-            const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / radius * 2));
+            const dx = point.x - last.x;
+            const dy = point.y - last.y;
+            const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / Math.max(1, radius / 2)));
             for (let i = 1; i <= steps; i++) {
-                const x = Math.round(last.x * (width - 1) + dx * i / steps);
-                const y = Math.round(last.y * (height - 1) + dy * i / steps);
-                for (let row = Math.max(0, y - radius); row <= Math.min(height - 1, y + radius); row++) {
-                    const span = Math.floor(Math.sqrt(radius ** 2 - (row - y) ** 2));
-                    if (erase && original) {
-                        const start = 4 * (row * width + Math.max(0, x - span));
-                        const end = 4 * (row * width + Math.min(width, x + span + 1));
-                        if (start < end) data.set(original.subarray(start, end), start);
-                        continue;
-                    }
-                    for (let col = Math.max(0, x - span); col <= Math.min(width - 1, x + span); col++) {
-                        data.set(pixel, 4 * (row * width + col));
-                    }
+                const offset = size % 2 === 0 ? 0.5 : 0;
+                const x = Math.round(last.x + dx * i / steps) - offset;
+                const y = Math.round(last.y + dy * i / steps) - offset;
+                for (let row = Math.max(0, Math.ceil(y - radius)); row <= Math.min(height - 1, y + radius); row++) {
+                    const span = Math.sqrt(radius ** 2 - (row - y) ** 2);
+                    const start = row * width + Math.max(0, Math.ceil(x - span));
+                    const end = row * width + Math.min(width, Math.floor(x + span) + 1);
+                    if (start >= end) continue;
+                    if (erase && original) pixels.set(original.subarray(start, end), start);
+                    else pixels.fill(pixel, start, end);
                 }
             }
             last = point;
@@ -116,6 +129,15 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
         };
         let state = { ...initial };
         let dragging = false;
+        function cropFrame() {
+            const { turns, crop, cropY, linked, cropAt } = state;
+            const w = turns % 2 ? source.height : source.width;
+            const h = turns % 2 ? source.width : source.height;
+            const width = Math.max(1, Math.round(w * (1 - crop / 50)));
+            const height = Math.max(1, Math.round(h * (1 - (linked ? crop : cropY) / 50)));
+            const origin = { x: Math.round((width - w) * cropAt.x), y: Math.round((height - h) * cropAt.y) };
+            return { w, h, width, height, origin };
+        }
         function bounds() {
             const dx = state.crop / 50;
             const dy = (state.linked ? state.crop : state.cropY) / 50;
@@ -147,8 +169,8 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
             state.cropY = b * 50;
         }
         let tool: Tool = "crop";
-        let color = 0xff5263;
-        let brush = 2;
+        let color = 0xff0000;
+        let brush = 20;
         let shape: Shape = "Rectangle";
         let fill = false;
         const undo: typeof state[] = [];
@@ -176,7 +198,7 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
                 const controls: Equicord.UiNode[] = [
                     { type: "row", gap: 6, children: [
                         button("rotate", "Rotate 90°"), button("flip", "Flip"),
-                        button("undo", "Undo", false, !undo.length), button("reset", "Reset"),
+                        button("undo", "Undo", false, !undo.length), button("clear", "Clear"), button("reset", "Reset"),
                     ] },
                     { type: "row", gap: 6, children: [
                         button("tool:draw", "Brush", tool === "draw"), button("tool:erase", "Erase", tool === "erase"),
@@ -186,18 +208,18 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
                 ];
                 if (tool === "shape") controls.push(
                     { type: "row", gap: 6, children: shapes.map(item => button("shape:" + item, item, shape === item)) },
-                    { type: "switch", id: "fill", action: "fill", label: "Fill", value: fill, disabled: shape === "Line" || shape === "Arrow" },
+                    { type: "switch", id: "fill", action: "fill", label: "Fill", value: fill },
                 );
                 if (tool === "draw" || tool === "shape") controls.push(
                     { type: "color", id: "ink", action: "ink", value: "#" + color.toString(16).padStart(6, "0") },
-                    { type: "row", gap: 6, children: [button("color:ff5263", "Red", color === 0xff5263), button("color:5865f2", "Blue", color === 0x5865f2), button("color:ffffff", "White", color === 0xffffff), button("color:000000", "Black", color === 0)] },
+                    { type: "row", gap: 6, children: [button("color:ff0000", "Red", color === 0xff0000), button("color:5865f2", "Blue", color === 0x5865f2), button("color:ffffff", "White", color === 0xffffff), button("color:000000", "Black", color === 0)] },
                 );
                 if (tool === "draw" || tool === "shape" || tool === "erase") controls.push(
-                    { type: "text", text: "Brush size · Drag on the image" }, slider("brush", brush, [1, 3, 6, 10]),
+                    { type: "text", text: `Brush size · ${brush} px` }, slider("brush", brush, [1, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500]),
                 );
                 const layer = state.layers[state.selected];
                 if (tool === "crop") controls.push(
-                    { type: "row", gap: 6, children: [button("link", "Original ratio", state.linked), button("free", "Free crop", !state.linked)] },
+                    { type: "row", gap: 6, children: [button("link", "Original ratio", state.linked), button("free", "Free crop", !state.linked), button("resetCrop", "Reset crop")] },
                     { type: "text", text: (state.linked ? "Crop" : "Horizontal crop") + " · " + Math.round(state.crop) + "% per edge · Drag edges to resize or inside to move" },
                     slider("crop", state.crop, [0, 10, 20, 30, 40]),
                 );
@@ -236,6 +258,9 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
                 if (tool === "text" || tool === "sticker") update({ at: point });
                 if (tool === "crop") dragCrop(kind, x, y);
                 if (tool === "draw" || tool === "shape" || tool === "erase") {
+                    const { width, height, origin } = cropFrame();
+                    point.x = x * (width - 1) - origin.x;
+                    point.y = y * (height - 1) - origin.y;
                     if (kind === "down") state.strokes = [...state.strokes, { color, size: brush, points: [point], shape: tool === "shape" ? shape : undefined, fill, erase: tool === "erase" }];
                     else {
                         const stroke = state.strokes[state.strokes.length - 1];
@@ -266,7 +291,7 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
                     if (value && /^#?[0-9a-f]{6}$/i.test(value)) color = parseInt(value.replace("#", ""), 16);
                     return;
                 }
-                if (action === "brush") { brush = Math.min(10, Math.max(1, Number(value) || 1)); return; }
+                if (action === "brush") { brush = Math.min(500, Math.max(1, Math.round(Number(value) || 1))); return; }
                 if (action === "undo") { state = undo.pop() ?? state; select(state.selected); return; }
                 if (action === "choose") {
                     const [file] = await pickFiles({ accept: ".png,.jpg,.jpeg,.webp,.gif" }) ?? [];
@@ -301,8 +326,23 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
                 }
                 if (action === "cropY") state.cropY = Math.round(Math.max(0, Math.min(40, Number(value) || 0)));
                 if (action === "reset") state = { ...initial };
-                if (action === "rotate") state.turns = (state.turns + 1) % 4;
-                if (action === "flip") state.flip = !state.flip;
+                if (action === "clear" || action === "resetCrop") {
+                    if (action === "clear") state.strokes = [];
+                    state.crop = state.cropY = 0;
+                    state.cropAt = initial.cropAt;
+                }
+                if (action === "rotate" || action === "flip") {
+                    const { w, h } = cropFrame();
+                    state.strokes = state.strokes.map(stroke => ({
+                        ...stroke,
+                        points: stroke.points.map(({ x, y }) => {
+                            if (action === "rotate") return { x: h - 1 - y, y: x };
+                            return state.turns % 2 ? { x, y: h - 1 - y } : { x: w - 1 - x, y };
+                        }),
+                    }));
+                    if (action === "rotate") state.turns = (state.turns + 1) % 4;
+                    else state.flip = !state.flip;
+                }
                 if (action === "crop") state.crop = Math.round(Math.max(0, Math.min(40, Number(value) || 0)));
                 if (action === "addText" || action === "caption") {
                     const text = (value ?? "").slice(0, 256);
@@ -340,14 +380,11 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
                 return frame;
             },
             async render() {
-                const { turns, flip, crop, cropY, linked, cropAt, layers: overlays, strokes } = state;
-                const w = turns % 2 ? source.height : source.width;
-                const h = turns % 2 ? source.width : source.height;
-                const width = Math.max(1, Math.round(w * (1 - crop / 50)));
-                const height = Math.max(1, Math.round(h * (1 - (linked ? crop : cropY) / 50)));
+                const { turns, flip, layers: overlays, strokes } = state;
+                const { w, h, width, height, origin } = cropFrame();
                 const layers: Parameters<typeof canvas>[2] = [{
                     image: source, rotate: ([0, 90, 180, 270] as const)[turns], flipX: flip,
-                    x: Math.round((width - w) * cropAt.x), y: Math.round((height - h) * cropAt.y), width: w, height: h,
+                    ...origin, width: w, height: h,
                 }];
                 for (const { image: sticker, text: caption, at, scale } of overlays) {
                     if (sticker) {
@@ -367,7 +404,7 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
                         layers.push({ image: overlay, x: Math.round((width - box) * at.x), y: Math.round((height - overlay.height) * at.y), width: box, height: overlay.height });
                     }
                 }
-                return paint(await canvas(width, height, layers), strokes);
+                return paint(await canvas(width, height, layers), strokes, origin);
             },
         });
     } catch (error) {
@@ -378,8 +415,13 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
 const imageMenu: NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId }) => {
     if (!channelId || !messageId || children.flat().some(row => row?.id === "vc-remix")) return;
     const message = MessageStore.getMessage(channelId, messageId);
-    children.push(...imageActions(message?.attachments ?? [], attachmentId, /\.(png|jpe?g|webp)$/i,
-        "vc-remix", "Remix", url => void remix(url, channelId)));
+    const files = (message?.attachments ?? []).filter((file: { content_type?: string; }) =>
+        !file.content_type || /^image\/(png|jpe?g|webp)$/i.test(file.content_type));
+    const rows = imageActions(files, attachmentId, /\.(png|jpe?g|webp)$/i,
+        "vc-remix", "Remix", url => void remix(url, channelId));
+    const group = findGroupChildrenByChildId("copy-text", children);
+    if (group) group.splice(group.findIndex(row => row.id === "copy-text") + 1, 0, ...rows);
+    else children.push(...rows);
 };
 
 definePlugin({

@@ -14,6 +14,15 @@ static UNLIMITED_ACC_TRAMP: AtomicUsize = AtomicUsize::new(0);
 const THUNK_WINDOW: usize = 0x20;
 
 pub fn locate_unlimited_accounts(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "unlimited_accounts",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || locate_unlimited_accounts_uncached(image),
+    )
+}
+
+fn locate_unlimited_accounts_uncached(image: &Image) -> Result<usize, String> {
     let refs: Vec<usize> = image
         .find(b"accounts-add")
         .into_iter()

@@ -13,11 +13,28 @@ pub(super) struct Sites {
 }
 
 pub(super) fn locate(image: &Image, drawable: &AncestrySites, div_field: usize) -> Result<Sites, String> {
-    Ok(Sites {
-        draw: super::surface_resolver::draw_roots(image)?,
-        prepaint: prepaint(image, drawable, div_field)?,
-        div_field,
-    })
+    image.cached_locate(
+        "gpui::surface_geometry",
+        |s: &Sites, w| {
+            w.code(s.draw);
+            w.code(s.prepaint);
+            w.usize(s.div_field);
+        },
+        |r| {
+            Some(Sites {
+                draw: r.code()?,
+                prepaint: r.code()?,
+                div_field: r.usize()?,
+            })
+        },
+        || {
+            Ok(Sites {
+                draw: super::surface_resolver::draw_roots(image)?,
+                prepaint: prepaint(image, drawable, div_field)?,
+                div_field,
+            })
+        },
+    )
 }
 
 fn prepaint(image: &Image, drawable: &AncestrySites, div_field: usize) -> Result<usize, String> {

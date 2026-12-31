@@ -18,57 +18,103 @@ struct Model {
     sha256: &'static str,
 }
 
-fn model(request: &Value) -> Result<Model, String> {
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+const MODELS: &[(&str, bool, Model)] = &[
+    (
+        "onnx-community/whisper-base",
+        true,
+        Model {
+            file: "ggml-base-q5_1.bin",
+            bytes: 59707625,
+            sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+        },
+    ),
+    (
+        "onnx-community/whisper-base",
+        false,
+        Model {
+            file: "ggml-base.bin",
+            bytes: 147951465,
+            sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+        },
+    ),
+    (
+        "onnx-community/whisper-large-v3-turbo",
+        true,
+        Model {
+            file: "ggml-large-v3-turbo-q5_0.bin",
+            bytes: 574041195,
+            sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        },
+    ),
+    (
+        "onnx-community/whisper-large-v3-turbo",
+        false,
+        Model {
+            file: "ggml-large-v3-turbo.bin",
+            bytes: 1624555275,
+            sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+        },
+    ),
+    (
+        "onnx-community/whisper-small",
+        true,
+        Model {
+            file: "ggml-small-q5_1.bin",
+            bytes: 190085487,
+            sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        },
+    ),
+    (
+        "onnx-community/whisper-small",
+        false,
+        Model {
+            file: "ggml-small.bin",
+            bytes: 487601967,
+            sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+        },
+    ),
+    (
+        "onnx-community/whisper-tiny",
+        true,
+        Model {
+            file: "ggml-tiny-q5_1.bin",
+            bytes: 32152673,
+            sha256: "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7",
+        },
+    ),
+    (
+        "onnx-community/whisper-tiny",
+        false,
+        Model {
+            file: "ggml-tiny.bin",
+            bytes: 77691713,
+            sha256: "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
+        },
+    ),
+];
+
+fn model(request: &Value) -> Result<&'static Model, String> {
     let quantized = request["quantized"] == true && request["gpu"] != true;
-    let (file, bytes, sha256) = match (request["model"].as_str().unwrap_or_default(), quantized) {
-        ("onnx-community/whisper-base", true) => (
-            "ggml-base-q5_1.bin",
-            59707625,
-            "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
-        ),
-        ("onnx-community/whisper-base", false) => (
-            "ggml-base.bin",
-            147951465,
-            "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
-        ),
-        ("onnx-community/whisper-large-v3-turbo", true) => (
-            "ggml-large-v3-turbo-q5_0.bin",
-            574041195,
-            "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
-        ),
-        ("onnx-community/whisper-large-v3-turbo", false) => (
-            "ggml-large-v3-turbo.bin",
-            1624555275,
-            "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
-        ),
-        ("onnx-community/whisper-small", true) => (
-            "ggml-small-q5_1.bin",
-            190085487,
-            "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
-        ),
-        ("onnx-community/whisper-small", false) => (
-            "ggml-small.bin",
-            487601967,
-            "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
-        ),
-        ("onnx-community/whisper-tiny", true) => (
-            "ggml-tiny-q5_1.bin",
-            32152673,
-            "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7",
-        ),
-        ("onnx-community/whisper-tiny", false) => (
-            "ggml-tiny.bin",
-            77691713,
-            "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
-        ),
-        _ => return Err("Unknown Whisper model".into()),
-    };
-    Ok(Model { file, bytes, sha256 })
+    MODELS
+        .iter()
+        .find(|(id, small, _)| request["model"] == *id && *small == quantized)
+        .map(|(_, _, model)| model)
+        .ok_or_else(|| "Unknown Whisper model".into())
 }
 
 impl Model {
+    fn path(&self, folder: &Path) -> std::path::PathBuf {
+        let manual = folder.join(self.file);
+        if manual.is_file() {
+            return manual;
+        }
+        folder.join("cache").join(self.file)
+    }
+
     fn download_prompt(&self, folder: &Path, request: &Value) -> Option<Value> {
-        (request["download"] != self.file && !folder.join(self.file).is_file())
+        (request["download"] != self.file && !self.path(folder).is_file())
             .then(|| json!({"file":self.file, "bytes":self.bytes}))
     }
 
@@ -110,7 +156,7 @@ impl Model {
     }
 }
 
-fn run(command: &mut Command, mut input: File, seconds: u64) -> std::io::Result<File> {
+pub(super) fn run(command: &mut Command, mut input: File, seconds: u64) -> std::io::Result<File> {
     input.rewind()?;
     let mut output = temporary_file()?;
     #[cfg(windows)]
@@ -145,7 +191,7 @@ fn run(command: &mut Command, mut input: File, seconds: u64) -> std::io::Result<
 
 fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<File, String>) -> Result<String, String> {
     let model = model(request)?;
-    let path = models.join(model.file);
+    let path = model.path(models);
     let language = request["language"].as_str().unwrap_or("auto");
     if language != "auto" && (!(2..=3).contains(&language.len()) || !language.bytes().all(|c| c.is_ascii_lowercase())) {
         return Err("Use auto or a Whisper language code such as en".into());
@@ -162,10 +208,16 @@ fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<Fil
         .find(|path| path.is_file())
         .ok_or("Add whisper.cpp's whisper-cli to PATH and restart Phoenix")?;
     let ffmpeg = crate::utils::find_ffmpeg().ok_or("Add FFmpeg to PATH and restart Phoenix")?;
+    let report = |status: &str| {
+        if let Some(id) = request["id"].as_str() {
+            crate::bridge::dispatch_event("equicord:voice-transcript", json!({"id":id,"status":status}));
+        }
+    };
     if !path.is_file() {
         if request["download"] != model.file {
             return Err(format!("Select {} to download the model", model.file));
         }
+        report("Loading Model...");
         let url = format!(
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
             model.file
@@ -180,8 +232,11 @@ fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<Fil
             .get(&url)
             .call()
             .map_err(|_| format!("Could not download {}", model.file))?;
-        model.save(models, response.into_body().into_reader())?;
+        model.save(&models.join("cache"), response.into_body().into_reader())?;
     }
+    report("Downloading Audio...");
+    let input = audio()?;
+    report("Processing Audio...");
     let mut decoder = Command::new(ffmpeg);
     decoder.args([
         "-nostdin",
@@ -207,7 +262,7 @@ fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<Fil
         "wav",
         "pipe:1",
     ]);
-    let wav = run(&mut decoder, audio()?, 30).map_err(|_| "FFmpeg could not decode this Ogg voice message")?;
+    let wav = run(&mut decoder, input, 30).map_err(|_| "FFmpeg could not decode this Ogg voice message")?;
     if wav.metadata().map_err(|e| e.to_string())?.len() > 600 * 32000 + 1024 {
         return Err("Choose a voice message under ten minutes".into());
     }
@@ -233,6 +288,7 @@ fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<Fil
         whisper.arg("-tr");
     }
     let mut text = String::new();
+    report("Transcribing...");
     let result = run(&mut whisper, wav, 600);
     let _ = std::fs::remove_file(work.join("-.txt"));
     let _ = std::fs::remove_dir(work);
@@ -250,8 +306,44 @@ fn transcribe(request: &Value, models: &Path, audio: impl FnOnce() -> Result<Fil
     Ok(text.trim().to_owned())
 }
 
+fn cached_models(folder: &Path, clear: bool) -> std::io::Result<u64> {
+    let cache = folder.join("cache");
+    if !cache.try_exists()? || !folder.symlink_metadata()?.is_dir() || !cache.symlink_metadata()?.is_dir() {
+        return Ok(0);
+    }
+    let mut bytes = 0;
+    for (_, _, model) in MODELS {
+        let file = cache.join(model.file);
+        let metadata = match file.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if !metadata.is_file() || metadata.len() != model.bytes {
+            continue;
+        }
+        if clear {
+            std::fs::remove_file(file)?;
+        } else {
+            bytes += metadata.len();
+        }
+    }
+    Ok(bytes)
+}
+
+pub(super) fn model_cache(args: &Value) -> Result<Value, String> {
+    let clear = args[0] == "clear";
+    if clear && ACTIVE.swap(true, Ordering::AcqRel) {
+        return Err("Wait for transcription to finish before clearing the cache".into());
+    }
+    let result = cached_models(&crate::home().join("models/whisper"), clear);
+    if clear {
+        ACTIVE.store(false, Ordering::Release);
+    }
+    result.map(Value::from).map_err(|e| e.to_string())
+}
+
 pub(super) fn start(args: &Value) -> Result<Value, String> {
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
     let request = &args[0];
     let url = request["url"].as_str().ok_or("Missing voice attachment")?;
     if !(url.starts_with("https://cdn.discordapp.com/attachments/")
@@ -337,6 +429,37 @@ mod tests {
         let file = dir.join(model.file);
         assert_eq!(std::fs::read(&file).unwrap(), b"abc");
         std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_cached_models_preserves_manual_installs_and_unrelated_files() {
+        let dir = std::env::temp_dir().join(format!("eq-model-cache-{}", std::process::id()));
+        let cache = dir.join("cache");
+        assert_eq!(cached_models(&dir, false).unwrap(), 0);
+        std::fs::create_dir_all(&cache).unwrap();
+        let request = json!({"model":"onnx-community/whisper-tiny","quantized":true});
+        let model = model(&request).unwrap();
+        let cached = cache.join(model.file);
+        File::create_new(&cached).unwrap().set_len(model.bytes).unwrap();
+        let manual = dir.join(model.file);
+        let other = cache.join("other.bin");
+        let partial = cache.join("ggml-base.bin");
+        assert_eq!(model.path(&dir), cached);
+        assert!(model.download_prompt(&dir, &request).is_none());
+        for path in [&manual, &other, &partial] {
+            std::fs::write(path, "keep").unwrap();
+        }
+        assert_eq!(model.path(&dir), manual);
+        assert_eq!(cached_models(&dir, false).unwrap(), model.bytes);
+        assert_eq!(cached_models(&dir, true).unwrap(), 0);
+        assert!(!cached.exists());
+        assert_eq!(cached_models(&dir, false).unwrap(), 0);
+        for path in [&manual, &other, &partial] {
+            assert_eq!(std::fs::read(path).unwrap(), b"keep");
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(cache).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 

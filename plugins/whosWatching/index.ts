@@ -1,8 +1,9 @@
 import { definePluginSettings } from "@api/Settings";
-import { UserStore } from "@api/Stores";
+import { RelationshipStore, UserStore } from "@api/Stores";
 import { addUserAreaButton, updateUserAreaButton } from "@api/UserArea";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
+import { openUserProfile } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -25,24 +26,31 @@ let panel: Equicord.CustomModalHandle | undefined;
 let streamKey = "";
 let viewers: string[] = [];
 
-function nameOf(id: string) {
-    const user = UserStore.getUser(id);
-    return user?.global_name || user?.username || id;
+function spectators() {
+    return viewers.flatMap(id => {
+        const user = UserStore.getUser(id);
+        if (!user) return [];
+        const name = RelationshipStore.getRelationship(id)?.nickname || user.global_name || user.username;
+        return [{ id, name }];
+    });
 }
 
 function render(): Equicord.UiNode {
     if (!viewers.length) return { type: "text", text: "No spectators", color: "muted" };
+    const users = spectators();
+    const missing = viewers.length - users.length;
     return {
         type: "scroll", id: button, maxHeight: 360, gap: 6,
-        children: viewers.map(id => {
-            const name = nameOf(id);
-            return {
-                type: "row", gap: 8, children: [
+        children: [
+            { type: "text", text: `Spectators (${viewers.length})` },
+            ...users.map(({ id, name }): Equicord.UiNode => ({
+                type: "row", gap: 6, action: id, hover: true, children: [
                     { type: "avatar", userId: id, name, size: 28 },
-                    { type: "user_mention", userId: id, name },
+                    { type: "text", text: name },
                 ],
-            };
-        }),
+            })),
+            ...(missing ? [{ type: "text" as const, text: "+" + missing, color: "muted" }] : []),
+        ],
     };
 }
 
@@ -51,6 +59,9 @@ function openViewers() {
     const modal = openModal({
         title: "Stream Spectators",
         body: render(),
+        onAction(id) {
+            if (viewers.includes(id)) openUserProfile?.(id);
+        },
         onClose() {
             if (panel === modal) panel = undefined;
         },
@@ -60,11 +71,11 @@ function openViewers() {
 
 function refresh() {
     if (!streamKey) return;
-    const names = viewers.slice(0, 8).map(nameOf).join(", ");
-    const extra = viewers.length > 8 ? " +" + (viewers.length - 8) : "";
+    const names = spectators().map(user => user.name);
+    if (names.length < viewers.length) names.push("+" + (viewers.length - names.length));
     const meta = {
         label: String(viewers.length), showLabel: settings.store.showPanel,
-        icon: "icons/Eye.svg", tooltip: names ? "Watching: " + names + extra : "No spectators",
+        icon: "icons/Eye.svg", tooltip: viewers.length ? [`Spectators (${viewers.length})`, ...names].join("\n") : "No spectators",
         onClick: openViewers,
     };
     if (removeButton) updateUserAreaButton(button, meta);
@@ -100,6 +111,10 @@ definePlugin({
     settings,
     gateway: {
         READY: clear,
+        USER_UPDATE: refresh,
+        RELATIONSHIP_ADD: refresh,
+        RELATIONSHIP_UPDATE: refresh,
+        RELATIONSHIP_REMOVE: refresh,
         STREAM_CREATE: update,
         STREAM_UPDATE: update,
         STREAM_DELETE({ stream_key }: Stream) {

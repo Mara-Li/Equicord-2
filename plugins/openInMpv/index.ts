@@ -66,13 +66,13 @@ function launchInMpv(url: string): void {
     try {
         if (!spawnMpv?.(url)) showToast?.("Failed to open mpv: Could not start mpv.", "critical");
     } catch (error) {
-        showToast?.(`Failed to open mpv: ${error}`, "critical");
+        showToast?.(`Failed to open mpv: ${error instanceof Error ? error.message : error}`, "critical");
     }
 }
 
 function contextMenuPatch(groupId: string): NavContextMenuPatchCallback {
     return (children, { channelId, messageId, attachmentId }) => {
-        if (!channelId || !messageId) return;
+        if (!channelId || !messageId || !attachmentId) return;
         const url = videos(MessageStore.getMessage(channelId, messageId), attachmentId).keys().next().value;
         if (!url) return;
         (findGroupChildrenByChildId(groupId, children) ?? children).push({
@@ -84,6 +84,7 @@ function contextMenuPatch(groupId: string): NavContextMenuPatchCallback {
 }
 
 let picker: Equicord.CustomModalHandle | undefined;
+const mediaMenu = contextMenuPatch("copy-native-link");
 
 definePlugin({
     name: "OpenInMpv",
@@ -135,7 +136,7 @@ definePlugin({
 
     contextMenus: {
         "message": contextMenuPatch("copy-link"),
-        "image-context": contextMenuPatch("copy-native-link"),
-        "attachment-link-context": contextMenuPatch("copy-native-link"),
+        "image-context": mediaMenu,
+        "attachment-link-context": mediaMenu,
     },
 });

@@ -503,6 +503,49 @@ pub(super) fn picture_play(image: &Image, size: usize) -> Result<usize, String> 
 }
 
 fn locate(image: &Image) -> Result<Found, String> {
+    image.cached_locate(
+        "always_animate",
+        |f: &Found, w| {
+            w.code(f.asset);
+            w.code(f.decoration);
+            w.code(f.nameplate);
+            w.code(f.shop_asset);
+            w.code(f.status_emoji);
+            w.code(f.name);
+            w.usize(f.gradient);
+            w.code(f.media.element);
+            w.usize(f.media.play);
+            w.usize(f.media.unfocused);
+            w.code(f.hover.site);
+            w.usize(f.hover.plays);
+            w.usize(f.hover.policy);
+        },
+        |r| {
+            Some(Found {
+                asset: r.code()?,
+                decoration: r.code()?,
+                nameplate: r.code()?,
+                shop_asset: r.code()?,
+                status_emoji: r.code()?,
+                name: r.code()?,
+                gradient: r.usize()?,
+                media: MediaElement {
+                    element: r.code()?,
+                    play: r.usize()?,
+                    unfocused: r.usize()?,
+                },
+                hover: Hover {
+                    site: r.code()?,
+                    plays: r.usize()?,
+                    policy: r.usize()?,
+                },
+            })
+        },
+        || locate_uncached(image),
+    )
+}
+
+fn locate_uncached(image: &Image) -> Result<Found, String> {
     let (decoration, shop_asset) = decoration(image)?;
     let (name, gradient) = choose(
         image.functions_in_file(b"features_ui/display_name.rs"),

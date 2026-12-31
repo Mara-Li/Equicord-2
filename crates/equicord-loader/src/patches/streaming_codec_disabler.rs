@@ -34,6 +34,25 @@ pub struct CodecOffers {
 }
 
 pub fn locate_streaming_codec_disabler(image: &Image) -> Result<CodecOffers, String> {
+    image.cached_locate(
+        "streaming_codec_disabler",
+        |t: &CodecOffers, w| {
+            w.code(t.build);
+            w.usize(t.h264_forced_bit);
+            w.bool(t.flags_by_reference);
+        },
+        |r| {
+            Some(CodecOffers {
+                build: r.code()?,
+                h264_forced_bit: r.usize()?,
+                flags_by_reference: r.bool()?,
+            })
+        },
+        || locate_streaming_codec_disabler_uncached(image),
+    )
+}
+
+fn locate_streaming_codec_disabler_uncached(image: &Image) -> Result<CodecOffers, String> {
     let mut builders = BTreeSet::new();
     for at in image.find(b"H.265 / HEVC") {
         for name in at.saturating_sub(0x20)..at {

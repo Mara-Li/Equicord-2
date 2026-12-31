@@ -17,6 +17,7 @@ pub mod natives;
 pub mod notrack;
 pub mod settings;
 mod voice_message_transcriber;
+pub(crate) mod voice_messages;
 
 use std::sync::RwLock;
 

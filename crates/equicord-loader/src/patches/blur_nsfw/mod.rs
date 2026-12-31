@@ -82,19 +82,32 @@ pub fn locate_blur_nsfw(image: &Image) -> Result<usize, String> {
     }
 }
 
-fn active_blur() -> f32 {
+fn blur_amount() -> f32 {
     if !settings_model::get_or("plugins.BlurNSFW.enabled", false) {
         return 0.0;
     }
     let blur_amount = settings_model::value("plugins.BlurNSFW.blurAmount")
         .and_then(|v| v.as_f64())
         .unwrap_or(10.0) as f32;
-    if !blur_amount.is_finite() || blur_amount <= 0.0 {
+    if blur_amount.is_finite() && blur_amount > 0.0 {
+        blur_amount
+    } else {
+        0.0
+    }
+}
+
+fn active_blur(channel: u64) -> f32 {
+    let blur_amount = blur_amount();
+    if blur_amount == 0.0 {
         return 0.0;
     }
-    let ctx = crate::plugin_api::extensions::live_context();
-    let ch_id = if ctx.channel_id != 0 {
-        ctx.channel_id.to_string()
+    let channel = if channel == 0 {
+        crate::plugin_api::extensions::live_context().channel_id
+    } else {
+        channel
+    };
+    let ch_id = if channel != 0 {
+        channel.to_string()
     } else {
         String::new()
     };
@@ -139,7 +152,7 @@ extern "C-unwind" fn blur_nsfw_detour(media_input: *const c_void, filters: u8, p
     // SAFETY: the trampoline is set before the hook is written and keeps the picker's signature.
     let f: extern "C-unwind" fn(*const c_void, u8, *const c_void) -> u8 = unsafe { std::mem::transmute(orig) };
     let res = f(media_input, filters, policy);
-    if res == 0xff && active_blur() > 0.0 {
+    if res == 0xff && active_blur(0) > 0.0 {
         return 4; // ObscureReason::Spoiler
     }
     res

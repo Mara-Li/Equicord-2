@@ -3,11 +3,11 @@ use std::ffi::c_void;
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use iced_x86::Mnemonic;
 use serde_json::{Value, json};
 
+use super::better_backreading as history;
 use super::locate::{functions_referencing, read_u32, x86_code, x86_entry};
 use crate::api::{settings_model, state};
 use crate::plugin_api::extensions;
@@ -311,9 +311,22 @@ fn selection_target(image: &Image, select: usize) -> Result<usize, String> {
     Ok(select)
 }
 
-fn opening_message(mode: &str, acked: u64, latest: u64, minutes: u64, now: u64) -> Option<u64> {
+fn opening_message(
+    mode: &str,
+    acked: u64,
+    latest: u64,
+    minutes: u64,
+    now: u64,
+    saved: history::Position,
+) -> Option<u64> {
+    if matches!(mode, "saved" | "savedLatest")
+        && let Some(message) = saved.view
+    {
+        return Some(message);
+    }
     match mode {
         "saved" | "unread" => {
+            let acked = acked.max(saved.read_through);
             let timestamp = 1_420_070_400_000 + (acked >> 22);
             if acked > 0 && acked < latest && (minutes == 0 || now.saturating_sub(timestamp) <= minutes * 60_000) {
                 return Some(acked);
@@ -348,17 +361,15 @@ extern "C-unwind" fn select_detour(context: usize, channel: u64, a: usize, b: us
             .filter(|m| m.is_finite())
             .map(|m| m.round().clamp(0.0, 5_256_000.0) as u64)
             .unwrap_or(10080);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        if let Some(target) = opening_message(
-            mode.as_ref().and_then(Value::as_str).unwrap_or("saved"),
-            acked,
-            latest,
-            minutes,
-            now,
-        ) && extensions::is_snowflake(target)
+        let mode = mode.as_ref().and_then(Value::as_str).unwrap_or("saved");
+        let now = history::now();
+        let saved = if matches!(mode, "saved" | "savedLatest" | "unread") {
+            history::position(channel, now)
+        } else {
+            history::Position::default()
+        };
+        if let Some(target) = opening_message(mode, acked, latest, minutes, now, saved)
+            && extensions::is_snowflake(target)
         {
             return original(context, channel, a, b, 1, target);
         }
@@ -397,7 +408,7 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::{Target, opening_message, selection_target};
+    use super::{Target, history::Position, opening_message, selection_target};
 
     #[test]
     fn locates_the_navigation() {
@@ -427,17 +438,36 @@ mod tests {
         let ack = 1_000_000 << 22;
         let latest = ack + 1;
         let now = 1_420_071_400_000 + 60_000;
+        let empty = Position::default();
         for mode in ["saved", "unread"] {
-            assert_eq!(opening_message(mode, ack, latest, 1, now), Some(ack));
-            assert_eq!(opening_message(mode, ack, latest, 1, now + 1), Some(latest));
-            assert_eq!(opening_message(mode, ack, latest, 0, now + 1), Some(ack));
-            assert_eq!(opening_message(mode, 0, latest, 0, now), Some(latest));
-            assert_eq!(opening_message(mode, latest, ack, 0, now), Some(ack));
+            assert_eq!(opening_message(mode, ack, latest, 1, now, empty), Some(ack));
+            assert_eq!(opening_message(mode, ack, latest, 1, now + 1, empty), Some(latest));
+            assert_eq!(opening_message(mode, ack, latest, 0, now + 1, empty), Some(ack));
+            assert_eq!(opening_message(mode, 0, latest, 0, now, empty), Some(latest));
+            assert_eq!(opening_message(mode, latest, ack, 0, now, empty), Some(ack));
         }
         for mode in ["savedLatest", "bottom"] {
-            assert_eq!(opening_message(mode, ack, latest, 0, now), Some(latest));
+            assert_eq!(opening_message(mode, ack, latest, 0, now, empty), Some(latest));
         }
-        assert_eq!(opening_message("default", ack, latest, 0, now), None);
+        assert_eq!(opening_message("default", ack, latest, 0, now, empty), None);
+    }
+
+    #[test]
+    fn opening_modes_prefer_saved_views_and_use_the_newest_progress() {
+        let saved = Position {
+            view: Some(38),
+            read_through: 42,
+        };
+        for mode in ["saved", "savedLatest"] {
+            assert_eq!(opening_message(mode, 41, 50, 1, u64::MAX, saved), Some(38));
+        }
+        assert_eq!(opening_message("unread", 41, 50, 0, 0, saved), Some(42));
+        assert_eq!(opening_message("unread", 43, 50, 0, 0, saved), Some(43));
+        assert_eq!(opening_message("bottom", 41, 50, 0, 0, saved), Some(50));
+        assert_eq!(opening_message("default", 41, 50, 0, 0, saved), None);
+        let cleared = Position { view: None, ..saved };
+        assert_eq!(opening_message("saved", 41, 50, 0, 0, cleared), Some(42));
+        assert_eq!(opening_message("savedLatest", 41, 50, 0, 0, cleared), Some(50));
     }
 
     #[test]

@@ -190,7 +190,7 @@ unsafe extern "C-unwind" fn render(out: *mut usize, pane: usize, data: usize, cx
     let tint = g
         .theme_color(token)
         .unwrap_or_else(|| parse_color(Some(fallback), MUTED));
-    let tint = gpui::animate_text_color(Gpui::active_render_view_id(), tint, 0.3);
+    let tint = gpui::animate_text_color(tint, 0.3);
     let mut row = g.style(g.flex(g.div()), |style| {
         style.put(style.layout.position, 1u8);
         style.px::<1>(style.layout.inset + 8, 11.0);

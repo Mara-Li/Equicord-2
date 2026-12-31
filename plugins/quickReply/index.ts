@@ -2,6 +2,7 @@ import { addKeyListener, type KeyboardEvent, removeKeyListener } from "@api/Keyb
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, Settings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, PermissionStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { containsBlockedKeywords } from "@utils/blockedKeywords";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import { getDebugInfo, showToast } from "@utils/native";
@@ -56,15 +57,27 @@ function onKeyDown(event: KeyboardEvent) {
     if (!channel || (channel.guild_id && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel))) return;
     const edit = event.shiftKey;
     const blocked = Settings.plugins.NoBlockedMessages;
-    const ignoreBlocked = settings.store.ignoreBlockedAndIgnored || blocked?.enabled;
-    const ignoreIgnored = settings.store.ignoreBlockedAndIgnored || blocked?.enabled && blocked.alsoHideIgnoredUsers;
+    const keywords = Settings.plugins.BlockKeywords;
+    const ignore = settings.store.ignoreBlockedAndIgnored;
+    const hideIgnored = blocked?.alsoHideIgnoredUsers !== false;
+    function suppressed(id: string | undefined, includeIgnored = hideIgnored) {
+        if (!id) return false;
+        const rel = RelationshipStore.getRelationship(id);
+        return rel?.type === 2 || (includeIgnored && rel?.user_ignored);
+    }
     const messages = MessageStore.getMessages(channelId, 100).filter(message => {
         const author = message.author?.id;
         if (!author || !message.id || message.deleted || (message.flags & 64) || ![0, 19].includes(message.type)) return false;
         if (edit && (author !== viewer || !message.content)) return false;
-        const rel = RelationshipStore.getRelationship(author);
-        if (rel?.type === 2 && ignoreBlocked) return false;
-        if (rel?.user_ignored && ignoreIgnored) return false;
+        if ((ignore || blocked?.enabled) && suppressed(author, ignore || hideIgnored)) return false;
+        if (!blocked?.enabled) return true;
+        if (author !== viewer && keywords?.enabled && keywords.ignoreBlockedMessages !== false && containsBlockedKeywords(message, keywords)) return false;
+        if (suppressed(message.interaction?.user?.id ?? message.interaction_metadata?.user?.id)) return false;
+        const ref = message.messageReference ?? message.message_reference;
+        if (message.author.bot && ref?.message_id) {
+            const command = message.referenced_message ?? MessageStore.getMessage(ref.channel_id ?? channelId, ref.message_id);
+            if (suppressed(command?.author?.id)) return false;
+        }
         return true;
     });
     const index = editing === edit ? messages.findIndex(m => m.id === target?.id) : -1;

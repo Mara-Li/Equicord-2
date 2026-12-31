@@ -421,6 +421,9 @@ fn surface_pointer_capture_routes_through_disabled_ancestors_in_order() {
     use super::surface_refs::CaptureRoute;
     use std::sync::Arc;
 
+    let _lock = crate::api::settings_model::tests::LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let mounted = |id, surface, suppresses_hitbox, parent| PointerTarget {
         id: ElementId::Surface(id),
         native_id: surface_classes::native_id(surface).unwrap().into(),

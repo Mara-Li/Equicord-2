@@ -70,6 +70,23 @@ fn encode_zoom_max(current: u32, mult: usize) -> u32 {
 }
 
 pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTargets, String> {
+    image.cached_locate(
+        "unlocked_avatar_zoom",
+        |t: &UnlockedAvatarZoomTargets, w| {
+            w.code(t.slider_max_site);
+            w.code(t.set_zoom_max_site);
+        },
+        |r| {
+            Some(UnlockedAvatarZoomTargets {
+                slider_max_site: r.code()?,
+                set_zoom_max_site: r.code()?,
+            })
+        },
+        || locate_unlocked_avatar_zoom_uncached(image),
+    )
+}
+
+fn locate_unlocked_avatar_zoom_uncached(image: &Image) -> Result<UnlockedAvatarZoomTargets, String> {
     let mut crop_fns: Vec<usize> = image
         .functions_at_column(b"discord-desktop-profile/src/nav/settings/image_crop.rs", 25)
         .into_iter()
@@ -238,44 +255,179 @@ pub fn locate_unlocked_avatar_zoom(image: &Image) -> Result<UnlockedAvatarZoomTa
     // Site 2: Bounded BFS (max 2500 nodes, depth <= `max_depth`, handler size <= 0x2000)
     // from `crop_new` across calls + vtables (+0x20) + tail branches to find `ImageCropState::set_zoom`
     // (`<= 0x100` bytes, `fmov s1, #1.0` followed within 16B by `fmov s1, #2.0`).
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back((crop_new, 0usize));
-    let mut set_zoom_sites = Vec::new();
-    while let Some((func, depth)) = queue.pop_front() {
-        if depth > max_depth || visited.len() > 2500 || !visited.insert(func) {
+    // Use the cached arm64 word-pair query + meet-in-the-middle reachability before falling back to
+    // the full 2500-node forward BFS.
+    let mut candidate_sites: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for pc in image
+        .find_arm64_word_pair(FMOV_S1_1_0, FMOV_S1_2_0, 16)
+        .unwrap_or_default()
+    {
+        let Some((fs, fe)) = image.function_bounds(pc) else {
+            continue;
+        };
+        if fe - fs > 0x100 || pc + 16 > fe {
+            continue;
+        }
+        for off in [4usize, 8, 12, 16] {
+            if pc + off + 4 <= fe && read_u32(image, pc + off) == Some(FMOV_S1_2_0) {
+                candidate_sites.entry(fs).or_default().push(pc + off);
+            }
+        }
+    }
+    if candidate_sites.is_empty() {
+        return Err("UnlockedAvatarZoom set_zoom max site not unique (0 matches)".to_owned());
+    }
+
+    // Small forward frontier from `crop_new` (depth <= 2, capped at 256 nodes).
+    let fwd_depth = max_depth.min(2);
+    let mut fwd = HashSet::new();
+    let mut fwd_queue = VecDeque::from([(crop_new, 0usize)]);
+    while let Some((func, depth)) = fwd_queue.pop_front() {
+        if depth > fwd_depth || fwd.len() >= 256 || !fwd.insert(func) {
             continue;
         }
         let Some((fs, fe)) = image.function_bounds(func) else {
             continue;
         };
-        let fsize = fe - fs;
-        if fsize <= 0x100 {
-            let mut pc = fs;
-            while pc + 16 <= fe {
-                if read_u32(image, pc) == Some(FMOV_S1_1_0) {
-                    for off in [4usize, 8, 12, 16] {
-                        if pc + off + 4 <= fe && read_u32(image, pc + off) == Some(FMOV_S1_2_0) {
-                            set_zoom_sites.push(pc + off);
-                        }
-                    }
-                }
-                pc += 4;
-            }
-        }
-        if depth < max_depth && fsize <= 0x2000 {
+        if depth < fwd_depth && fe - fs <= 0x2000 {
             for (_, raw_callee) in image.calls_in(fs, fe) {
                 let target = follow_tail_branches(image, raw_callee);
-                if !visited.contains(&target) && image.function_bounds(target).is_some_and(|(s, e)| e - s <= 0x2000) {
-                    queue.push_back((target, depth + 1));
+                if !fwd.contains(&target) && image.function_bounds(target).is_some_and(|(s, e)| e - s <= 0x2000) {
+                    fwd_queue.push_back((target, depth + 1));
                 }
             }
             for (_, vt) in flow::addresses(image, fs, fe) {
                 if let Some(vf) = image.slot(vt + 0x20, Slots::InImage) {
                     let target = follow_tail_branches(image, vf);
+                    if !fwd.contains(&target) && image.function_bounds(target).is_some_and(|(s, e)| e - s <= 0x2000) {
+                        fwd_queue.push_back((target, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    // Check each candidate backwards into `fwd`; fall back to the full 2500-node BFS only if any
+    // candidate's reverse cone is too wide to decide.
+    let mut set_zoom_sites = Vec::new();
+    let mut need_full_bfs = false;
+    let rev_depth = max_depth.saturating_sub(fwd_depth);
+    'candidates: for (&cand_fn, sites) in &candidate_sites {
+        if fwd.contains(&cand_fn) {
+            set_zoom_sites.extend(sites.iter().copied());
+            continue;
+        }
+        if rev_depth == 0 {
+            continue;
+        }
+        let mut rev_seen = HashSet::new();
+        let mut rev_queue = VecDeque::from([(cand_fn, 0usize)]);
+        let mut reached = false;
+        while let Some((node, depth)) = rev_queue.pop_front() {
+            if !rev_seen.insert(node) {
+                continue;
+            }
+            if fwd.contains(&node) {
+                reached = true;
+                break;
+            }
+            if depth >= rev_depth {
+                continue;
+            }
+            let crate::utils::image::Bounded::Within(call_sites) = image.call_refs_within(node, 64) else {
+                need_full_bfs = true;
+                break 'candidates;
+            };
+            let mut parents = Vec::new();
+            for site in call_sites {
+                if let Some((ps, pe)) = image.function_bounds(site) {
+                    // Single-branch tail-jump thunk (`b node`) does not consume a BFS hop.
+                    if pe - ps == 4 && follow_tail_branches(image, ps) == node {
+                        let crate::utils::image::Bounded::Within(thunk_sites) = image.call_refs_within(ps, 64) else {
+                            need_full_bfs = true;
+                            break 'candidates;
+                        };
+                        for tsite in thunk_sites {
+                            if let Some((tps, tpe)) = image.function_bounds(tsite)
+                                && tpe - tps <= 0x2000
+                            {
+                                parents.push(tps);
+                            }
+                        }
+                        for slot in image.pointer_refs(ps) {
+                            if let Some(vt) = slot.checked_sub(0x20) {
+                                for lsite in image.lea_refs(vt) {
+                                    if let Some((lps, lpe)) = image.function_bounds(lsite)
+                                        && lpe - lps <= 0x2000
+                                    {
+                                        parents.push(lps);
+                                    }
+                                }
+                            }
+                        }
+                    } else if pe - ps <= 0x2000 {
+                        parents.push(ps);
+                    }
+                }
+            }
+            for slot in image.pointer_refs(node) {
+                if let Some(vt) = slot.checked_sub(0x20) {
+                    for lsite in image.lea_refs(vt) {
+                        if let Some((ps, pe)) = image.function_bounds(lsite)
+                            && pe - ps <= 0x2000
+                        {
+                            parents.push(ps);
+                        }
+                    }
+                }
+            }
+            for parent in parents {
+                if !rev_seen.contains(&parent) {
+                    rev_queue.push_back((parent, depth + 1));
+                }
+            }
+        }
+        if reached {
+            set_zoom_sites.extend(sites.iter().copied());
+        }
+    }
+
+    if need_full_bfs {
+        set_zoom_sites.clear();
+        let mut remaining = candidate_sites;
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back((crop_new, 0usize));
+        while let Some((func, depth)) = queue.pop_front() {
+            if depth > max_depth || visited.len() > 2500 || !visited.insert(func) {
+                continue;
+            }
+            let Some((fs, fe)) = image.function_bounds(func) else {
+                continue;
+            };
+            let fsize = fe - fs;
+            if let Some(sites) = remaining.remove(&fs) {
+                set_zoom_sites.extend(sites);
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+            if depth < max_depth && fsize <= 0x2000 {
+                for (_, raw_callee) in image.calls_in(fs, fe) {
+                    let target = follow_tail_branches(image, raw_callee);
                     if !visited.contains(&target) && image.function_bounds(target).is_some_and(|(s, e)| e - s <= 0x2000)
                     {
                         queue.push_back((target, depth + 1));
+                    }
+                }
+                for (_, vt) in flow::addresses(image, fs, fe) {
+                    if let Some(vf) = image.slot(vt + 0x20, Slots::InImage) {
+                        let target = follow_tail_branches(image, vf);
+                        if !visited.contains(&target)
+                            && image.function_bounds(target).is_some_and(|(s, e)| e - s <= 0x2000)
+                        {
+                            queue.push_back((target, depth + 1));
+                        }
                     }
                 }
             }

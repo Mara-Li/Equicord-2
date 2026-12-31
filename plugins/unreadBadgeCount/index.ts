@@ -1,7 +1,8 @@
-import { addChannelToolbarButton, updateHeaderBarButton } from "@api/HeaderBar";
+import { mutedUntil } from "@api/Notifications";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { setChannelUnread } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -19,97 +20,127 @@ const settings = definePluginSettings({
     },
 });
 
-const unread = new Map<string, { guild: string; ids: Set<string>; }>();
-let current: string | undefined;
-let activeGuild: string | undefined;
-let remove: (() => void) | undefined;
+const unread = new Map<string, Set<string>>();
+const acknowledgments = new Map<string, string>();
+const muted = new Map<string, number>();
+let counts: Record<string, number> = {};
+let expiry: ReturnType<typeof setTimeout> | undefined;
+let next = Infinity;
 
 function refresh() {
-    const selected = current ?? SelectedChannelStore.getChannelId();
-    const guild = selected && ChannelStore.getChannel(selected)?.guild_id;
-    activeGuild = guild || undefined;
-    const children: Equicord.UiNode[] = [];
-    if (guild && unread.size) {
-        const { showOnMutedChannels, notificationCountLimit } = settings.store;
-        const overrides = showOnMutedChannels ? [] : GuildStore.getGuildSettings().find(g => g.guild_id === guild)?.channel_overrides ?? [];
-        for (const [id, entry] of unread) {
-            if (entry.guild !== guild) continue;
-            const channel = ChannelStore.getChannel(id);
-            if (!channel?.name || channel.guild_id !== guild || channel.thread_metadata?.archived) continue;
-            if (!showOnMutedChannels && (channel.member?.muted || overrides.some((o: any) => o.muted && (o.channel_id === id || o.channel_id === channel.parent_id)))) continue;
-            const count = entry.ids.size;
-            const text = notificationCountLimit && count > 99 ? "+99" : count === 1000 ? "1000+" : String(count);
-            children.push({ type: "text", text: "#" + channel.name, size: 12 }, { type: "badge", text, bg: "#5865f2", color: "#ffffff" });
-            if (children.length === 6) break;
+    clearTimeout(expiry);
+    if (!setChannelUnread) return;
+    next = Infinity;
+    muted.clear();
+    counts = {};
+    if (!settings.store.showOnMutedChannels) {
+        for (const { channel_overrides } of GuildStore.getGuildSettings()) {
+            for (const [id, entry] of Object.entries<Record<string, any>>(channel_overrides ?? {})) {
+                if (entry) muted.set(entry.channel_id ?? id, mutedUntil(entry));
+            }
         }
     }
-    if (!children.length) {
-        remove?.();
-        remove = undefined;
-        return;
-    }
-    const node: Equicord.UiNode = { type: "row", children, gap: 4 };
-    if (remove) updateHeaderBarButton("unread-count", { node });
-    else remove = addChannelToolbarButton("unread-count", { node });
+    publish();
 }
 
-function clear() {
+function publish(channelId?: string) {
+    if (!setChannelUnread) return;
+    const { showOnMutedChannels, notificationCountLimit } = settings.store;
+    const now = Date.now();
+    for (const id of channelId ? [channelId] : unread.keys()) {
+        delete counts[id];
+        const messages = unread.get(id);
+        if (!messages?.size) continue;
+        const channel = ChannelStore.getChannel(id);
+        if (!channel?.guild_id || channel.thread_metadata?.archived) continue;
+        if (!showOnMutedChannels) {
+            const until = Math.max(muted.get(id) ?? 0, channel.member ? mutedUntil(channel.member) : 0);
+            if (until > now) {
+                if (until < next) {
+                    clearTimeout(expiry);
+                    next = until;
+                    expiry = setTimeout(refresh, Math.min(2147483647, until - now));
+                }
+                continue;
+            }
+        }
+        counts[id] = messages.size;
+    }
+    setChannelUnread(counts, notificationCountLimit);
+}
+
+function hydrate() {
     unread.clear();
-    current = undefined;
-    activeGuild = undefined;
-    remove?.();
-    remove = undefined;
+    acknowledgments.clear();
+    if (!setChannelUnread) return;
+    for (const [channel, ids] of Object.entries(equicord.stores.cachedUnreadMessages())) {
+        if (ids.length) unread.set(channel, new Set(ids));
+    }
+    refresh();
 }
 
 function discard({ id }: { id: string; }) {
-    if (unread.delete(id)) refresh();
+    acknowledgments.delete(id);
+    if (unread.delete(id)) publish(id);
 }
 
-function readThrough(channelId: string, messageId: string) {
-    const entry = unread.get(channelId);
-    if (!entry || !messageId) return;
-    for (const id of entry.ids) {
-        if (id.length < messageId.length || (id.length === messageId.length && id <= messageId)) entry.ids.delete(id);
+function readThrough(channel: string, message: string, manual = false) {
+    if (!setChannelUnread || !channel || !/^\d+$/.test(message)) return;
+    const previous = acknowledgments.get(channel);
+    if (!manual && previous && BigInt(message) <= BigInt(previous)) return;
+    acknowledgments.set(channel, message);
+    if (manual) {
+        const recovered = equicord.stores.cachedUnreadMessages()[channel];
+        if (recovered?.length) unread.set(channel, new Set([...(unread.get(channel) ?? []), ...recovered]));
     }
-    if (!entry.ids.size) unread.delete(channelId);
-    refresh();
+    const ids = unread.get(channel);
+    if (!ids) return;
+    const through = BigInt(message);
+    for (const id of ids) {
+        if (BigInt(id) <= through) ids.delete(id);
+    }
+    if (!ids.size) unread.delete(channel);
+    publish(channel);
 }
 
 function deleted({ channel_id, id, ids }: Record<string, any>) {
     const entry = unread.get(channel_id);
     if (!entry) return;
-    for (const messageId of ids ?? [id]) entry.ids.delete(messageId);
-    if (!entry.ids.size) unread.delete(channel_id);
-    refresh();
+    for (const messageId of ids ?? [id]) entry.delete(messageId);
+    if (!entry.size) unread.delete(channel_id);
+    publish(channel_id);
 }
 
 definePlugin({
     name: "UnreadCountBadge",
-    description: "Shows unread counts for new channel and thread messages in the toolbar.",
+    description: "Shows unread message count badges on channels in the channel list",
     tags: ["Appearance", "Customisation", "Servers"],
     authors: [Devs.Joona],
     settings,
-    stop: clear,
+    start: hydrate,
+    stop() {
+        clearTimeout(expiry);
+        unread.clear();
+        acknowledgments.clear();
+        muted.clear();
+        counts = {};
+        setChannelUnread?.(null);
+    },
     gateway: {
-        READY: clear,
-        "equicord:channel-select"({ channelId }: { channelId: string; }) {
-            current = channelId;
-            refresh();
-        },
+        READY: hydrate,
         MESSAGE_CREATE({ id, channel_id, guild_id, author }: Record<string, any>) {
-            if (!guild_id || !channel_id || !author?.id || typeof id !== "string") return;
+            if (!setChannelUnread || !guild_id || !channel_id || !author?.id || typeof id !== "string" || !/^\d+$/.test(id)) return;
             if (author.id === UserStore.getCurrentUser()?.id) return readThrough(channel_id, id);
-            const entry = unread.get(channel_id) ?? { guild: guild_id, ids: new Set<string>() };
-            if (entry.ids.has(id)) return;
-            if (entry.ids.size >= 1000) entry.ids.delete(entry.ids.values().next().value!);
-            entry.ids.add(id);
-            unread.delete(channel_id);
-            if (unread.size >= 256) unread.delete(unread.keys().next().value!);
-            unread.set(channel_id, entry);
-            if (!activeGuild || activeGuild === guild_id) refresh();
+            const ack = acknowledgments.get(channel_id);
+            if (ack && BigInt(id) <= BigInt(ack)) return;
+            const ids = unread.get(channel_id) ?? new Set<string>();
+            if (ids.has(id)) return;
+            ids.add(id);
+            unread.set(channel_id, ids);
+            publish(channel_id);
         },
-        MESSAGE_ACK({ channel_id, message_id, ack_type, read_state_type }: Record<string, any>) {
-            if (!(ack_type ?? read_state_type)) readThrough(channel_id, message_id);
+        MESSAGE_ACK({ channel_id, message_id, ack_type, read_state_type, manual }: Record<string, any>) {
+            if (!(ack_type ?? read_state_type)) readThrough(channel_id, message_id, manual);
         },
         MESSAGE_DELETE: deleted,
         MESSAGE_DELETE_BULK: deleted,
@@ -117,5 +148,8 @@ definePlugin({
         THREAD_DELETE: discard,
         USER_GUILD_SETTINGS_UPDATE: refresh,
         THREAD_UPDATE: refresh,
+        THREAD_MEMBER_UPDATE: refresh,
+        THREAD_LIST_SYNC: refresh,
+        GUILD_CREATE: refresh,
     },
 });

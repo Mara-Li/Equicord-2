@@ -123,7 +123,7 @@ enum HostedContent {
     Decorations(HeaderDecorations),
     TypingBar(Vec<crate::plugin_api::typing_tweaks::TypingSegment>),
     Icon(&'static str, f32, [f32; 4]),
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
     FileCopy(crate::patches::copy_file_contents::Preview, u64),
     #[cfg(any(
         all(target_arch = "x86_64", any(windows, target_os = "linux")),
@@ -237,9 +237,15 @@ unsafe extern "C-unwind" fn eq_accessory_render(
             g.into_any(crate::plugin_api::nickname_icons::render_icons(&g, icons), out.cast());
             return out;
         }
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
         HostedContent::FileCopy(preview, scope) => {
-            g.into_any(preview.render(&g, *scope), out.cast());
+            let button = g.style(preview.render(&g, *scope), |style| {
+                if let Some(margin) = style.layout.margin {
+                    style.px::<1>(margin + 24, 16.0);
+                }
+                style.put(style.layout.mouse_cursor, 5u8);
+            });
+            g.into_any(button, out.cast());
             return out;
         }
         HostedContent::Icon(path, size, color) => {
@@ -369,13 +375,8 @@ pub(crate) fn append_icon(node: usize, path: &'static str, size: f32, color: [f3
     append_view(node, HostedContent::Icon(path, size, color))
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) fn append_file_copy(node: usize, file: crate::patches::copy_file_contents::Preview, whole: bool) -> usize {
-    let scope = if whole {
-        u64::MAX
-    } else {
-        crate::plugin_api::message_decorations::next_file_scope()
-    };
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+pub(crate) fn append_file_copy(node: usize, file: crate::patches::copy_file_contents::Preview, scope: u64) -> usize {
     append_view(node, HostedContent::FileCopy(file, scope))
 }
 
@@ -404,7 +405,11 @@ pub(crate) fn gif_folder_node(index: usize) -> Option<usize> {
     let targets = TARGETS.get()?;
     let workspace = std::num::NonZeroU64::new(crate::patches::open_channel::workspace_accessory_id())
         .or_else(|| std::num::NonZeroU64::new(gpui::workspace_id()))?;
-    let view = PreparedView::new(HostedContent::GifCollections(Some(index)), workspace.get() as usize, targets)?;
+    let view = PreparedView::new(
+        HostedContent::GifCollections(Some(index)),
+        workspace.get() as usize,
+        targets,
+    )?;
     Some(view.into_node(targets))
 }
 
@@ -413,9 +418,12 @@ pub(crate) fn prepend_gif_collections(stock: usize) -> usize {
     let Some(targets) = TARGETS.get() else { return stock };
     let Some(workspace) = std::num::NonZeroU64::new(crate::patches::open_channel::workspace_accessory_id())
         .or_else(|| std::num::NonZeroU64::new(gpui::workspace_id()))
-    else { return stock };
-    let Some(view) = PreparedView::new(HostedContent::GifCollections(None), workspace.get() as usize, targets)
-    else { return stock };
+    else {
+        return stock;
+    };
+    let Some(view) = PreparedView::new(HostedContent::GifCollections(None), workspace.get() as usize, targets) else {
+        return stock;
+    };
     let mut node = view.into_node(targets);
     // SAFETY: tag zero is the native owned Leyline box variant. The caller
     // transfers stock once and the validated appender consumes that child.

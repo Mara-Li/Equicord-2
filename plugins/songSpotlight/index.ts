@@ -1,9 +1,10 @@
 import { playAudio } from "@api/AudioPlayer";
 import { openContextMenu } from "@api/ContextMenu";
-import { refreshProfileTab } from "@api/ProfileTabs";
+import { refreshProfileSection } from "@api/ProfileSections";
+import { openProfileTab, refreshProfileTab } from "@api/ProfileTabs";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
-import { PresenceStore, UserStore } from "@api/Stores";
+import { UserStore } from "@api/Stores";
 import { copyToClipboard, readClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
 import { confirmAction, openModal } from "@utils/modal";
@@ -30,6 +31,7 @@ interface TrackInfo {
 
 let running = false;
 let draftUrl = "";
+const expanded = new Map<boolean, string>();
 const tracks = new Map<string, Promise<TrackInfo>>();
 let activePlayer: Equicord.AudioPlayer | null = null;
 let playingUrl: string | null = null;
@@ -43,7 +45,10 @@ function getSavedSongs(): string[] {
 function saveSongs(list: string[]) {
     Storage.set(SONGS_KEY, list.slice(0, SONG_LIMIT));
     const userId = UserStore.getCurrentUser()?.id;
-    if (userId) refreshProfileTab(userId);
+    if (userId) {
+        refreshProfileTab(userId);
+        refreshProfileSection(userId);
+    }
 }
 
 function canAddSong(list: string[], url: string) {
@@ -214,11 +219,6 @@ async function fetchRemoteSongs(userId: string): Promise<string[]> {
         remoteCache.set(userId, { urls, at: Date.now(), lastModified, failed });
     }
     return urls;
-}
-
-function spotifyActivity(userId: string) {
-    const activities = PresenceStore.getPresence(userId)?.activities;
-    return Array.isArray(activities) ? activities.find(a => a.name === "Spotify" || a.type === 2) : undefined;
 }
 
 async function songCards(songs: string[], inTab = false): Promise<Equicord.UiNode[]> {
@@ -536,17 +536,19 @@ definePlugin({
     },
 
     renderProfileSection: {
-        async render({ userId }) {
+        async render({ userId, isSideBar }) {
+            if (expanded.get(isSideBar) !== userId || settings.store.collapseSongList) expanded.delete(isSideBar);
             if (settings.store.collapseSongList || UserStore.getUser(userId)?.bot) return null;
             const songs = userId === UserStore.getCurrentUser()?.id ? getSavedSongs() : await fetchRemoteSongs(userId);
             if (!running || !songs.length) return null;
-            const limit = Math.max(1, Math.min(3, settings.store.profileSongsLimit));
+            const limit = expanded.get(isSideBar) === userId ? SONG_LIMIT : Math.max(1, Math.min(3, settings.store.profileSongsLimit));
             const children: Equicord.UiNode[] = [
                 { type: "heading", title: "Song Spotlight" },
                 ...await songCards(songs.slice(0, limit)),
             ];
             if (songs.length > limit) children.push({
-                type: "button", id: "show-all", label: "Show all songs", action: userId, variant: "secondary",
+                type: "button", id: "show-all", label: `Show ${songs.length - limit} more`,
+                action: `expand:${isSideBar ? "sidebar" : "card"}:${userId}`, variant: "secondary",
             });
             return running ? { type: "stack", gap: 6, children } : null;
         },
@@ -558,7 +560,7 @@ definePlugin({
             const own = user.id === UserStore.getCurrentUser()?.id;
             const songs = own ? getSavedSongs() : await fetchRemoteSongs(user.id);
             if (!running || !songs.length) return null;
-            const previews = await Promise.all(songs.slice(0, 3).map(async url => ({
+            const previews = await Promise.all(songs.slice(0, 4).map(async url => ({
                 src: (await trackInfo(url)).cover,
                 icon: "icons/Music.svg",
             })));
@@ -578,6 +580,7 @@ definePlugin({
 
     stop() {
         running = false;
+        expanded.clear();
         tracks.clear();
         stopPreview();
         remoteCache.clear();
@@ -585,8 +588,19 @@ definePlugin({
     },
 
     gateway: {
-        async "equicord:extension-click"({ slot, owner, action, userId, pointer }: Equicord.UiClickEvent) {
+        "equicord:extension-click"({ slot, owner, action, userId, pointer }: Equicord.UiClickEvent) {
             if (owner !== "SongSpotlight" || !action || !["profile_collection", "profile_section", "profile_tab"].includes(slot)) return;
+            if (slot === "profile_collection") {
+                openProfileTab(action);
+                return;
+            }
+            if (slot === "profile_section" && action.startsWith("expand:")) {
+                const [, view, id] = action.split(":");
+                if (!id) return;
+                expanded.set(view === "sidebar", id);
+                refreshProfileSection(id);
+                return;
+            }
             if (slot === "profile_tab" && action.startsWith("menu:")) {
                 if (!pointer || !userId) return;
                 const url = action.slice(5);
@@ -627,26 +641,12 @@ definePlugin({
                 return;
             }
             if (action.includes(":")) return songAction(action, slot === "profile_tab" ? userId : undefined);
-            if (slot === "profile_tab") {
-                if (action === "edit" && userId && userId === UserStore.getCurrentUser()?.id) editSongs();
-                if (action === "retry" && userId && remoteCache.get(userId)?.failed) remoteCache.delete(userId);
-                return;
-            }
-            const user = UserStore.getUser(action);
-            const own = action === UserStore.getCurrentUser()?.id;
-            const songs = own ? getSavedSongs() : await fetchRemoteSongs(action);
-            const spotify = spotifyActivity(action);
-            const children = await songCards(songs);
-            if (!running || !children.length) return;
-            if (spotify?.details) children.unshift({ type: "text", text: "Now playing " + spotify.details, size: 12 });
-            openModal({
-                title: "Song Spotlight - " + (user?.global_name || user?.username || "Profile"),
-                body: { type: "stack", gap: 8, children },
-                onAction: action => songAction(action),
-                onClose: stopPreview,
-            });
+            if (slot !== "profile_tab") return;
+            if (action === "edit" && userId && userId === UserStore.getCurrentUser()?.id) editSongs();
+            if (action === "retry" && userId && remoteCache.get(userId)?.failed) remoteCache.delete(userId);
         },
         READY() {
+            expanded.clear();
             remoteCache.clear();
         },
     },

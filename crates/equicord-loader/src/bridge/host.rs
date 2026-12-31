@@ -458,7 +458,7 @@ pub(super) fn pick_file(owner: &str, id: u32) {
     });
 }
 
-pub(super) fn pick_files(owner: &str, id: u32, accept: &str, multiple: bool) {
+pub(super) fn pick_files(owner: &str, id: u32, accept: &str, multiple: bool, audio: bool) {
     let plugin = owner.to_owned();
     let extensions: Vec<String> = accept
         .split(',')
@@ -468,21 +468,31 @@ pub(super) fn pick_files(owner: &str, id: u32, accept: &str, multiple: bool) {
         .collect();
     std::thread::spawn(move || {
         let paths = crate::components::settings::tabs::backup_restore::pick_paths(&extensions, multiple);
-        let total: u64 = paths
-            .iter()
-            .map(|path| std::fs::metadata(path).map_or(0, |meta| meta.len()))
-            .sum();
+        let mut remaining = 32 << 20;
         let payload = if paths.is_empty() {
             json!({ "file": true, "cancelled": true })
-        } else if total > 32 << 20 {
-            json!({ "file": true, "error": "file is too large" })
         } else {
             paths
                 .iter()
                 .map(|path| {
-                    let bytes = std::fs::read(path)?;
+                    let input = std::fs::File::open(path)?;
+                    if input.metadata()?.len() > remaining {
+                        return Err(std::io::Error::other("file is too large"));
+                    }
+                    let mut bytes = Vec::new();
+                    let size = input.take(remaining + 1).read_to_end(&mut bytes)?;
+                    remaining = remaining
+                        .checked_sub(size as u64)
+                        .ok_or_else(|| std::io::Error::other("file is too large"))?;
                     let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
-                    Ok(json!({ "name": name.unwrap_or_default(), "bytesBase64": b64_encode(&bytes) }))
+                    let mut file = json!({ "name": name.unwrap_or_default(), "bytesBase64": b64_encode(&bytes) });
+                    if audio
+                        && !multiple
+                        && let Some(meta) = plugins::voice_messages::metadata(&bytes)
+                    {
+                        file["audio"] = meta;
+                    }
+                    Ok(file)
                 })
                 .collect::<std::io::Result<Vec<Value>>>()
                 .map_or_else(
@@ -963,11 +973,18 @@ pub(super) fn extension_op(owner: &str, op: &str, payload: &str) -> String {
         "profileTabSelected" => json!({
             "ok": crate::plugin_api::profile_sections::tab_selected(owner, &payload)
         }),
-        "refreshProfileTab" => {
+        "openProfileTab" => json!({
+            "ok": crate::plugin_api::profile_sections::open_tab(owner, &payload)
+        }),
+        "refreshProfileTab" | "refreshProfileSection" => {
             if let Some(user) = payload["userId"].as_str().and_then(|id| id.parse().ok())
                 && let Some(id) = payload["id"].as_str()
             {
-                crate::plugin_api::profile_sections::refresh_tab(user, owner, id, None);
+                if op == "refreshProfileSection" {
+                    crate::plugin_api::profile_sections::refresh_section(user, owner, id);
+                } else {
+                    crate::plugin_api::profile_sections::refresh_tab(user, owner, id, None);
+                }
             }
             Value::Null
         }
@@ -1150,9 +1167,14 @@ pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: 
 }
 
 pub(super) fn audio_op(shared: &Shared, owner: &str, op: &str, id: u32, value: &str) {
-    let value = serde_json::from_str(value).unwrap_or_default();
+    let op = if op == "preview" {
+        (!value.is_empty() && value.len() <= (32usize << 20).div_ceil(3) * 4)
+            .then(|| audio_player::Op::Preview(value.to_owned()))
+    } else {
+        audio_player::Op::read(op, &serde_json::from_str(value).unwrap_or_default())
+    };
     let mut queue = shared.audio.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(op) = audio_player::Op::read(op, &value).filter(|_| queue.len() < MOST_AUDIO_OPS) {
+    if let Some(op) = op.filter(|_| queue.len() < MOST_AUDIO_OPS) {
         queue.push_back((owner.to_owned(), id, op));
     }
 }
@@ -1506,7 +1528,7 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
             Value::Null
         }
         "host.pickFiles" => {
-            pick_files(owner, u32_arg(0), str_arg(1), bool_arg(2));
+            pick_files(owner, u32_arg(0), str_arg(1), bool_arg(2), bool_arg(3));
             Value::Null
         }
         "host.readUpload" => {
@@ -1520,7 +1542,14 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
         }
         "host.saveBytes" => {
             let bytes = b64_decode(str_arg(2));
-            save_bytes(owner, u32_arg(0), str_arg(1).to_owned(), bytes, bool_arg(3), bool_arg(4));
+            save_bytes(
+                owner,
+                u32_arg(0),
+                str_arg(1).to_owned(),
+                bytes,
+                bool_arg(3),
+                bool_arg(4),
+            );
             Value::Null
         }
         "host.image" => {

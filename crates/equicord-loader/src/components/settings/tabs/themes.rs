@@ -41,7 +41,7 @@ fn reload_themes(_: &'static str) {
         notifications::show_with_kind(format!("Could not prepare themes: {error}"), 3);
         return;
     }
-    styles::reload_themes();
+    styles::reload_themes_and_images();
     styles::sync_online_themes_async();
     notifications::show_with_kind("Reloaded themes and QuickCSS.", 1);
 }

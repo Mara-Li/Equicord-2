@@ -853,11 +853,22 @@ fn field_offsets(image: &Image, (start, end): (usize, usize), channel: usize) ->
 }
 
 fn locate(image: &Image) -> Result<(usize, usize, usize), String> {
-    image
-        .choose_in_file(&[b"messages.rs"], 79, Survivors::One, |bounds| {
-            Ok((bounds.0, create_fn(image, bounds)?, channel_offset(image, bounds)?))
-        })
-        .named("messages: send poll")
+    image.cached_locate(
+        "messages::send",
+        |&(poll_at, create_at, channel), w| {
+            w.code(poll_at);
+            w.code(create_at);
+            w.usize(channel);
+        },
+        |r| Some((r.code()?, r.code()?, r.usize()?)),
+        || {
+            image
+                .choose_in_file(&[b"messages.rs"], 79, Survivors::One, |bounds| {
+                    Ok((bounds.0, create_fn(image, bounds)?, channel_offset(image, bounds)?))
+                })
+                .named("messages: send poll")
+        },
+    )
 }
 
 #[derive(Debug, PartialEq)]
@@ -871,6 +882,22 @@ enum FlagKey {
 // `mov rcx, [fut+client]; mov dl, index`. It later passes the client, channel id and nonce in rcx,
 // rdx and r8, loaded from the future in that order.
 fn outbox(image: &Image) -> Result<(usize, usize, FlagKey, usize, usize), String> {
+    image.cached_locate(
+        "messages::outbox",
+        |&(post, flag, _, _, _), w| {
+            w.code(post);
+            w.proof_code(flag);
+        },
+        |r| {
+            let post = r.code()?;
+            let bounds = image.function_bounds(post)?;
+            post_poll(image, bounds, &image.find(b"send_fail_100")).ok()
+        },
+        || outbox_uncached(image),
+    )
+}
+
+fn outbox_uncached(image: &Image) -> Result<(usize, usize, FlagKey, usize, usize), String> {
     let names = image.find(b"send_fail_100");
     if names.is_empty() {
         return Err("messages: send_fail_100 not found".to_owned());
@@ -1037,6 +1064,15 @@ extern "C-unwind" fn local_delete_detour(client: usize, channel_id: u64, message
 // enclosing op function that passes a pointer to `DELETE_METHOD` (4) as argument 1, and resolves its
 // repeated local-delete callee.
 pub(crate) fn locate_local_delete(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "messages::local_delete",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || locate_local_delete_uncached(image),
+    )
+}
+
+fn locate_local_delete_uncached(image: &Image) -> Result<usize, String> {
     let mut route_addrs = Vec::new();
     for at in image.find(b"/messages/") {
         // Check if `/channels/` immediately precedes `/messages/` (e.g. `\x0a/channels/\x0a/messages/`).
@@ -1160,15 +1196,28 @@ pub fn install(image: &Image) -> String {
         Err(err) => return format!("messages: {err}"),
     };
     CHANNEL.store(channel, Ordering::Relaxed);
-    if let Some(bounds) = image.function_bounds(poll_at) {
-        match field_offsets(image, bounds, channel) {
-            Ok((reply, tts, stickers)) => {
-                TTS.store(tts, Ordering::Relaxed);
-                STICKERS.store(stickers, Ordering::Relaxed);
-                REPLY.store(reply, Ordering::Release);
-            }
-            Err(error) => log(&error),
+    match image.cached_locate(
+        "messages::send_fields",
+        |&(reply, tts, stickers), w| {
+            w.proof_code(poll_at);
+            w.usize(reply);
+            w.usize(tts);
+            w.usize(stickers);
+        },
+        |r| Some((r.usize()?, r.usize()?, r.usize()?)),
+        || {
+            let bounds = image
+                .function_bounds(poll_at)
+                .ok_or_else(|| "messages: send poll missing bounds".to_owned())?;
+            field_offsets(image, bounds, channel)
+        },
+    ) {
+        Ok((reply, tts, stickers)) => {
+            TTS.store(tts, Ordering::Relaxed);
+            STICKERS.store(stickers, Ordering::Relaxed);
+            REPLY.store(reply, Ordering::Release);
         }
+        Err(error) => log(&error),
     }
     BODY.store(native.body, Ordering::Relaxed);
     let _ = STATIC_BYTES.set(native.static_bytes);

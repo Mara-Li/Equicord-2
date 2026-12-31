@@ -3,8 +3,7 @@ import { GuildStore, SelectedChannelStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
-const DOUBLE_PICK_WINDOW_MS = 10_000;
-const stagedByChannel = new Map<string, { stickerIds: string[]; stagedAt: number }>();
+const stagedByChannel = new Map<string, string[]>();
 let removePreview: (() => void) | undefined;
 let selected: string | null = null;
 
@@ -16,7 +15,7 @@ function refreshPreview() {
     const staged = stagedByChannel.get(channel);
     if (!staged) return;
     const guilds = GuildStore.getGuilds();
-    const names = staged.stickerIds.map(id => {
+    const names = staged.map(id => {
         for (const guild of guilds) {
             const sticker = guild.stickers?.find((item: any) => item.id === id);
             if (sticker?.name) return sticker.name;
@@ -77,23 +76,14 @@ definePlugin({
         const content = typeof req.body.content === "string" ? req.body.content.trim() : "";
 
         if (stickerIds.length > 0 && !content && !req.body.attachments?.length) {
-            const existing = stagedByChannel.get(channelId);
-            const sameSticker = existing
-                && existing.stickerIds.length === stickerIds.length
-                && existing.stickerIds.every((id, i) => id === stickerIds[i]);
-            if (sameSticker && Date.now() - existing.stagedAt <= DOUBLE_PICK_WINDOW_MS) {
-                stagedByChannel.delete(channelId);
-                if (selected === channelId) refreshPreview();
-                return;
-            }
-            stagedByChannel.set(channelId, { stickerIds, stagedAt: Date.now() });
+            stagedByChannel.set(channelId, stickerIds);
             if (selected === channelId) refreshPreview();
             return { cancel: true };
         }
 
         const staged = stagedByChannel.get(channelId);
         if (staged) {
-            if (!stickerIds.length) req.body.sticker_ids = staged.stickerIds;
+            if (!stickerIds.length) req.body.sticker_ids = staged;
             stagedByChannel.delete(channelId);
             if (selected === channelId) refreshPreview();
         }

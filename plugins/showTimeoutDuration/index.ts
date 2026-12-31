@@ -87,12 +87,13 @@ definePlugin({
                 refreshMessageDecorations(user);
             }, Math.min(remaining, 1000)));
         }
-        const text = `${formatRemaining(remaining)} timeout remaining`;
-        const icon = { type: "icon", icon: "icons/Clock.svg", size: 16, color: "danger", tooltip: text } as const;
-        if (settings.store.displayStyle === DisplayStyle.Tooltip) return icon;
+        const countdown = formatRemaining(remaining);
         return {
-            type: "row", align: "center", gap: 4,
-            children: [icon, { type: "text", text, color: "danger", size: 12 }],
+            type: "text",
+            text: settings.store.displayStyle === DisplayStyle.Tooltip ? "" : `${countdown} timeout remaining`,
+            tooltip: `${message.author.username} has ${countdown} remaining in timeout.`,
+            color: "danger",
+            size: 14,
         };
     },
 

@@ -1,7 +1,8 @@
 use std::ffi::c_void;
 use std::ops::ControlFlow;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::locate::{caller_functions, functions_referencing};
 use crate::api::{settings_model, state};
@@ -9,7 +10,7 @@ use crate::components::gpui::{Div, Gpui};
 use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::image::{Callees, Image};
-use crate::utils::ops::Op;
+use crate::utils::ops::{Op, Target};
 
 fn locate(image: &Image) -> Result<usize, String> {
     let output = functions_referencing(image, b"output volume");
@@ -101,11 +102,90 @@ fn locate(image: &Image) -> Result<usize, String> {
     Ok(target)
 }
 
+struct Levels {
+    input: usize,
+    output: usize,
+    input_percent: usize,
+    output_percent: usize,
+}
+
+fn locate_levels(image: &Image) -> Option<Levels> {
+    let getter = |key: &[u8]| {
+        let mut found = Vec::new();
+        for descriptor in image.find(key).into_iter().flat_map(|at| image.pointer_refs(at)) {
+            for site in image.lea_refs(descriptor) {
+                let Some((start, end)) = image.function_bounds(site) else {
+                    continue;
+                };
+                let read = flow::walk(image, start, end, |ins, state| {
+                    if let Op::Call(Target::Direct(read)) = ins.op
+                        && matches!(state.argument(0), Value::Stack(_))
+                        && state.argument(1) == Value::Address(descriptor)
+                        && state.argument(2) == Value::Argument(0)
+                    {
+                        return ControlFlow::Break(read);
+                    }
+                    ControlFlow::Continue(())
+                });
+                if let Some(read) = read {
+                    found.push((start, read));
+                }
+            }
+        }
+        let [pair] = found[..] else { return None };
+        Some(pair)
+    };
+    let (input, read) = getter(b"libdiscord.voice.input_volume")?;
+    let (output, other) = getter(b"libdiscord.voice.output_volume")?;
+    if read != other || input == output {
+        return None;
+    }
+    let mut pairs = Vec::new();
+    for &render in functions_referencing(image, b"voice_input_volume_setting")
+        .intersection(&functions_referencing(image, b"voice_output_volume_setting"))
+    {
+        for calls in image.branches_of(render, Callees::CALLS).windows(3) {
+            if calls[0].1 != input {
+                continue;
+            }
+            let (_, first) = calls[1];
+            let (_, second) = calls[2];
+            let math = image.branches_of(first, Callees::CALLS);
+            let other = image.branches_of(second, Callees::CALLS);
+            if first != second
+                && math.len() == 2
+                && math.iter().map(|c| c.1).eq(other.iter().map(|c| c.1))
+                && super::locate::x86_code(image, calls[1].0, calls[2].0)
+                    .iter()
+                    .any(|ins| {
+                        ins.is_ip_rel_memory_operand()
+                            && ins.op0_register() == iced_x86::Register::XMM1
+                            && image.read_uint(ins.ip_rel_memory_address() as usize, 4)
+                                == Some(200.0f32.to_bits() as usize)
+                    })
+            {
+                pairs.push((first, second));
+            }
+        }
+    }
+    let [(input_percent, output_percent)] = pairs[..] else {
+        return None;
+    };
+    Some(Levels {
+        input,
+        output,
+        input_percent,
+        output_percent,
+    })
+}
+
+static LEVELS: OnceLock<Levels> = OnceLock::new();
 static TARGET: AtomicUsize = AtomicUsize::new(0);
 static PANEL: Mutex<Panel> = Mutex::new(Panel {
     expanded: None,
     levels: [None; 2],
     drag: None,
+    sampled: None,
 });
 
 #[derive(Default)]
@@ -113,6 +193,7 @@ struct Panel {
     expanded: Option<bool>,
     levels: [Option<f32>; 2],
     drag: Option<(usize, f32)>,
+    sampled: Option<Instant>,
 }
 
 #[repr(C)]
@@ -127,20 +208,45 @@ const INPUT: &str = "vc-panel-input";
 const OUTPUT: &str = "vc-panel-output";
 
 impl Panel {
-    fn slide(&mut self, arg: &str, fraction: f32) {
+    fn sync(&mut self, [input, output]: [f32; 2]) -> bool {
+        if self.expanded != Some(true) || self.drag.is_some() || !input.is_finite() || !output.is_finite() {
+            return false;
+        }
+        let next = [Some(input.clamp(0.0, 100.0)), Some(output.clamp(0.0, 200.0))];
+        if self.levels == next {
+            return false;
+        }
+        self.levels = next;
+        true
+    }
+
+    fn slide(&mut self, arg: &str, fraction: f32) -> Option<(u8, Change)> {
         let (index, max) = match arg {
             INPUT => (0, 100.0),
             OUTPUT => (1, 200.0),
-            _ => return,
+            _ => return None,
         };
-        if fraction.is_finite() {
-            self.drag = Some((index, (fraction.clamp(0.0, 1.0) * max).round()));
+        let value = fraction.clamp(0.0, 1.0) * max;
+        if !fraction.is_finite() || self.drag == Some((index, value)) {
+            return None;
         }
+        self.drag = Some((index, value));
+        let previous = *self.levels[index].get_or_insert(value);
+        Some((
+            index as u8,
+            Change {
+                value,
+                previous,
+                committed: 0,
+                padding: [0; 3],
+            },
+        ))
     }
 
     fn release(&mut self) -> Option<(u8, Change)> {
         let (index, value) = self.drag.take()?;
         let previous = self.levels[index].replace(value).unwrap_or(value);
+        self.sampled = Some(Instant::now());
         Some((
             index as u8,
             Change {
@@ -157,6 +263,10 @@ pub fn install(image: &Image) -> String {
     match locate(image) {
         Ok(target) => {
             TARGET.store(target, Ordering::Release);
+            let Some(levels) = locate_levels(image) else {
+                return "VCPanelSettings: volume controls ready without level sync".into();
+            };
+            let _ = LEVELS.set(levels);
             "VCPanelSettings: volume controls ready".into()
         }
         Err(error) => format!("VCPanelSettings: {error}"),
@@ -177,17 +287,48 @@ pub fn visible() -> bool {
         || settings_model::get_or("plugins.VCPanelSettings.outputVolume", true)
 }
 
-fn slide(arg: &str, fraction: f32, _: *mut c_void) {
-    if let Ok(mut panel) = PANEL.lock() {
-        panel.slide(arg, fraction);
+pub(crate) fn sync_levels(client: *const c_void, app: *mut c_void) {
+    let Some(levels) = LEVELS.get() else { return };
+    {
+        let Ok(mut panel) = PANEL.try_lock() else { return };
+        if panel.expanded != Some(true)
+            || panel.drag.is_some()
+            || panel
+                .sampled
+                .is_some_and(|time| time.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        panel.sampled = Some(Instant::now());
+    }
+    // SAFETY: the voice watcher borrows the client slot used by both settings getters for this tick.
+    let values = unsafe {
+        let input: extern "C-unwind" fn(*const c_void) -> f32 = std::mem::transmute(levels.input);
+        let output: extern "C-unwind" fn(*const c_void) -> f32 = std::mem::transmute(levels.output);
+        let input_percent: extern "C-unwind" fn(f32) -> f32 = std::mem::transmute(levels.input_percent);
+        let output_percent: extern "C-unwind" fn(f32, f32) -> f32 = std::mem::transmute(levels.output_percent);
+        [input_percent(input(client)), output_percent(output(client), 200.0)]
+    };
+    if PANEL.try_lock().is_ok_and(|mut panel| panel.sync(values)) {
+        Gpui::notify_current_view(app);
     }
 }
 
+fn slide(arg: &str, fraction: f32, app: *mut c_void) {
+    update(app, |panel| panel.slide(arg, fraction));
+}
+
 pub fn finish(handler: usize, app: *mut c_void) {
-    if handler != slide as *const () as usize || app.is_null() || !visible() {
+    if handler == slide as *const () as usize {
+        update(app, Panel::release);
+    }
+}
+
+fn update(app: *mut c_void, change: impl FnOnce(&mut Panel) -> Option<(u8, Change)>) {
+    if app.is_null() || !visible() {
         return;
     }
-    let Some((kind, change)) = PANEL.lock().ok().and_then(|mut panel| panel.release()) else {
+    let Some((kind, change)) = PANEL.lock().ok().and_then(|mut panel| change(&mut panel)) else {
         return;
     };
     let target = TARGET.load(Ordering::Acquire);
@@ -299,6 +440,33 @@ fn vc_panel_settings_clamps_each_range_and_commits_once_per_drag() {
 }
 
 #[test]
+fn vc_panel_settings_previews_from_the_last_native_level_until_release() {
+    let mut panel = Panel::default();
+    assert!(!panel.sync([20.0, 160.0]));
+    panel.expanded = Some(true);
+    assert!(panel.sync([20.0, 160.0]));
+    assert!(!panel.sync([20.0, 160.0]));
+    assert!(panel.slide("other", 0.25).is_none());
+    let (kind, first) = panel.slide(OUTPUT, 0.25).unwrap();
+    assert_eq!(
+        (kind, first.value, first.previous, first.committed),
+        (1, 50.0, 160.0, 0)
+    );
+    assert!(!panel.sync([75.0, 50.0]));
+    assert!(panel.slide(OUTPUT, 0.25).is_none());
+    let (_, next) = panel.slide(OUTPUT, 0.0625).unwrap();
+    assert_eq!((next.value, next.previous, next.committed), (12.5, 160.0, 0));
+    let (_, last) = panel.release().unwrap();
+    assert_eq!((last.value, last.previous, last.committed), (12.5, 160.0, 1));
+    assert!(panel.release().is_none());
+    assert!(!panel.sync([f32::NAN, 1.0]));
+    assert!(panel.sync([75.0, 220.0]));
+    assert_eq!(panel.levels, [Some(75.0), Some(200.0)]);
+    let (kind, input) = panel.slide(INPUT, 0.5).unwrap();
+    assert_eq!((kind, input.value, input.previous, input.committed), (0, 50.0, 75.0, 0));
+}
+
+#[test]
 fn vc_panel_settings_locates_both_volume_actions() {
     use crate::utils::pins::{Address, Pins};
     let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
@@ -307,4 +475,9 @@ fn vc_panel_settings_locates_both_volume_actions() {
     let target = locate(&image).unwrap();
     let mut pins = Pins::open(&image, "vc_panel_settings");
     pins.pin("volume", Some(Address(target - image.base)));
+    let levels = locate_levels(&image).unwrap();
+    pins.address("input", levels.input);
+    pins.address("output", levels.output);
+    pins.address("input_percent", levels.input_percent);
+    pins.address("output_percent", levels.output_percent);
 }

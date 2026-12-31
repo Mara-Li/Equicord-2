@@ -1181,6 +1181,9 @@ pub(crate) fn dispatch_ext_action(slot: &str, owner: &str, id: &str, action: &st
         "id": id,
         "action": action,
     });
+    if matches!(slot, "message_decoration" | "nickname_icon") {
+        payload["detail"] = Value::from(crate::components::gpui::click_count());
+    }
     if let Some(val) = value {
         payload["value"] = Value::String(val.to_owned());
     }
@@ -1540,7 +1543,9 @@ fn render_extension_tree(
             let shown = previews.len().min(if count == 4 { 4 } else { 3 });
             let remaining = count.saturating_sub(shown as u64);
             let more = serde_json::json!({ "text": format!("+{remaining}") });
-            for preview in previews.iter().take(shown).chain((remaining > 0).then_some(&more)) {
+            let overflow = previews.get(shown).filter(|_| remaining > 0);
+            let last = (remaining > 0).then_some(overflow.unwrap_or(&more));
+            for (index, preview) in previews.iter().take(shown).chain(last).enumerate() {
                 let background = crate::components::plugin_modal::parse_color(
                     preview["background"].as_str(),
                     [0.0, 0.0, 0.08, 0.72],
@@ -1573,6 +1578,18 @@ fn render_extension_tree(
                     g.text(text, if text.len() > 3 { 10.0 } else { 12.0 }, 700.0, color)
                 };
                 tile = g.child(tile, content);
+                if index == shown && overflow.is_some() {
+                    let shade = g.style(row(g, 0.0, CENTER), |style| {
+                        style.put(style.layout.position, 1u8);
+                        style.px::<4>(style.layout.inset, 0.0);
+                        style.px::<4>(style.layout.corner_radii, 4.0);
+                        style.background([0.0, 0.0, 0.0, 0.65]);
+                    });
+                    tile = g.child(
+                        tile,
+                        g.child(shade, g.text(&format!("+{remaining}"), 12.0, 700.0, TEXT)),
+                    );
+                }
                 tiles = g.child(tiles, tile);
             }
             collection = g.child(collection, tiles);
@@ -1592,7 +1609,7 @@ fn render_extension_tree(
                 row(g, gap, justify)
             };
             let mut background = None;
-            if matches!(slot, "profile_tab" | "member_list") || full_width {
+            if matches!(slot, "profile_tab" | "member_list" | "message_accessory") {
                 (container, background) = crate::components::plugin_modal::apply_box_style(g, container, node);
                 if full_width && node["background"] == "theme:deleted" {
                     let mut color = g.theme_color("text-danger").unwrap_or(RED);
@@ -1602,7 +1619,10 @@ fn render_extension_tree(
                 if full_width && kind == "row" && node["align"] == "start" {
                     container = g.style(container, |style| style.put(style.layout.align_items, START));
                 }
-            } else if kind == "row"
+            }
+            if !matches!(slot, "profile_tab" | "member_list")
+                && !full_width
+                && kind == "row"
                 && let Some(width) = node["width"].as_f64()
             {
                 container = g.style(container, |style| {
@@ -1621,7 +1641,9 @@ fn render_extension_tree(
                 let mut rendered = render_extension_tree(g, next, placement, owner, id, child, child_context);
                 if overlap > 0. && index + 1 < children.len() && child["children"][0]["type"] == "avatar" {
                     let size = child["children"][0]["size"].as_f64().unwrap_or(20.) as f32;
-                    let holder = g.style(g.div(), |style| style.px::<1>(style.layout.size, (size - overlap).max(1.)));
+                    let holder = g.style(g.div(), |style| {
+                        style.px::<1>(style.layout.size, (size - overlap).max(1.))
+                    });
                     rendered = g.child(holder, rendered);
                 }
                 container = g.child(container, rendered);
@@ -1632,7 +1654,10 @@ fn render_extension_tree(
                     && let Some(tooltip) = node["tooltip"].as_str().filter(|s| !s.is_empty())
                     && let Some(place) = next()
                 {
-                    return g.child(container, g.cover_button_owned(place, token, tooltip, 0, ext_node_button));
+                    return g.child(
+                        container,
+                        g.cover_button_owned(place, token, tooltip, 0, ext_node_button),
+                    );
                 }
                 container = g.attach_left_click_owned(container, token, |token, _| ext_node_button(token));
             }
@@ -1812,6 +1837,18 @@ fn render_extension_tree(
             g.rounded_image_with_radius(asset, size, radius)
         }
         "avatar" => crate::components::plugin_modal::render_avatar(g, node),
+        "user_mention" => {
+            let id = node["userId"].as_str().unwrap_or_default();
+            let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+            if let Ok(user) = id.parse()
+                && crate::plugin_api::extensions::is_snowflake(user)
+                && let Some(place) = next()
+                && let Some(mention) = g.user_mention(place, name, user)
+            {
+                return mention;
+            }
+            g.text(name, 14.0, 600.0, extension_text_color(None))
+        }
         "badge" => crate::components::plugin_modal::render_badge(g, node),
         "text" => {
             let text = node["text"].as_str().unwrap_or_default();
@@ -1822,6 +1859,12 @@ fn render_extension_tree(
                 .foreground(raw)
                 .unwrap_or_else(|| crate::components::plugin_modal::node_text_color(g, raw, extension_text_color(raw)));
             let mut label = g.text(text, size, weight, color);
+            if let Some(grow) = node["flexGrow"].as_f64() {
+                label = g.style(label, |style| {
+                    style.flex_grow(grow as f32);
+                    style.px::<1>(style.layout.min_size, 0.0);
+                });
+            }
             if let Some(width) = node["width"].as_f64() {
                 label = g.style(label, |style| style.px::<1>(style.layout.size, width as f32));
             }
@@ -1938,6 +1981,26 @@ fn node_token(plugin: &str, key: &str, action: &str, node: &Value) -> Result<&'s
     }
 }
 
+fn drag_target(g: &Gpui, div: Div, plugin: &str, key: &str, node: &Value) -> Div {
+    static ACTIONS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let Some(action) = node["dragAction"].as_str() else {
+        return div;
+    };
+    let Ok(token) = node_token(plugin, key, action, node) else {
+        return div;
+    };
+    let mut actions = ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let index = actions.iter().position(|&s| s == token).unwrap_or_else(|| {
+        actions.push(token);
+        actions.len() - 1
+    });
+    drop(actions);
+    g.attach_tile_pointer(div, index, |index, kind, _, y| {
+        let token = ACTIONS.lock().unwrap_or_else(|e| e.into_inner())[index];
+        component_input(token, &format!("{kind},{}", if y < 0.5 { "before" } else { "after" }));
+    })
+}
+
 pub(in crate::components::settings) fn render_ui_node(
     g: &Gpui,
     plugin: &'static str,
@@ -1957,7 +2020,7 @@ pub(in crate::components::settings) fn render_ui_node(
             for child in node["children"].as_array().into_iter().flatten() {
                 stack = g.child(stack, render_ui_node(g, plugin, key, child, depth + 1, scroll));
             }
-            stack
+            drag_target(g, stack, plugin, key, node)
         }
         "row" => {
             let gap = node["gap"].as_f64().unwrap_or(8.0) as f32;
@@ -1991,10 +2054,18 @@ pub(in crate::components::settings) fn render_ui_node(
             for child in node["children"].as_array().into_iter().flatten() {
                 container = g.child(container, render_ui_node(g, plugin, key, child, depth + 1, scroll));
             }
-            container
+            drag_target(g, container, plugin, key, node)
         }
         "divider" => g.divider(),
-        "avatar" | "markdown" => crate::components::plugin_modal::render_node(g, node, depth),
+        "markdown" if plugin == "WigglyText" && key.is_empty() => {
+            let raw = node["text"].as_str().unwrap_or_default();
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if let Some(wave) = crate::components::gpui::surface_layers::wiggly_text::Wiggle::parse(raw) {
+                return wave.example(g);
+            }
+            g.text(raw.split('~').nth(1).unwrap_or(raw), 13.0, 0.0, TEXT)
+        }
+        "avatar" | "markdown" | "code" => crate::components::plugin_modal::render_node(g, node, depth),
         "icon" => {
             if let Some(icon_path) = g.valid_icon(node) {
                 let size = node["size"].as_f64().unwrap_or(16.0) as f32;
@@ -2227,6 +2298,14 @@ pub(in crate::components::settings) fn render_ui_node(
             } else {
                 select
             }
+        }
+        "checkbox" => {
+            let action = node["action"].as_str().unwrap_or_default();
+            let Ok(token) = node_token(plugin, key, action, node) else {
+                return g.div();
+            };
+            let row = crate::components::plugin_modal::render_checkbox(g, node);
+            g.attach_left_click(row, token, |token, _| component_button(token))
         }
         "switch" => {
             let action = node["action"].as_str().unwrap_or_default();

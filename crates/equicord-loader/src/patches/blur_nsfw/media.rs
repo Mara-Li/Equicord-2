@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
@@ -9,9 +9,95 @@ use iced_x86::{Mnemonic, Register};
 
 use crate::components::gpui::surface_hooks;
 use crate::patches::locate::{functions_referencing, x86_code, x86_entry};
-use crate::utils::flow::{self, Value};
+use crate::plugin_api::message_decorations;
+use crate::utils::arguments::{self, Refusal};
+use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook;
 use crate::utils::image::{Callees, Image, Slots};
+use crate::utils::ops::{Op, Target};
+
+struct Body {
+    site: usize,
+    render: usize,
+    message: usize,
+}
+
+fn locate_body(image: &Image) -> Result<Body, String> {
+    let owners = functions_referencing(image, b"message-accessories-after");
+    let [render] = owners.into_iter().collect::<Vec<_>>()[..] else {
+        return Err("message accessory builder not unique".into());
+    };
+    let (_, end) = image
+        .function_bounds(render)
+        .ok_or("message accessory builder missing")?;
+    let attachments = functions_referencing(image, b"attachment-ephemeral");
+    let forwards = functions_referencing(image, b"MESSAGE_FORWARDED");
+    let mut ids = [None; 2];
+    flow::walk::<()>(image, render, end, |ins, state| {
+        if let Op::Call(Target::Direct(target)) = ins.op {
+            let index = if attachments.contains(&target) {
+                0
+            } else if forwards.contains(&target) {
+                1
+            } else {
+                return ControlFlow::Continue(());
+            };
+            if let Value::Loaded {
+                from: Holder::Argument(0),
+                offset,
+                size: 8,
+            } = state.argument(index)
+            {
+                ids[index] = usize::try_from(offset).ok();
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    let [Some(message), Some(other)] = ids else {
+        return Err(format!("missing media message fields: {ids:?}"));
+    };
+    if message != other || !message.is_multiple_of(8) {
+        return Err("media message fields disagree".into());
+    }
+    let mut callers = image.call_refs(render);
+    callers.retain(|&site| !(render..end).contains(&site));
+    let [site] = callers[..] else {
+        return Err("outer message accessory call not unique".into());
+    };
+    let caller = image.function_start(site).ok_or("message accessory caller missing")?;
+    let code = x86_code(image, caller, site);
+    let [.., body, context, flags] = code.as_slice() else {
+        return Err("missing media body arguments".into());
+    };
+    if body.mnemonic() != Mnemonic::Mov
+        || body.op0_register() != Register::RCX
+        || context.mnemonic() != Mnemonic::Mov
+        || context.op0_register() != Register::RDX
+        || flags.mnemonic() != Mnemonic::Xor
+        || flags.op0_register() != Register::R8D
+        || flags.op1_register() != Register::R8D
+    {
+        return Err("media body arguments changed".into());
+    }
+    match arguments::forwards(image, render, 3) {
+        Ok(()) => {}
+        Err(Refusal::IndexedStackRead(at))
+            if x86_code(image, render, end).windows(4).any(|seq| {
+                seq[2].ip() as usize == at
+                    && seq[0].mnemonic() == Mnemonic::Cmp
+                    && seq[0].op1_register() == seq[2].memory_index()
+                    && seq[1].mnemonic() == Mnemonic::Je
+                    && seq[2].mnemonic() == Mnemonic::Mov
+                    && seq[2].memory_base() == Register::RBP
+                    && seq[2].memory_index_scale() == 8
+                    && seq[2].memory_displacement64() == 24
+                    && seq[3].mnemonic() == Mnemonic::Inc
+                    && seq[3].op0_register() == seq[2].memory_index()
+            }) => {}
+        Err(err) => return Err(err.describe("media body")),
+    }
+    Ok(Body { site, render, message })
+}
 
 struct Sites {
     blur: usize,
@@ -151,6 +237,7 @@ fn locate(image: &Image) -> Result<Sites, String> {
 }
 
 static SITES: OnceLock<Sites> = OnceLock::new();
+static BODY: OnceLock<Body> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 const TILE_BLUR: f32 = f32::from_bits(10_f32.to_bits() + 1);
 
@@ -175,11 +262,13 @@ impl Tile {
     }
 
     fn blur_factor(&self, now: Instant) -> f32 {
-        let elapsed = now.duration_since(self.changed).as_secs_f32() / 0.2;
         let target = if self.hovered { 0.0 } else { 1.0 };
-        if elapsed >= 1.0 || self.from == target {
+        let duration = 0.2 * (self.from - target).abs();
+        let elapsed = now.duration_since(self.changed).as_secs_f32();
+        if elapsed >= duration {
             return target;
         }
+        let elapsed = elapsed / duration;
         let mut t = elapsed;
         for _ in 0..5 {
             let x = t * (0.75 + t * (t - 0.75));
@@ -203,6 +292,29 @@ impl Tile {
 
 thread_local! {
     static HOVER: RefCell<Hover> = RefCell::default();
+    static CHANNEL: Cell<u64> = const { Cell::new(0) };
+}
+
+struct RestoreChannel(u64);
+
+impl Drop for RestoreChannel {
+    fn drop(&mut self) {
+        CHANNEL.set(self.0);
+    }
+}
+
+extern "C-unwind" fn render_body(body: *const u8, context: usize, flags: u8) -> usize {
+    let sites = BODY.get().unwrap();
+    // SAFETY: locate_body checks the outer call and its three arguments.
+    let original: extern "C-unwind" fn(*const u8, usize, u8) -> usize = unsafe { std::mem::transmute(sites.render) };
+    if !READY.load(Ordering::Acquire) || !crate::api::settings_model::get_or("plugins.BlurNSFW.enabled", false) {
+        return original(body, context, flags);
+    }
+    // SAFETY: the outer call borrows the body whose ID feeds both attachment and forwarded message builders.
+    let message = unsafe { body.add(sites.message).cast::<u64>().read_unaligned() };
+    let channel = message_decorations::rendered_channel(message).unwrap_or_default();
+    let _restore = RestoreChannel(CHANNEL.replace(channel));
+    original(body, context, flags)
 }
 
 pub(crate) fn pointer(window: usize, point: Option<[f32; 2]>) {
@@ -232,7 +344,7 @@ extern "C-unwind" fn append(parent: usize, child: usize) -> usize {
     // SAFETY: both tile calls pass a pair of Leyline handles and return the parent.
     let original: extern "C-unwind" fn(usize, usize) -> usize = unsafe { std::mem::transmute(sites.append) };
     let parent = original(parent, child);
-    if !READY.load(Ordering::Acquire) || super::active_blur() == 0.0 {
+    if !READY.load(Ordering::Acquire) || super::active_blur(CHANNEL.get()) == 0.0 {
         return parent;
     }
     // SAFETY: the two effect examples pass the owned builder in RCX and pixels in XMM1.
@@ -279,7 +391,7 @@ unsafe extern "C-unwind" fn paint(window: usize, bounds: *const [f32; 4], params
             surface_hooks::redraw_surfaces();
         }
         // SAFETY: only the tagged wrapper's local paint parameters are changed.
-        unsafe { radius.write_unaligned(super::active_blur() * factor) };
+        unsafe { radius.write_unaligned(super::blur_amount() * factor) };
     }
     // SAFETY: this call forwards the original filter's four arguments unchanged.
     let original: unsafe extern "C-unwind" fn(usize, *const [f32; 4], *mut u8, usize) -> usize =
@@ -293,6 +405,13 @@ pub(super) fn install(image: &Image) -> Result<(), String> {
     }
     SITES.set(locate(image)?).map_err(|_| "media sites already set")?;
     let sites = SITES.get().unwrap();
+    if let Err(error) = locate_body(image).and_then(|body| {
+        hook::replace_direct_call(image, body.site, body.render, render_body as *const () as usize, || {
+            BODY.set(body).map_err(|_| "media body already set")
+        })
+    }) {
+        crate::log(&format!("BlurNSFW: using the active channel, {error}"));
+    }
     hook::replace_direct_call(image, sites.paint, sites.filter, paint as *const () as usize, || Ok(()))?;
     for site in sites.tiles {
         hook::replace_direct_call(image, site, sites.append, append as *const () as usize, || Ok(()))?;
@@ -308,6 +427,9 @@ fn native_blur_changes_only_the_tagged_tile() {
     extern "C-unwind" fn add(parent: usize, child: usize) -> usize {
         parent + child
     }
+    extern "C-unwind" fn render(_: *const u8, parent: usize, flags: u8) -> usize {
+        append(parent, flags.into())
+    }
     extern "C-unwind" fn set_radius(parent: usize, radius: f32) -> usize {
         assert_eq!(parent, 42);
         radius.to_bits() as usize
@@ -317,6 +439,14 @@ fn native_blur_changes_only_the_tagged_tile() {
         callback
     }
     let _lock = settings_model::tests::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        BODY.set(Body {
+            site: 0,
+            render: render as *const () as usize,
+            message: 8,
+        })
+        .is_ok()
+    );
     assert!(
         SITES
             .set(Sites {
@@ -332,14 +462,23 @@ fn native_blur_changes_only_the_tagged_tile() {
     let enabled = "plugins.BlurNSFW.enabled";
     let all = "plugins.BlurNSFW.blurAllChannels";
     let amount = "plugins.BlurNSFW.blurAmount";
-    let saved = [enabled, all, amount].map(|key| (key, settings_model::value(key)));
+    let ignored = "plugins.BlurNSFW.ignoredChannels";
+    let saved = [enabled, all, amount, ignored].map(|key| (key, settings_model::value(key)));
     settings_model::set(enabled, true);
     settings_model::set(all, true);
     settings_model::put(amount, 6.5.into());
     assert_eq!(append(40, 2), 42);
     READY.store(true, Ordering::Release);
-    let tag = f32::from_bits(append(40, 2) as u32);
+    settings_model::put(ignored, "222".into());
+    message_decorations::remember_rendered(222, 101);
+    message_decorations::remember_rendered(333, 102);
+    let mut body = [102_u64, 101];
+    assert_eq!(render_body(body.as_ptr().cast(), 40, 2), 42);
+    CHANNEL.set(222);
+    body.swap(0, 1);
+    let tag = f32::from_bits(render_body(body.as_ptr().cast(), 40, 2) as u32);
     assert_eq!(tag, TILE_BLUR);
+    assert_eq!(CHANNEL.take(), 222);
     for (before, after) in [(tag, 6.5), (10.0, 10.0), (16.0, 16.0), (0.0, 0.0)] {
         let mut effect = [1.0_f32, before, 1.0];
         // SAFETY: the test filter borrows these bounds and three scalars only for the call.
@@ -347,6 +486,9 @@ fn native_blur_changes_only_the_tagged_tile() {
         assert_eq!(result, 99);
         assert_eq!(effect, [1.0, after, 1.0]);
     }
+    settings_model::set(enabled, false);
+    assert_eq!(super::blur_amount(), 0.0);
+    settings_model::set(enabled, true);
     settings_model::put(amount, 0.into());
     assert_eq!(append(40, 2), 42);
     READY.store(false, Ordering::Release);
@@ -376,6 +518,7 @@ fn hover_reverses_mid_transition_and_restores_the_radius() {
     assert!((factor - 0.1976).abs() < 0.001);
     assert!(tile.update(None, half));
     assert_eq!(factor, tile.blur_factor(half));
+    assert_eq!(tile.blur_factor(half + Duration::from_millis(161)), 1.0);
     let end = half + Duration::from_millis(200);
     assert_eq!(tile.blur_factor(end), 1.0);
     assert!(tile.update(Some([5.0, 10.0]), end));
@@ -390,6 +533,10 @@ fn locates_media_effects() {
     };
     let sites = locate(&image).unwrap();
     let mut pins = Pins::open(&image, "blur_nsfw_media");
+    let body = locate_body(&image).unwrap();
+    pins.address("body_call", body.site);
+    pins.address("body", body.render);
+    pins.pin("message_offset", crate::utils::pins::Offset(body.message));
     for (key, address) in [
         ("blur", sites.blur),
         ("append", sites.append),

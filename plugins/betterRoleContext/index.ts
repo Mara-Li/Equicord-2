@@ -1,11 +1,10 @@
 import { addContextMenuItem } from "@api/ContextMenu";
-import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, PermissionStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { openExternal } from "@utils/native";
+import { formatRoleColor, getRoleMemberIds, viewRoleIcon } from "@utils/roleContext";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -34,12 +33,6 @@ function roleTarget({ roleId, guildId, channelId }: Equicord.ContextMenuContext)
     const guild = guildId && GuildStore.getGuild(guildId);
     const role = guild && Array.isArray(guild.roles) && guild.roles.find((r: any) => String(r.id) === roleId);
     if (guildId && guild && role) return { guild, guildId, role };
-}
-
-function formatRoleColor(role: Record<string, any>): string | null {
-    const num = Number(role?.color || role?.colors?.primary_color || 0);
-    if (!Number.isFinite(num) || num <= 0) return null;
-    return `#${(num & 0xffffff).toString(16).padStart(6, "0")}`;
 }
 
 definePlugin({
@@ -91,13 +84,7 @@ definePlugin({
                     if (!target?.role.icon) return null;
                     return {
                         onClick() {
-                            const { role } = target;
-                            const url = `https://cdn.discordapp.com/role-icons/${role.id}/${role.icon}.${settings.store.roleIconFileFormat}`;
-                            openModal({
-                                body: { type: "image", src: url.replace("cdn.discordapp.com", "media.discordapp.net"), width: 128, height: 128 },
-                                footer: [{ label: "Open in Browser", variant: "secondary", action: "open" }],
-                                onAction: action => action === "open" && openExternal?.(url),
-                            });
+                            viewRoleIcon(target.role, true);
                         },
                     };
                 },
@@ -124,14 +111,7 @@ definePlugin({
                                 }
                             }
 
-                            try {
-                                const res = await RestAPI.get<string[]>({
-                                    url: `/guilds/${target.guildId}/roles/${target.role.id}/member-ids`,
-                                });
-                                if (res.ok && Array.isArray(res.body) && res.body.every(id => typeof id === "string" && id)) {
-                                    ids = new Set(res.body);
-                                }
-                            } catch {}
+                            ids = await getRoleMemberIds(target.guildId, target.role.id) ?? ids;
 
                             const rows = [...ids].sort((a, b) => (names.get(a) ?? a).localeCompare(names.get(b) ?? b));
                             const pageSize = 50;

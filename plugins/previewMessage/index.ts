@@ -7,12 +7,6 @@ import definePlugin from "@utils/types";
 let removeBtn: (() => void) | undefined;
 let activeChannel: string | undefined;
 
-function preview(channelId = SelectedChannelStore.getChannelId()) {
-    const content = channelId && DraftStore.getDraft(channelId, DraftType.ChannelMessage);
-    if (!content) return;
-    sendBotMessage(channelId, { content, author: UserStore.getCurrentUser() });
-}
-
 function setVisible(visible: boolean) {
     if (visible === !!removeBtn) return;
     if (!visible) {
@@ -25,7 +19,12 @@ function setVisible(visible: boolean) {
         icon: "icons/Eye.svg",
         tooltip: "Preview Message",
         color: "default",
-        onClick: event => preview(event.channelId),
+        onClick({ channelId = activeChannel }) {
+            if (!channelId || channelId !== activeChannel) return;
+            const content = DraftStore.getDraft(channelId, DraftType.ChannelMessage);
+            const author = UserStore.getCurrentUser();
+            if (content && author) sendBotMessage(channelId, { content, author: { ...author, bot: !!author.bot } });
+        },
     });
 }
 
@@ -46,6 +45,7 @@ definePlugin({
     },
 
     stop() {
+        activeChannel = undefined;
         setVisible(false);
     },
 
@@ -54,7 +54,7 @@ definePlugin({
             selectChannel(channelId);
         },
         "equicord:draft-change"({ channelId, draft }: { channelId: string; draft: string; }) {
-            if (activeChannel && activeChannel !== channelId) return;
+            if (activeChannel !== channelId) return;
             setVisible(draft.length > 0);
         },
     },

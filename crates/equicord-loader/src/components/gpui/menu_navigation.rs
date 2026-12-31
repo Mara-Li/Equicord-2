@@ -63,7 +63,6 @@ impl Gpui {
         menu.building = 0;
     }
 
-    #[cfg(windows)]
     pub(crate) fn menu_navigation_panel(&self, level: usize, scroll: Option<(&'static str, f32, f32)>) {
         let mut menu = lock(&MENU);
         menu.building = level;

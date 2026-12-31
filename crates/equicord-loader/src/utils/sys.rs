@@ -244,6 +244,8 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     static JIT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    #[cfg(target_os = "macos")]
+    static JIT_SLABS: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
     #[cfg(target_os = "macos")]
     pub fn host_image() -> Option<(usize, usize)> {
@@ -311,12 +313,47 @@ mod imp {
 
     // Apple silicon only maps W+X with MAP_JIT; write into it through write_code.
     #[cfg(target_os = "macos")]
+    fn take_jit_slab(near: Option<usize>, size: usize) -> usize {
+        const NEAR_REUSE: usize = 0x0600_0000; // 96 MiB, inside ARM64 +/-128 MiB branch reach.
+        let aligned = size.max(1).next_multiple_of(16);
+        let mut slabs = JIT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, end, next) in slabs.iter_mut() {
+            if *end - *next >= aligned && near.is_none_or(|target| next.abs_diff(target) <= NEAR_REUSE) {
+                let addr = *next;
+                *next += aligned;
+                return addr;
+            }
+        }
+        0
+    }
+
+    #[cfg(target_os = "macos")]
+    fn record_jit_slab(base: usize, map_size: usize, used: usize) -> usize {
+        JIT.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((base, base + map_size));
+        let aligned = used.max(1).next_multiple_of(16);
+        if map_size > aligned {
+            JIT_SLABS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((base, base + map_size, base + aligned));
+        }
+        base
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn alloc_exec(size: usize) -> usize {
+        let reused = take_jit_slab(None, size);
+        if reused != 0 {
+            return reused;
+        }
+        let map_size = size.max(0x4000).next_multiple_of(0x4000);
         // SAFETY: a fresh anonymous mapping.
         let p = unsafe {
             mmap(
                 std::ptr::null_mut(),
-                size,
+                map_size,
                 PROT_READ | PROT_WRITE | PROT_EXEC,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT,
                 -1,
@@ -326,19 +363,27 @@ mod imp {
         if p as isize == -1 {
             return 0;
         }
-        JIT.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((p as usize, p as usize + size));
-        p as usize
+        record_jit_slab(p as usize, map_size, size)
     }
 
     // No MAP_FIXED_NOREPLACE on macOS, and hardened runtime bars RWX anyway.
-    // Try an unhinted allocation first, then probe address hints within +/-3GB
-    // so AArch64 `adrp` (+/-4GB) still reaches `near`.
+    // Reuse a slab already within branch reach, else try an unhinted allocation and
+    // probe address hints within +/-3GB so AArch64 `adrp` (+/-4GB) still reaches `near`.
     #[cfg(target_os = "macos")]
     fn alloc_macos_near(near: usize, size: usize, exec: bool) -> usize {
         const STEP: usize = 0x0400_0000; // 64 MiB
         const RANGE: usize = 0xC000_0000; // 3 GiB (< +/-4 GiB adrp range)
+        if exec {
+            let reused = take_jit_slab(Some(near), size);
+            if reused != 0 {
+                return reused;
+            }
+        }
+        let map_size = if exec {
+            size.max(0x4000).next_multiple_of(0x4000)
+        } else {
+            size
+        };
         let prot = if exec {
             PROT_READ | PROT_WRITE | PROT_EXEC
         } else {
@@ -350,19 +395,17 @@ mod imp {
             MAP_PRIVATE | MAP_ANONYMOUS
         };
         let record = |p: usize| {
-            if exec {
-                JIT.lock().unwrap_or_else(|e| e.into_inner()).push((p, p + size));
-            }
-            p
+            if exec { record_jit_slab(p, map_size, size) } else { p }
         };
         let in_range = |p: usize| p.abs_diff(near) <= RANGE;
         // SAFETY: fresh anonymous mapping without MAP_FIXED never clobbers existing mappings.
-        let first = unsafe { mmap(std::ptr::null_mut(), size, prot, flags, -1, 0) };
+        let first = unsafe { mmap(std::ptr::null_mut(), map_size, prot, flags, -1, 0) };
         if first as isize != -1 {
             if in_range(first as usize) {
                 return record(first as usize);
             }
-            unsafe { munmap(first, size) };
+            // SAFETY: `first` was just mapped with `map_size` bytes and rejected as out of range.
+            unsafe { munmap(first, map_size) };
         }
         let base = near & !0x3fff;
         for i in 1..=(RANGE / STEP) {
@@ -371,14 +414,15 @@ mod imp {
                     continue;
                 }
                 // SAFETY: hint-only mmap without MAP_FIXED.
-                let p = unsafe { mmap(cand as *mut c_void, size, prot, flags, -1, 0) };
+                let p = unsafe { mmap(cand as *mut c_void, map_size, prot, flags, -1, 0) };
                 if p as isize == -1 {
                     continue;
                 }
                 if in_range(p as usize) {
                     return record(p as usize);
                 }
-                unsafe { munmap(p, size) };
+                // SAFETY: `p` was just mapped with `map_size` bytes and rejected as out of range.
+                unsafe { munmap(p, map_size) };
             }
         }
         if exec { alloc_exec(size) } else { 0 }
@@ -440,7 +484,9 @@ mod imp {
         if mprotect(start as *mut c_void, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
             return false;
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+        crate::utils::image::with_literal_write(addr, bytes.len(), || {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+        });
         #[cfg(target_arch = "aarch64")]
         flush_icache(addr, bytes.len());
         mprotect(start as *mut c_void, len, PROT_READ | PROT_EXEC) == 0
@@ -476,7 +522,9 @@ mod imp {
             if mach_vm_protect(task, addr as u64, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != 0 {
                 return false;
             }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+            crate::utils::image::with_literal_write(addr, bytes.len(), || {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+            });
             mach_vm_protect(task, addr as u64, len, 0, VM_PROT_READ | VM_PROT_EXECUTE) == 0
         };
         sys_icache_invalidate(addr as *mut c_void, bytes.len());

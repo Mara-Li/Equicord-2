@@ -238,28 +238,69 @@ fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
         .function_start(site)
         .ok_or("the paste-as-plain-text id is in no function")?;
     // The menu takes the handler's address just before the row's id, the ELF out of its GOT.
-    let handler = ops::code(image, menu, site)
-        .into_iter()
-        .filter_map(|insn| match insn.op {
-            Op::Address { target, .. } => Some(target),
-            Op::Load {
-                mem: Mem { base: None, offset, .. },
-                size: 8,
-                ..
-            } => image.read_uint(offset as usize, 8),
-            _ => None,
-        })
-        .rfind(|&target| image.function_start(target) == Some(target))
-        .ok_or("no handler before the paste-as-plain-text id")?;
+    let handler = if image.arm64 {
+        flow::addresses(image, menu, site)
+            .into_iter()
+            .map(|(_, target)| target)
+            .rfind(|&target| image.function_start(target) == Some(target))
+    } else {
+        ops::code(image, menu, site)
+            .into_iter()
+            .filter_map(|insn| match insn.op {
+                Op::Address { target, .. } => Some(target),
+                Op::Load {
+                    mem: Mem { base: None, offset, .. },
+                    size: 8,
+                    ..
+                } => image.read_uint(offset as usize, 8),
+                _ => None,
+            })
+            .rfind(|&target| image.function_start(target) == Some(target))
+    }
+    .ok_or("no handler before the paste-as-plain-text id")?;
     // It replaces the marked range when the tag is set and the selection otherwise, `(state, start, end, ...)`.
     let (start, end) = image
         .function_bounds(handler)
         .ok_or("the paste handler has no bounds")?;
     let mut fields = Vec::new();
     let mut tag = None;
+    let mut indices = HashMap::new();
+    let mut range = [None; 2];
     let edits = flow::walk(image, start, end, |insn, state| {
+        use flow::Value::{Argument, Constant};
+        if image.arm64 && !matches!(insn.op, Op::Call(_)) {
+            indices.retain(|reg: &ops::Reg, _| insn.writes & reg.bit() == 0);
+            for (i, slot) in range.iter_mut().enumerate() {
+                if insn.writes & ops::Reg(i as u8 + 1).bit() != 0 {
+                    *slot = None;
+                }
+            }
+        }
         match insn.op {
-            Op::Add { src, imm, .. } if state.value(src) == flow::Value::Argument(0) => fields.push(imm as usize),
+            Op::Select { dst, yes, no } if image.arm64 => {
+                if let Some(test) = state.test(insn)
+                    && test.cond == ops::Cond::NotEqual
+                    && !test.and
+                    && test.rhs == Constant(0)
+                    && let Some((offset, 4)) = loaded(test.lhs, Holder::Argument(0))
+                    && offset >= 0
+                    && let (Constant(marked), Constant(selection)) = (state.operand(yes), state.operand(no))
+                {
+                    indices.insert(dst, (offset as usize, marked as usize, selection as usize));
+                }
+            }
+            Op::LoadIndexed {
+                dst,
+                base: Some(base),
+                index,
+                shift: 0,
+                offset: 0,
+                size: 8,
+                ..
+            } if image.arm64 && matches!(dst.0, 1 | 2) && state.value(base) == Argument(0) => {
+                range[dst.0 as usize - 1] = indices.get(&index).copied();
+            }
+            Op::Add { src, imm, .. } if !image.arm64 && state.value(src) == Argument(0) => fields.push(imm as usize),
             Op::Compare {
                 lhs: Operand::Mem(mem),
                 rhs: Operand::Imm(0),
@@ -269,13 +310,32 @@ fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
                 }
             }
             Op::Call(Target::Direct(replace)) => {
-                fields.sort_unstable();
-                if state.argument(0) == flow::Value::Argument(0)
+                if image.arm64 {
+                    if let [
+                        Some((first, marked, selection)),
+                        Some((last, marked_end, selection_end)),
+                    ] = range
+                        && first == last
+                        && marked_end < text
+                        && text < selection
+                        && state.argument(5) == Constant(0)
+                        && state.argument(6) == Constant(1)
+                        && state.argument(7) == Argument(1)
+                    {
+                        tag = Some(first);
+                        fields.extend([marked, marked_end, selection, selection_end]);
+                    }
+                    indices.clear();
+                    range = [None; 2];
+                } else {
+                    fields.sort_unstable();
+                }
+                if state.argument(0) == Argument(0)
                     && let Some(marked_tag) = tag
                     && let [marked, marked_end, selection, selection_end] = fields[..]
                     && marked == marked_tag + 8
                     && marked_end == marked + 8
-                    && selection_end == selection + 8
+                    && selection.checked_add(8) == Some(selection_end)
                 {
                     return ControlFlow::Break(Edits {
                         replace,
@@ -288,24 +348,35 @@ fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
                 fields.clear();
                 tag = None;
             }
+            Op::Call(_) | Op::Jump(_) | Op::Return if image.arm64 => {
+                indices.clear();
+                range = [None; 2];
+            }
             _ => {}
         }
         ControlFlow::Continue(())
     })
     .ok_or("Paste as Plain Text does not pick a range and replace it")?;
+    if image.arm64 {
+        crate::utils::arguments::forwards(image, edits.replace, 8).map_err(|err| err.describe("editor replace"))?;
+    }
     let (start, end) = image
         .function_bounds(edits.replace)
         .ok_or("the replace call has no bounds")?;
     let mut loads = Vec::new();
     flow::walk(image, start, end, |insn, state| {
-        if let Op::Load { mem, size: 8, .. } = insn.op
+        if let Op::Load { mem, pair, size: 8, .. } = insn.op
             && let Some((offset, 8)) = loaded(state.load(mem, 0, 8), Holder::Argument(0))
         {
             loads.push(offset as usize);
+            if pair.is_some() {
+                loads.push((offset + 8) as usize);
+            }
         }
-        match loads.len() {
-            2 => ControlFlow::Break(()),
-            _ => ControlFlow::Continue(()),
+        if loads.len() >= 2 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
     });
     if loads != [text, text + 8] {
@@ -355,7 +426,7 @@ unsafe fn editor(pane: usize, cx: &usize) -> Option<([u64; 4], &[u8], [usize; 2]
     }
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) unsafe fn counts(pane: usize, cx: usize) -> Option<(usize, usize)> {
     let (_, bytes, selection) = unsafe { editor(pane, &*(cx as *const usize)) }?;
     let text = std::str::from_utf8(bytes).ok()?;
@@ -742,9 +813,16 @@ pub fn install(image: &Image) -> String {
             .collect())
     });
     if image.arm64 {
-        return match FIELDS.get() {
-            Some(_) => "composer: live and saved drafts, editing unavailable".to_owned(),
-            None => "composer: saved drafts only, chat input unavailable".to_owned(),
+        let Some(fields) = FIELDS.get() else {
+            return "composer: saved drafts only, chat input unavailable".to_owned();
+        };
+        return match locate_edits(image, fields.text) {
+            Ok(edits) if edits.paste_plain => {
+                EDITS.get_or_init(|| edits);
+                "composer: live and saved drafts, plain link paste".to_owned()
+            }
+            Ok(_) => "composer: live and saved drafts, paste does not call replace".to_owned(),
+            Err(error) => format!("composer: live and saved drafts, {error}"),
         };
     }
     let fields = match locate(image) {
@@ -881,11 +959,11 @@ mod tests {
             pins.address("entity_lookup", fields.lookup);
             pins.pin("app_entities_offset", Offset(fields.entities));
             pins.pin("editor_text_offset", Offset(fields.text));
-            if image.arm64 {
-                continue;
-            }
             let edits = super::locate_edits(&image, fields.text).unwrap_or_else(|error| panic!("{variable}: {error}"));
             assert!(edits.paste_plain, "{variable}: paste does not call replace");
+            if image.arm64 {
+                assert!(super::locate_edits(&image, fields.text + 8).is_err());
+            }
             pins.address("editor_replace", edits.replace);
             pins.pin("editor_marked_tag_offset", Offset(edits.marked_tag));
             pins.pin("editor_marked_offset", Offset(edits.marked));

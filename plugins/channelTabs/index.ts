@@ -43,6 +43,7 @@ interface ChannelUnreadState {
     channelId: string;
     latest?: string;
     acked?: string;
+    messages?: Map<string, boolean>;
     hasUnread: boolean;
     mentionCount: number;
     unreadCount: number;
@@ -417,8 +418,11 @@ definePlugin({
             const prev = unreadStates.get(cid);
             const id = typeof msg.id === "string" ? msg.id : undefined;
             if (id && ((prev?.latest && !newer(id, prev.latest)) || (prev?.acked && !newer(id, prev.acked)))) return;
+            const messages = prev?.messages ?? new Map<string, boolean>();
+            if (id) messages.set(id, mentioned);
             unreadStates.set(cid, {
                 channelId: cid,
+                messages,
                 latest: id ?? prev?.latest, acked: prev?.acked,
                 hasUnread: true,
                 mentionCount: (prev?.mentionCount ?? 0) + (mentioned ? 1 : 0),
@@ -433,10 +437,25 @@ definePlugin({
             const acked = data.message_id ?? prev.latest;
             if (!data.manual && acked && prev.acked && newer(prev.acked, acked)) return;
             const pending = !!(prev.latest && acked && newer(prev.latest, acked));
-            const mentionCount = data.mention_count ?? (pending ? prev.mentionCount : 0);
+            const messages = pending ? prev.messages : undefined;
+            let mentionCount = pending ? prev.mentionCount : 0;
+            let unreadCount = pending ? prev.unreadCount : 0;
+            if (messages && acked) {
+                const before = messages.size;
+                for (const id of messages.keys()) {
+                    if (newer(id, acked)) break;
+                    messages.delete(id);
+                }
+                if (messages.size < before) {
+                    unreadCount = messages.size;
+                    mentionCount = 0;
+                    for (const mentioned of messages.values()) if (mentioned) mentionCount++;
+                }
+            }
+            mentionCount = data.mention_count ?? mentionCount;
             unreadStates.set(cid, {
-                ...prev, acked, mentionCount, hasUnread: pending || mentionCount > 0,
-                unreadCount: pending ? prev.unreadCount : mentionCount,
+                ...prev, messages, acked, mentionCount, hasUnread: pending || mentionCount > 0,
+                unreadCount: Math.max(unreadCount, mentionCount),
             });
             persistUnreadFallbacks();
         },

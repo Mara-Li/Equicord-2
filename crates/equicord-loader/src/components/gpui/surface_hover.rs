@@ -22,6 +22,41 @@ pub(super) struct PointerHits {
 
 impl PointerHits {
     pub(super) fn locate_native(image: &Image, resolver: usize) -> Option<Self> {
+        image
+            .cached_locate(
+                "gpui::surface_pointer_hits",
+                |p: &PointerHits, w| {
+                    w.proof_code(resolver);
+                    w.usize(p.storage);
+                    w.usize(p.capacity);
+                    w.usize(p.hoverable);
+                    w.usize(p.capture_tag);
+                    w.usize(p.capture_id);
+                    w.usize(match p.capture {
+                        CaptureTag::One => 0,
+                        CaptureTag::Nonzero => 1,
+                    });
+                },
+                |r| {
+                    Some(PointerHits {
+                        storage: r.usize()?,
+                        capacity: r.usize()?,
+                        hoverable: r.usize()?,
+                        capture_tag: r.usize()?,
+                        capture_id: r.usize()?,
+                        capture: match r.usize()? {
+                            0 => CaptureTag::One,
+                            1 => CaptureTag::Nonzero,
+                            _ => return None,
+                        },
+                    })
+                },
+                || Self::locate_native_uncached(image, resolver).ok_or_else(|| "missing".to_owned()),
+            )
+            .ok()
+    }
+
+    fn locate_native_uncached(image: &Image, resolver: usize) -> Option<Self> {
         let (start, end) = image
             .function_bounds(resolver)
             .filter(|&(start, _)| start == resolver)?;

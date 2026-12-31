@@ -97,9 +97,12 @@ let request = 0;
 
 function audioFiles(message: Record<string, any> | undefined) {
     const files: Record<string, any>[] = Array.isArray(message?.attachments) ? message.attachments : [];
-    return files.filter(file => file?.id && /^https:\/\//i.test(file.url) && (
-        /^audio\//i.test(file.content_type) || /\.(mp3|wav|ogg|m4a|flac|opus)$/i.test(file.filename)
-    ));
+    return files.filter(file => {
+        if (!file?.id || typeof file.url !== "string") return false;
+        const url = URL.parse(file.url);
+        if (url?.protocol !== "https:" || (url.hostname !== "cdn.discordapp.com" && url.hostname !== "media.discordapp.net")) return false;
+        return /^audio\//i.test(file.content_type) || /\.(mp3|wav|ogg|m4a|flac|opus)$/i.test(file.filename);
+    });
 }
 
 function trace(samples: number[], spectrum: boolean): Equicord.UiNode {

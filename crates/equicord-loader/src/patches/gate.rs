@@ -27,6 +27,15 @@ fn access_gate(image: &Image) -> String {
 }
 
 fn access(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "gate::access",
+        |&target, w| w.code(target),
+        |r| r.code(),
+        || access_uncached(image),
+    )
+}
+
+fn access_uncached(image: &Image) -> Result<usize, String> {
     let blocked: BTreeSet<_> = [&b"desktop_access_gate_blocked"[..], b"access gate shown"]
         .into_iter()
         .flat_map(|text| image.find(text))

@@ -37,6 +37,18 @@ fn called(image: &Image, target: Target) -> Option<usize> {
 }
 
 pub(crate) fn locate(image: &Image) -> Result<(usize, usize), String> {
+    image.cached_locate(
+        "settings::footer",
+        |&(site, callee): &(usize, usize), w| {
+            w.code(site);
+            w.code(callee);
+        },
+        |r| Some((r.code()?, r.code()?)),
+        || locate_uncached(image),
+    )
+}
+
+fn locate_uncached(image: &Image) -> Result<(usize, usize), String> {
     let copy_fns = crate::patches::locate::functions_referencing(image, b"settings-footer-version-copy");
     let privacy_fns = crate::patches::locate::functions_referencing(image, b"settings-footer-privacy");
     let footer =

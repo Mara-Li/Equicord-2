@@ -62,6 +62,7 @@ pub(crate) enum TypingSegment {
     },
     Text {
         text: String,
+        user_id: Option<u64>,
         bold: bool,
         color: Option<[f32; 4]>,
     },
@@ -125,6 +126,7 @@ pub(crate) fn build_segments(native_runs: &[(String, bool)], state: &TypingState
             if index > 0 {
                 out.push(TypingSegment::Text {
                     text: ", ".to_owned(),
+                    user_id: None,
                     bold: false,
                     color: None,
                 });
@@ -142,12 +144,14 @@ pub(crate) fn build_segments(native_runs: &[(String, bool)], state: &TypingState
                 .flatten();
             out.push(TypingSegment::Text {
                 text: user.name.clone(),
+                user_id: Some(user.id),
                 bold: true,
                 color,
             });
         }
         out.push(TypingSegment::Text {
-            text: format!(" and {} others are typing...", state.users.len() - 2),
+            text: format!(", and {} others are typing...", state.users.len() - 2),
+            user_id: None,
             bold: false,
             color: None,
         });
@@ -162,6 +166,7 @@ pub(crate) fn build_segments(native_runs: &[(String, bool)], state: &TypingState
         if !*bold {
             out.push(TypingSegment::Text {
                 text: text.clone(),
+                user_id: None,
                 bold: false,
                 color: None,
             });
@@ -187,6 +192,7 @@ pub(crate) fn build_segments(native_runs: &[(String, bool)], state: &TypingState
         let Some((idx, user)) = matched else {
             out.push(TypingSegment::Text {
                 text: text.clone(),
+                user_id: None,
                 bold: true,
                 color: None,
             });
@@ -206,11 +212,19 @@ pub(crate) fn build_segments(native_runs: &[(String, bool)], state: &TypingState
             .flatten();
         out.push(TypingSegment::Text {
             text: text.clone(),
+            user_id: (user.name == *text).then_some(user.id),
             bold: true,
             color,
         });
     }
     out
+}
+
+fn profile_link(g: &Gpui, node: Div, user: u64) -> Div {
+    let node = g.style(node, |style| style.put(style.layout.mouse_cursor, 5u8));
+    g.attach_left_click_ids(node, [user, 0], |[id, _], _| {
+        let _ = crate::plugins::natives::call("openUserProfile", &serde_json::json!([id.to_string()]));
+    })
 }
 
 pub(crate) fn render(g: &Gpui, segments: &[TypingSegment]) -> Div {
@@ -251,12 +265,25 @@ pub(crate) fn render(g: &Gpui, segments: &[TypingSegment]) -> Div {
                     }
                     style.put(style.layout.align_items, 4u8);
                 });
-                row = g.child(row, g.child(wrap, avatar));
+                row = g.child(row, profile_link(g, g.child(wrap, avatar), *user_id));
             }
-            TypingSegment::Text { text, bold, color } => {
+            TypingSegment::Text {
+                text,
+                user_id,
+                bold,
+                color,
+            } => {
                 let weight = if *bold { 600.0 } else { 400.0 };
                 let color = color.unwrap_or(if *bold { BRIGHT } else { MUTED });
-                row = g.child(row, g.text(text, 12.0, weight, color));
+                let label = g.text(text, 12.0, weight, color);
+                row = g.child(
+                    row,
+                    if let Some(id) = user_id {
+                        profile_link(g, label, *id)
+                    } else {
+                        label
+                    },
+                );
             }
         }
     }
@@ -298,7 +325,7 @@ unsafe fn intercept(slot: usize, runs_ptr: *const u8, runs_len: usize, theme: us
             return None;
         }
         let state = STATE.lock().ok()?.clone();
-        if state.users.is_empty() || (!state.show_avatars && !state.show_role_colors && !state.alternative_formatting) {
+        if state.users.is_empty() {
             return None;
         }
         // SAFETY: `runs_ptr` and `runs_len` describe Phoenix's live typing runs slice.
@@ -471,12 +498,13 @@ mod tests {
         ));
         assert!(matches!(
             &segments[1],
-            TypingSegment::Text { text, bold: true, color: Some(_) } if text == "thororen"
+            TypingSegment::Text { text, user_id: Some(848339671629299742), bold: true, color: Some(_) } if text == "thororen"
         ));
         assert_eq!(
             segments[2],
             TypingSegment::Text {
                 text: " is venting...".to_owned(),
+                user_id: None,
                 bold: false,
                 color: None,
             }
@@ -509,7 +537,9 @@ mod tests {
                 TypingSegment::Avatar { .. } => None,
             })
             .collect();
-        assert_eq!(text, "A, B and 2 others are typing...");
+        assert_eq!(text, "A, B, and 2 others are typing...");
+        assert!(matches!(segments[1], TypingSegment::Text { user_id: Some(1), .. }));
+        assert!(matches!(segments[4], TypingSegment::Text { user_id: Some(2), .. }));
         assert_eq!(
             segments
                 .iter()

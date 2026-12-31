@@ -63,17 +63,40 @@ pub fn set(args: &Value) -> Result<Value, String> {
         gateway::before(owner, "equicord:out:PRESENCE_UPDATE", outgoing);
         gateway::before(owner, "equicord:out:IDENTIFY", outgoing);
     });
+    Ok(Value::Bool(crate::bridge::queue_local_activity(
+        id.to_owned(),
+        activity.clone(),
+    )))
+}
+
+pub(crate) fn contains(args: &Value) -> Result<Value, String> {
+    let local = ACTIVITIES.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(Value::Bool(local.iter().any(|(_, activity)| activity == &args[0])))
+}
+
+pub(crate) fn update(id: String, mut activity: Value, patch: impl FnOnce(String) -> Verdict) {
+    if !activity.is_null() {
+        match patch(activity.to_string()) {
+            Verdict::Pass => {}
+            Verdict::Drop => return,
+            Verdict::Replace(data) => {
+                if let Ok(next @ Value::Object(_)) = serde_json::from_str(&data) {
+                    activity = next;
+                }
+            }
+        }
+    }
     {
         let mut local = ACTIVITIES.lock().unwrap_or_else(|e| e.into_inner());
-        let at = local.iter().position(|(key, _)| key == id);
+        let at = local.iter().position(|(key, _)| key == &id);
         match at {
             Some(at) if activity.is_null() => {
                 local.remove(at);
             }
-            Some(at) if local[at].1 == *activity => return Ok(Value::Bool(true)),
-            Some(at) => local[at].1 = activity.clone(),
-            None if activity.is_null() => return Ok(Value::Bool(true)),
-            None => local.push((id.to_owned(), activity.clone())),
+            Some(at) if local[at].1 == activity => return,
+            Some(at) => local[at].1 = activity,
+            None if activity.is_null() => return,
+            None => local.push((id, activity)),
         }
     }
     let base = PHOENIX_PRESENCE.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -85,8 +108,9 @@ pub fn set(args: &Value) -> Result<Value, String> {
         seed
     });
     merge(&mut presence);
-    gateway::enqueue_send(3, &Value::Object(presence))?;
-    Ok(Value::Bool(true))
+    if let Err(error) = gateway::enqueue_send(3, &Value::Object(presence)) {
+        crate::log(&format!("Could not queue the activity update. {error}"));
+    }
 }
 
 #[cfg(test)]
@@ -96,6 +120,9 @@ mod tests {
 
     #[test]
     fn adds_local_activities_to_phoenix_ones_once() {
+        let _lock = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let ours = json!({ "name": "Gensokyo Radio", "type": 2, "application_id": "1" });
         *ACTIVITIES.lock().unwrap() = vec![("RichPresence_GR".to_owned(), ours.clone())];
         let game = json!({ "name": "Game", "type": 0 });

@@ -46,7 +46,7 @@ function userAvatar(userId: string, user: Record<string, any>): string {
         : /^\d+$/.test(userId)
             ? Number((BigInt(userId) >> 22n) % 6n)
             : 0;
-    return `${CDN}/embed/avatars/${index}.png`;
+    return `${CDN}/embed/avatars/${index}.png?size=${settings.store.imgSize}`;
 }
 
 function showAsset(title: string, url?: string) {
@@ -54,9 +54,17 @@ function showAsset(title: string, url?: string) {
         showToast?.(`${title} is unavailable.`, "info");
         return;
     }
+    const banner = title.endsWith("Banner");
     openModal({
         size: "xl",
-        body: { type: "image", src: url, width: 720, height: title.endsWith("Banner") ? 288 : 720 },
+        body: {
+            type: "image",
+            src: url,
+            animated: url.includes("&animated=true"),
+            width: banner ? 720 : 512,
+            height: banner ? 288 : 512,
+            radius: 0,
+        },
         footer: [{ label: "Open in Browser", variant: "secondary", action: "open" }],
         onAction: action => action === "open" && openExternal?.(url.replace(/(?<=[?&]size=)\d+/, "4096")),
     });

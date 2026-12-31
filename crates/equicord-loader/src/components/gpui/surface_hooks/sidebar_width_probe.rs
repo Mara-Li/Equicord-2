@@ -730,13 +730,25 @@ fn collapse_timing(collapsed: bool) -> Timing {
     }
 }
 
+pub(crate) fn current_draw_view() -> u64 {
+    DRAW.get().map_or(0, |frame| {
+        super::Gpui::rendered_view_id(frame.window as *mut std::ffi::c_void)
+    })
+}
+
+pub(crate) fn animation_frame() -> Option<Instant> {
+    let frame = DRAW.get().filter(|frame| frame.animate)?;
+    schedule_motion_frame(true);
+    Some(frame.time)
+}
+
 pub(in crate::components::gpui) fn schedule_motion_frame(running: bool) {
     let Some(mut frame) = DRAW.get().filter(|_| running) else {
         return;
     };
     // A native frame request invalidates the current rendered view. A different
     // view in the same Window can be animating and needs its own request.
-    let view = super::Gpui::rendered_view_id(frame.window as *mut std::ffi::c_void);
+    let view = current_draw_view();
     if frame.scheduled_views.contains(&Some(view)) {
         return;
     }

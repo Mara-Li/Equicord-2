@@ -119,6 +119,35 @@ pub(super) struct Layout {
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 impl Layout {
     pub(super) fn resolve(image: &Image) -> Result<Self, &'static str> {
+        image
+            .cached_locate(
+                "gpui::surface_native_hits",
+                |l: &Layout, w| {
+                    w.usize(l.records.storage);
+                    w.usize(l.records.stride);
+                    w.code(l.records.lookup);
+                    w.usize(l.records.rendered);
+                    w.code(l.records.reuse_prepaint);
+                    w.usize(l.tag);
+                },
+                |r| {
+                    Some(Layout {
+                        records: Records {
+                            storage: r.usize()?,
+                            stride: r.usize()?,
+                            lookup: r.code()?,
+                            rendered: r.usize()?,
+                            reuse_prepaint: r.code()?,
+                        },
+                        tag: r.usize()?,
+                    })
+                },
+                || Self::resolve_uncached(image).map_err(str::to_owned),
+            )
+            .map_err(|_| "GPUI Div hitbox discriminator unavailable")
+    }
+
+    fn resolve_uncached(image: &Image) -> Result<Self, &'static str> {
         let records = Records::resolve(image)?;
         let tags: BTreeSet<_> = cached_div_functions(image)
             .into_iter()

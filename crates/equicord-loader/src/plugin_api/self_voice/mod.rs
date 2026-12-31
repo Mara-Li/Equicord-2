@@ -12,6 +12,9 @@ use crate::utils::flow::{self, Holder, Value as Held};
 use crate::utils::image::{Image, SMALL_CALLEE_MAX_BYTES, Slots};
 use crate::utils::ops::{Mem, Op, Operand, Reg, Target};
 
+mod disconnect;
+mod stream;
+
 // The source Phoenix's own ToggleMute and ToggleDeafen keybinds pass. It skips the button telemetry.
 const KEYBIND: u8 = 1;
 const KNOWN: u8 = 1;
@@ -23,6 +26,8 @@ static STATE: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Voice {
+    disconnect: Option<disconnect::Disconnect>,
+    stop_stream: Option<usize>,
     toggle_mute: usize,
     toggle_deafen: usize,
     global: usize,
@@ -223,6 +228,8 @@ pub fn locate(image: &Image) -> Result<Voice, String> {
         }
     }
     Ok(Voice {
+        disconnect: disconnect::locate(image, snapshot),
+        stop_stream: stream::locate(image, client, offset_returned),
         toggle_mute,
         toggle_deafen,
         global,
@@ -241,9 +248,12 @@ fn read(voice: &Voice, app: *mut c_void) -> u8 {
         if found.is_null() {
             return 0;
         }
-        let state = *(found.byte_add(voice.client) as *const *const u8);
+        let client = found.byte_add(voice.client);
+        let state = *(client as *const *const u8);
         let mute = if *state.add(voice.mute) != 0 { MUTE } else { 0 };
         let deaf = if *state.add(voice.deaf) != 0 { DEAF } else { 0 };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        crate::patches::vc_panel_settings::sync_levels(client, app);
         KNOWN | mute | deaf
     }
 }
@@ -289,6 +299,29 @@ pub fn install(image: &Image) -> String {
     natives::register("toggleSelfDeaf", |_| {
         Ok(Value::Bool(toggle(|voice| voice.toggle_deafen)))
     });
+    natives::register("disconnectVoice", |_| {
+        let Some(
+            voice @ Voice {
+                disconnect: Some(disconnect),
+                ..
+            },
+        ) = VOICE.get()
+        else {
+            return Ok(Value::Bool(false));
+        };
+        Ok(Value::Bool(notifications::run_on_app(move |app| {
+            disconnect.run(voice, app)
+        })))
+    });
+    natives::register("stopStream", |args| {
+        let channel = args[0].as_str().ok_or("Expected a voice channel")?.to_owned();
+        let Some(voice) = VOICE.get().filter(|v| v.stop_stream.is_some()) else {
+            return Ok(Value::Bool(false));
+        };
+        Ok(Value::Bool(notifications::run_on_app(move |app| {
+            stream::stop(voice, app, &channel);
+        })))
+    });
     format!(
         "self voice: toggles at {:#x} and {:#x}",
         voice.toggle_mute - image.base,
@@ -309,6 +342,10 @@ mod tests {
             };
             let voice = locate(&image).unwrap_or_else(|error| panic!("{variable}: {error}"));
             let mut pins = Pins::open(&image, "self_voice");
+            pins.address("stop_stream", voice.stop_stream.expect("stop stream"));
+            let disconnect = voice.disconnect.expect("voice disconnect");
+            pins.address("disconnect", disconnect.leave);
+            pins.address("drop_disconnect_result", disconnect.drop_result);
             pins.pin("toggle_mute", Some(Address(voice.toggle_mute - image.base)));
             pins.pin("toggle_deafen", Some(Address(voice.toggle_deafen - image.base)));
             pins.pin("global", Some(Address(voice.global - image.base)));

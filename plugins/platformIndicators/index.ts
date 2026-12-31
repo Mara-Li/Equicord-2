@@ -1,7 +1,7 @@
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { refreshMessageDecorations } from "@api/MessageDecorations";
-import { definePluginSettings } from "@api/Settings";
-import { PresenceStore, UserStore } from "@api/Stores";
+import { definePluginSettings, migratePluginSetting } from "@api/Settings";
+import { PresenceStore, SessionsStore, UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
 import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
@@ -50,6 +50,7 @@ const STATUS_PRIORITY: Record<string, number> = {
 };
 
 let removeStyle: (() => void) | undefined;
+let sessionUserId: string | undefined;
 
 const platforms = new Map<string, Record<string, string>>(); // userId -> { desktop: "online", ... }
 
@@ -83,6 +84,7 @@ function platformIndicator(user: any, small: boolean): Equicord.UiNode | null {
     return children.length ? { type: "row", gap: 2, align: "center", children } : null;
 }
 
+migratePluginSetting("PlatformIndicators", "profiles", "badges");
 const settings = definePluginSettings({
     list: {
         type: OptionType.BOOLEAN,
@@ -143,6 +145,7 @@ function recordClientStatus(userId: unknown, cs: Record<string, unknown> | undef
 function recordOwnSessions(sessions: unknown, selfId?: string): void {
     const uid = selfId ?? UserStore.getCurrentUser()?.id;
     if (typeof uid !== "string" || !Array.isArray(sessions)) return;
+    sessionUserId = uid;
     const sorted = [...sessions].sort((a: any, b: any) => {
         const pa = STATUS_PRIORITY[String(a?.status ?? "")] ?? 0;
         const pb = STATUS_PRIORITY[String(b?.status ?? "")] ?? 0;
@@ -186,7 +189,8 @@ interface PresenceBatch {
 }
 
 function recordPresence(p?: Presence, fallbackId?: string): void {
-    recordClientStatus(p?.user?.id ?? p?.user_id ?? fallbackId, p?.status === "offline" ? {} : p?.client_status);
+    const id = p?.user?.id ?? p?.user_id ?? fallbackId;
+    if (id !== sessionUserId) recordClientStatus(id, p?.status === "offline" ? {} : p?.client_status);
 }
 
 function recordPresences(presences?: Presence[]): void {
@@ -214,12 +218,14 @@ definePlugin({
     settings,
 
     start() {
+        recordOwnSessions(SessionsStore.getSessionPlatforms());
         removeStyle = registerStyle(STYLE_ID, STYLE_CSS);
     },
 
     stop() {
         removeStyle?.();
         removeStyle = undefined;
+        sessionUserId = undefined;
         platforms.clear();
     },
 
@@ -243,6 +249,7 @@ definePlugin({
 
     gateway: {
         READY(data: PresenceBatch) {
+            sessionUserId = undefined;
             platforms.clear();
             recordBatch(data);
         },

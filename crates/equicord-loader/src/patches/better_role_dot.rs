@@ -14,14 +14,12 @@ use crate::utils::image::{Callees, Image};
 use crate::utils::ops::{Cond, Op};
 
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
-static MEMBER: AtomicUsize = AtomicUsize::new(0);
+static MEMBER: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static STYLES: OnceLock<Mutex<Patched>> = OnceLock::new();
 const ENABLED: &str = "plugins.BetterRoleDot.enabled";
 const BOTH: &str = "plugins.BetterRoleDot.bothStyles";
 
-#[cfg(target_arch = "x86_64")]
-fn member_dot_builder(image: &Image, push: usize) -> Result<usize, String> {
+fn member_dot_builders(image: &Image, push: usize) -> Result<Vec<usize>, String> {
     use crate::utils::image::Slots;
     use crate::utils::ops::Target;
     let mut parents = std::collections::BTreeSet::new();
@@ -34,6 +32,7 @@ fn member_dot_builder(image: &Image, push: usize) -> Result<usize, String> {
         }
     }
     let mut candidates = std::collections::BTreeMap::new();
+    let mut draw = None;
     for parent in parents {
         let Some((start, end)) = image.function_bounds(parent) else {
             continue;
@@ -53,36 +52,51 @@ fn member_dot_builder(image: &Image, push: usize) -> Result<usize, String> {
                     offset: 48,
                 } = state.argument(0)
                 {
-                    color = match target {
+                    let builder = match target {
                         Target::Direct(at) => Some(at),
                         Target::Slot(slot) => image.slot(slot, Slots::InCode),
                         _ => None,
                     };
+                    color = builder.map(|at| (at, state.argument(3), state.argument(4)));
                 }
             }
             ControlFlow::Continue(())
         });
-        if role && let Some(target) = color {
+        if role && let Some((target, renderer, context)) = color {
+            if image.arm64 {
+                let Value::Address(renderer) = renderer else {
+                    return Err("missing member dot renderer".into());
+                };
+                if context != Value::Argument(3)
+                    || image.function_start(renderer) != Some(renderer)
+                    || draw.replace(renderer).is_some_and(|previous| previous != renderer)
+                    || image.only_caller(target).and_then(|site| image.function_start(site)) != Some(parent)
+                {
+                    return Err("unexpected member dot caller".into());
+                }
+            }
             *candidates.entry(target).or_insert(0) += 1;
         }
     }
-    let [(target, count)] = candidates.into_iter().collect::<Vec<_>>()[..] else {
-        return Err("member dot builder not unique".into());
-    };
-    if count < 2 || !image.callees(target, Callees::CODE_CALLS).contains(&push) {
-        return Err(format!("unexpected member dot builder ({count} callers)"));
+    let expected = if image.arm64 { 2 } else { 1 };
+    if candidates.len() != expected || candidates.values().sum::<usize>() < 2 {
+        return Err(format!(
+            "expected {expected} member dot builders, found {}",
+            candidates.len()
+        ));
     }
-    arguments::forwards(
-        image,
-        target,
-        if matches!(arguments::abi(image), Ok(arguments::Abi::Win64)) {
-            6
-        } else {
-            5
-        },
-    )
-    .map_err(|err| err.describe("member role dot"))?;
-    Ok(target)
+    let slots = if matches!(arguments::abi(image), Ok(arguments::Abi::Win64)) {
+        6
+    } else {
+        5
+    };
+    for &target in candidates.keys() {
+        if !image.callees(target, Callees::CODE_CALLS).contains(&push) {
+            return Err("member dot builder does not push elements".into());
+        }
+        arguments::forwards(image, target, slots).map_err(|err| err.describe("member role dot"))?;
+    }
+    Ok(candidates.into_keys().collect())
 }
 
 fn styles(image: &Image, row: usize) -> Result<Patched, String> {
@@ -244,8 +258,7 @@ fn locate(image: &Image, pill: usize) -> Result<usize, String> {
     Ok(dot)
 }
 
-#[cfg(target_arch = "x86_64")]
-extern "C-unwind" fn member_dot(
+extern "C-unwind" fn member_dot<const I: usize>(
     color: *const [f32; 4],
     stops: usize,
     count: usize,
@@ -255,7 +268,7 @@ extern "C-unwind" fn member_dot(
 ) -> usize {
     // SAFETY: both role renderers pass their borrowed HSLA to this six-argument element builder.
     let original: extern "C-unwind" fn(*const [f32; 4], usize, usize, f32, usize, usize) -> usize =
-        unsafe { std::mem::transmute(MEMBER.load(Ordering::Acquire)) };
+        unsafe { std::mem::transmute(MEMBER[I].load(Ordering::Acquire)) };
     let mut dot = original(color, stops, count, size, draw, context);
     if dot == 0 || color.is_null() || !settings_model::get_or(ENABLED, false) {
         return dot;
@@ -298,11 +311,19 @@ extern "C-unwind" fn profile_dot(node: usize, gradient: usize, role: *const u64)
 }
 
 pub(super) fn install(image: &Image, pill: usize, row: usize) -> Result<Hook, String> {
-    #[cfg(target_arch = "x86_64")]
     if let Some(native) = super::better_activities::native()
-        && let Err(err) = member_dot_builder(image, native.push_element).and_then(|target| {
-            // SAFETY: member_dot_builder checks the color argument, forwarded slots and native element composition.
-            unsafe { Hook::install(target, member_dot as *const () as usize, &MEMBER) }
+        && let Err(err) = member_dot_builders(image, native.push_element).and_then(|targets| {
+            let detours = [
+                member_dot::<0> as *const () as usize,
+                member_dot::<1> as *const () as usize,
+            ];
+            let hooks: Vec<_> = targets
+                .into_iter()
+                .enumerate()
+                .map(|(i, target)| (target, detours[i], &MEMBER[i]))
+                .collect();
+            // SAFETY: member_dot_builders checks the color argument, forwarded slots and native element composition.
+            unsafe { Hook::install_all(&hooks) }.map_err(|(_, err)| err)
         })
     {
         crate::log(&format!("BetterRoleDot: {err}"));
@@ -335,13 +356,17 @@ mod tests {
             };
             let row = *functions_referencing(&image, b"member-group-host").first().unwrap();
             let mut pins = Pins::open(&image, "better_role_dot");
-            #[cfg(target_arch = "x86_64")]
-            if !image.arm64 {
-                let native = crate::patches::better_activities::locate(&image).unwrap();
-                pins.address(
-                    "member_dot",
-                    member_dot_builder(&image, native[0].push_element).unwrap(),
-                );
+            let native = crate::patches::better_activities::locate(&image).unwrap();
+            let members = member_dot_builders(&image, native[0].push_element).unwrap();
+            assert_eq!(members.len(), if image.arm64 { 2 } else { 1 });
+            assert!(member_dot_builders(&image, row).is_err());
+            for (i, &target) in members.iter().enumerate() {
+                let key = if image.arm64 {
+                    format!("member_dot.{i}")
+                } else {
+                    "member_dot".into()
+                };
+                pins.address(&key, target);
             }
             let patch = styles(&image, row).unwrap_or_else(|err| panic!("{variable}: {err}"));
             for (site, key) in patch.sites.iter().zip(["name_style", "dot_style"]) {

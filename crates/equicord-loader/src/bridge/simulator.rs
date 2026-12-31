@@ -336,6 +336,20 @@ impl PhoenixMirror {
         });
         if let Some(ref_id) = reply_to {
             body["message_reference"] = json!({ "channel_id": channel_id, "message_id": ref_id });
+            if let Some(message) = self
+                .client_messages
+                .get(channel_id)
+                .and_then(|messages| messages.iter().find(|message| message["id"] == ref_id))
+            {
+                let reply = json!({
+                    "channelId": channel_id, "messageId": ref_id, "authorId": message["author"]["id"],
+                    "shiftKey": false, "showMentionToggle": true
+                });
+                if let Some(Verdict::Replace(out)) = gateway::local("equicord:pending-reply", reply.to_string()) {
+                    body["allowed_mentions"] =
+                        json!({"replied_user": serde_json::from_str::<Value>(&out).unwrap()["shouldMention"]});
+                }
+            }
         }
 
         let url = format!("/channels/{channel_id}/messages");
@@ -671,13 +685,27 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
         "MESSAGE_CREATE",
         json!({ "id": "dm_2", "channel_id": "5001", "author": { "id": "200", "username": "Alice" }, "content": "ping 2", "flags": 0 }),
     );
-    assert_eq!(dm2.data()["flags"], 4096);
+    assert_eq!(dm2.data()["flags"], 0);
+    let Some(Verdict::Replace(sound)) = gateway::local(
+        "equicord:notification-sound",
+        json!({"channelId":"5001","messageId":"dm_2"}).to_string(),
+    ) else {
+        panic!("missing sound verdict");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&sound).unwrap(), json!({"play":false}));
     mirror.ack_message("5001", "dm_2");
     let dm3 = mirror.dispatch(
         "MESSAGE_CREATE",
         json!({ "id": "dm_3", "channel_id": "5001", "author": { "id": "200", "username": "Alice" }, "content": "ping 3", "flags": 0 }),
     );
     assert_eq!(dm3.data()["flags"], 0);
+    assert!(matches!(
+        gateway::local(
+            "equicord:notification-sound",
+            json!({"channelId":"5001","messageId":"dm_3"}).to_string(),
+        ),
+        Some(Verdict::Pass)
+    ));
 
     // 4. Outgoing 3-stage Phoenix send pipeline with multiple plugins composing simultaneously!
     let sent = mirror

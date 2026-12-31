@@ -84,6 +84,11 @@ function getToken(): string {
     return Storage.get<string>(TOKEN_KEY, "");
 }
 
+function badgeLink(badge?: ReviewBadge) {
+    const url = badge?.redirectURL;
+    return url && /^https?:\/\//i.test(url) && URL.canParse(url) ? url : undefined;
+}
+
 function formatReviewDate(tsSec: number): string {
     const d = new Date(tsSec * 1000);
     if (Number.isNaN(d.getTime())) return "";
@@ -400,6 +405,7 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
     let modal: Equicord.CustomModalHandle | undefined;
     let data: Awaited<ReturnType<typeof fetchReviews>>;
     let nextOffset = REVIEWS_PER_PAGE;
+    const expanded = new Set<number>();
     let pending: { review: Review; action: string } | undefined;
 
     function actions(review: Review) {
@@ -422,11 +428,18 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
             const system = review.type === ReviewType.System;
             const name = sender?.username || "Anonymous";
             const own = !system && viewer && sender?.discordID === viewer;
-            const meta: Equicord.UiNode[] = [{ type: "text", text: name, size: 12, color: "muted" }];
+            const meta: Equicord.UiNode[] = [{
+                type: "row", action: !system && sender?.discordID ? `profile:${review.id}` : undefined,
+                children: [{ type: "text", text: name, size: 12, color: "muted" }],
+            }];
             if (system) meta.push({ type: "badge", text: "SYSTEM", color: "#ffffff", bg: "brand" });
-            for (const badge of sender?.badges?.slice(0, 3) ?? []) {
-                if (badge.icon?.startsWith("https://")) meta.push({ type: "image", src: badge.icon, size: 16, radius: 0 });
-                else if (badge.name) meta.push({ type: "text", text: badge.name, size: 12, color: "muted" });
+            for (const [index, badge] of (sender?.badges ?? []).entries()) {
+                const icon: Equicord.UiNode = badge.icon?.startsWith("https://")
+                    ? { type: "image", src: badge.icon, size: 22, radius: 0, tooltip: badge.name }
+                    : { type: "text", text: badge.name || badge.description || "", size: 12, color: "muted" };
+                if (badgeLink(badge)) {
+                    meta.push({ type: "row", action: `badge:${review.id}:${index}`, children: [icon] });
+                } else meta.push(icon);
             }
             if (!system && !settings.store.hideTimestamps && review.timestamp) {
                 meta.push({ type: "text", text: formatReviewDate(review.timestamp), size: 12, color: "muted" });
@@ -443,6 +456,7 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                     { type: "button", id: "confirm", action: "confirm", label: pending.action, size: "small", variant: "danger" },
                 );
             }
+            const collapsed = review.comment?.length > 200 && !expanded.has(review.id);
             const children: Equicord.UiNode[] = [
                 {
                     type: "avatar", userId: sender?.discordID, src: sender?.profilePhoto, size: 36,
@@ -451,8 +465,12 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 {
                     type: "stack", gap: 0, flexGrow: 1, minWidth: 0,
                     children: [
-                        { type: "row", gap: 4, align: "center", wrap: true, children: meta, action: !system && sender?.discordID ? `profile:${review.id}` : undefined },
-                        { type: "text", text: review.comment || "", size: 13 },
+                        { type: "row", gap: 4, align: "center", wrap: true, children: meta },
+                        { type: "text", text: collapsed ? review.comment.slice(0, 200) + "..." : review.comment || "", size: 13 },
+                        ...(collapsed ? [{
+                            type: "row" as const, action: `expand:${review.id}`,
+                            children: [{ type: "text" as const, text: "Read more", color: "link", size: 13 }],
+                        }] : []),
                         ...(controls.length ? [{ type: "row" as const, gap: 4, paddingY: 4, wrap: true, children: controls }] : []),
                     ],
                 },
@@ -563,8 +581,24 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 data = await fetchReviews(targetId, { limit: REVIEWS_PER_PAGE, fetchVotes: true });
                 nextOffset = REVIEWS_PER_PAGE;
             } else {
-                const [direction, id] = action.split(":");
+                const [direction, id, index] = action.split(":");
                 const review = data.reviews.find(r => r.id === Number(id));
+                if (direction === "expand" && review) {
+                    expanded.add(review.id);
+                    render();
+                    return;
+                }
+                if (direction === "badge") {
+                    const url = badgeLink(review?.sender?.badges?.[Number(index)]);
+                    if (!url) return;
+                    confirmAction({
+                        title: "Open external link?",
+                        body: url,
+                        confirmText: "Open Link",
+                        onConfirm: () => openExternal?.(url),
+                    });
+                    return;
+                }
                 if (!review || review.type === ReviewType.System) return;
                 const author = review.sender?.discordID;
                 if (direction === "profile" && author) {

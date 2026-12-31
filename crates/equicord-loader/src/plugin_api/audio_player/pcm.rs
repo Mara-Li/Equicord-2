@@ -83,24 +83,36 @@ impl Drop for Mix {
 }
 
 impl Mix {
-    pub(super) fn open(audio: &str) -> Result<(super::os::Player, Option<Self>), String> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let Some(spec) = audio.strip_prefix("pcm:") else {
+    pub(super) fn open(audio: &str, preview: Option<String>) -> Result<(super::os::Player, Option<Self>), String> {
+        let bytes = if let Some(encoded) = preview {
+            crate::bridge::b64_decode(&encoded)
+        } else if let Some(spec) = audio.strip_prefix("pcm:") {
+            render(&serde_json::from_str(spec).map_err(|err| err.to_string())?)?
+        } else {
             return super::os::Player::open(&super::fetch(audio)?).map(|player| (player, None));
         };
-        let wav = render(&serde_json::from_str(spec).map_err(|err| err.to_string())?)?;
-        let folder = crate::home().join("cache/audio");
-        std::fs::create_dir_all(&folder).map_err(|err| err.to_string())?;
-        let path = folder.join(format!(
-            "mix-{}-{}.wav",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = std::fs::File::create_new(&path).map_err(|err| err.to_string())?;
-        let mix = Self(path);
-        file.write_all(&wav).map_err(|err| err.to_string())?;
-        drop(file);
+        let mix = Self::stage(&bytes).map_err(|err| err.to_string())?;
         super::os::Player::open(&mix.0).map(|player| (player, Some(mix)))
+    }
+
+    fn stage(bytes: &[u8]) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let folder = crate::home().join("cache/audio");
+        std::fs::create_dir_all(&folder)?;
+        let path = folder.join(format!(
+            "mix-{}-{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            super::audio_extension(bytes)
+        ));
+        let mut options = std::fs::File::options();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path)?;
+        let mix = Self(path);
+        file.write_all(bytes)?;
+        Ok(mix)
     }
 }
 
@@ -236,7 +248,18 @@ mod tests {
     const CLIP: &[u8] = b"RIFF,\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\x80\xbb\0\0\x01\0\x08\0data\x08\0\0\0\x80\x81\x82\x83\x84\x85\x86\x87";
 
     #[test]
+    fn audio_previews_remove_the_local_copy_on_drop() {
+        let mix = Mix::stage(b"OggS test audio").unwrap();
+        let path = mix.0.clone();
+        assert_eq!(path.extension().unwrap(), "ogg");
+        assert_eq!(std::fs::read(&path).unwrap(), b"OggS test audio");
+        drop(mix);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn later_clips_overwrite_their_slot_at_the_requested_pitch() {
+        let _home = crate::api::settings_model::tests::Home::new("pcm");
         let bytes: String = CLIP.iter().map(|byte| format!("%{byte:02x}")).collect();
         let audio = format!("data:audio/wav,{bytes}");
         let wav = render(&json!({

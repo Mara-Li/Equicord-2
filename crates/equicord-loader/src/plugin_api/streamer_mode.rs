@@ -73,6 +73,27 @@ fn common_callees(image: &Image, functions: &BTreeSet<usize>) -> BTreeSet<usize>
 }
 
 fn locate(image: &Image) -> Result<Found, String> {
+    image.cached_locate(
+        "streamer_mode",
+        |f: &Found, w| {
+            w.addr(f.key);
+            w.code(f.get);
+            w.code(f.set);
+            w.code(f.changed);
+        },
+        |r| {
+            Some(Found {
+                key: r.addr()?,
+                get: r.code()?,
+                set: r.code()?,
+                changed: r.code()?,
+            })
+        },
+        || locate_uncached(image),
+    )
+}
+
+fn locate_uncached(image: &Image) -> Result<Found, String> {
     let type_users = functions_referencing(image, b"discord_desktop_app_api::platform::prefs::StreamerMode");
     let (to_json, setters, common, changed) = choose(
         functions_referencing(image, b"StreamerModeSettings"),

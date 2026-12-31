@@ -1,4 +1,4 @@
-import { addContextMenuItem } from "@api/ContextMenu";
+import { addContextMenuItem, openContextMenu } from "@api/ContextMenu";
 import { refreshMessageDecorations } from "@api/MessageDecorations";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
@@ -135,8 +135,10 @@ definePlugin({
                 label: "Hide Role in Chat",
                 render({ roleId }) {
                     if (!roleId) return null;
+                    const hidden = getHiddenRoleIds().includes(roleId);
                     return {
-                        label: getHiddenRoleIds().includes(roleId) ? "Show Role in Chat" : "Hide Role in Chat",
+                        label: hidden ? "Show Role in Chat" : "Hide Role in Chat",
+                        icon: hidden ? "icons/Eye.svg" : "icons/EyeSlash.svg",
                         onClick: () => toggleRole(roleId),
                     };
                 },
@@ -146,6 +148,40 @@ definePlugin({
 
     stop() {
         while (cleanups.length) cleanups.pop()?.();
+    },
+
+    gateway: {
+        GUILD_MEMBER_UPDATE({ user }) {
+            if (user?.id) refreshMessageDecorations(user.id);
+        },
+        GUILD_ROLE_UPDATE() {
+            refreshMessageDecorations();
+        },
+        GUILD_ROLE_DELETE() {
+            refreshMessageDecorations();
+        },
+        "equicord:extension-context"({ slot, owner, action, channelId, messageId, pointer }: Equicord.UiClickEvent) {
+            if (slot !== "message_decoration" || owner !== "ShowRolesInChat" || !action || !channelId || !messageId || !pointer) return;
+            const message = MessageStore.getMessage(channelId, messageId);
+            if (!message?.author?.id || (message.author.bot && !settings.store.showBots)) return;
+            const guild = message.guild_id ?? ChannelStore.getChannel(channelId)?.guild_id;
+            const { roles } = getGuildMemberRoles(String(message.author.id), guild, message.member);
+            const hidden = new Set(getHiddenRoleIds());
+            const highest = roles.find(role => !hidden.has(String(role.id)));
+            if (!highest || action !== "role:" + highest.id) return;
+            const items: Equicord.UiMenuItem[] = [{
+                id: "toggle", label: "Hide Role in Chat", icon: "icons/EyeSlash.svg",
+                action: () => toggleRole(String(highest.id)),
+            }];
+            const excluded = roles.filter(role => hidden.has(String(role.id)));
+            if (excluded.length) items.push({
+                id: "unhide-menu", label: "Unhide Roles in Chat",
+                children: excluded.map(role => ({
+                    id: "unhide-" + role.id, label: role.name, action: () => toggleRole(String(role.id)),
+                })),
+            });
+            openContextMenu(pointer, "vc-sric-context", items);
+        },
     },
 
     renderMessageDecoration({ message, channel }) {
@@ -158,6 +194,8 @@ definePlugin({
         if (!highest) return null;
         return {
             type: "row",
+            contextAction: "role:" + highest.id,
+            tooltip: highest.name,
             gap: 4,
             align: "center",
             children: [

@@ -616,6 +616,9 @@ pub(crate) fn refresh_stylesheets(revision: u64) {
 
 #[test]
 fn surface_data_filters_props_and_restores_earlier_providers() {
+    let _lock = crate::api::settings_model::tests::LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     publish(
         "test_first_surface",
         "guildBar",

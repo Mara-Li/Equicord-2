@@ -12,6 +12,25 @@ use crate::utils::ops::{Cond, Op};
 static PLAIN_FOLDER_SITE: Mutex<Option<(usize, u32, u32)>> = Mutex::new(None);
 
 pub fn locate_plain_folder_icon(image: &Image) -> Result<LivePatchTarget, String> {
+    image.cached_locate(
+        "plain_folder_icon",
+        |t: &LivePatchTarget, w| {
+            w.code(t.site);
+            w.usize(t.orig_word as usize);
+            w.usize(t.enabled_word as usize);
+        },
+        |r| {
+            Some(LivePatchTarget {
+                site: r.code()?,
+                orig_word: u32::try_from(r.usize()?).ok()?,
+                enabled_word: u32::try_from(r.usize()?).ok()?,
+            })
+        },
+        || locate_plain_folder_icon_uncached(image),
+    )
+}
+
+fn locate_plain_folder_icon_uncached(image: &Image) -> Result<LivePatchTarget, String> {
     let fns = functions_referencing(image, b"rail-folder");
     if fns.len() != 1 {
         return Err(format!("rail-folder renderer not unique ({} matches)", fns.len()));

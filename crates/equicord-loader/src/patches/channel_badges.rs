@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use iced_x86::{Mnemonic, OpKind, Register};
 
 use super::locate::{functions_referencing, x86_body, x86_entry};
+use super::typing_indicator;
 use crate::api::{SharedString, state, styles};
-use crate::components::gpui::{self, Gpui};
+use crate::components::gpui::{self, Gpui, surface_hooks};
+use crate::plugin_api::notifications;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook;
 use crate::utils::image::{Callees, Image};
@@ -203,6 +206,17 @@ struct Badge {
     color: [f32; 4],
 }
 
+impl Badge {
+    fn parse(value: &serde_json::Value) -> Option<Self> {
+        let text = value["text"].as_str()?.to_owned();
+        let color = ["color", "defaultColor"]
+            .into_iter()
+            .find_map(|key| styles::parse_css_color(value[key].as_str()?))
+            .map_or([0.65, 0.86, 0.65, 1.0], |(color, _)| color);
+        Some(Self { text, color })
+    }
+}
+
 struct Config {
     badges: BTreeMap<String, Badge>,
     single: bool,
@@ -210,6 +224,39 @@ struct Config {
 
 static SITES: OnceLock<Sites> = OnceLock::new();
 static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
+static UNREAD: RwLock<BTreeMap<u64, String>> = RwLock::new(BTreeMap::new());
+static VIEW: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn redraw() {
+    let _ = notifications::on_app(|app| {
+        Gpui::notify_view(app, VIEW.load(Ordering::Relaxed));
+        Gpui::notify_current_view(app);
+    });
+}
+
+fn set_unread(args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut next = BTreeMap::new();
+    for (channel, count) in args[0].as_object().into_iter().flatten() {
+        let (Ok(channel), Some(count)) = (channel.parse::<u64>(), count.as_u64()) else {
+            continue;
+        };
+        if channel != 0 && count != 0 {
+            let label = if args[1] == true && count > 99 {
+                "+99".to_owned()
+            } else {
+                count.to_string()
+            };
+            next.insert(channel, label);
+        }
+    }
+    let mut unread = UNREAD.write().unwrap_or_else(|e| e.into_inner());
+    if *unread != next {
+        *unread = next;
+        drop(unread);
+        redraw();
+    }
+    Ok(serde_json::Value::Null)
+}
 
 impl Config {
     fn for_channel(&self, id: u64) -> Vec<&Badge> {
@@ -268,7 +315,11 @@ unsafe fn channel_id(element: *const u8) -> Option<u64> {
 unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, location: usize) -> *mut [u64; 4] {
     let sites = SITES.get().unwrap();
     let config = CONFIG.read().ok().and_then(|v| v.clone());
-    let id = if config.is_some() && gpui::is_ready() {
+    let id = if gpui::is_ready() {
+        let view = surface_hooks::current_draw_view();
+        if view != 0 {
+            VIEW.store(view, Ordering::Relaxed);
+        }
         // SAFETY: the name constructors copy the five-word ElementId into this tooltip before conversion.
         unsafe { channel_id(tooltip.add(sites.element_id)) }
     } else {
@@ -278,19 +329,26 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
     let original: unsafe extern "C-unwind" fn(*mut [u64; 4], *mut u8, usize) -> *mut [u64; 4] =
         unsafe { std::mem::transmute(sites.convert) };
     let result = unsafe { original(out, tooltip, location) };
-    let (Some(id), Some(config)) = (id, config) else {
+    let Some(id) = id else {
         return result;
     };
     let _ = std::panic::catch_unwind(|| {
-        let items = config.for_channel(id);
-        if items.is_empty() {
+        let items = config.as_ref().map(|cfg| cfg.for_channel(id)).unwrap_or_default();
+        let typing = typing_indicator::for_channel(id);
+        let unread = UNREAD.read().ok().and_then(|counts| counts.get(&id).cloned());
+        if items.is_empty() && typing.is_none() && unread.is_none() {
             return;
         }
         let g = Gpui;
         let mut badges = g.style(g.flex(g.div()), |style| {
             style.put(style.layout.align_items, 4u8);
             style.px::<2>(style.layout.gap, 4.8);
-            style.flex_shrink(0.0);
+            if items.is_empty() {
+                style.flex_shrink(0.0);
+            } else {
+                style.px::<1>(style.layout.min_size, 0.0);
+                style.flex_shrink(1.0);
+            }
         });
         for badge in items {
             let pill = g.style(g.flex(g.div()), |style| {
@@ -301,10 +359,38 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
                 style.px::<1>(style.layout.padding + 24, 8.0);
                 style.px::<4>(style.layout.corner_radii, 20.0);
                 style.background(badge.color);
+                style.px::<1>(style.layout.min_size, 0.0);
+                style.flex_shrink(1.0);
+                style.put(style.layout.overflow, [2u8; 2]);
+            });
+            let label = g.style(g.text(&badge.text, 12.0, 700.0, [0.0, 0.0, 1.0, 1.0]), |style| {
+                style.px::<1>(style.layout.min_size, 0.0);
+                style.flex_shrink(1.0);
+                style.put(style.layout.overflow, [2u8; 2]);
+                style.put(style.layout.white_space, 1u8);
+                style.put(style.layout.text_overflow, 0u64);
+                style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
+            });
+            badges = g.child(badges, g.child(pill, label));
+        }
+        if let Some(indicator) = typing {
+            badges = g.child(badges, indicator.render(&g));
+        }
+        if let Some(count) = unread {
+            let color = g.theme_color("brand-500").unwrap_or([0.653, 0.86, 0.65, 1.0]);
+            let badge = g.style(g.flex(g.div()), |style| {
+                style.put(style.layout.align_items, 4u8);
+                style.put(style.layout.justify_content, 4u8);
+                style.px::<1>(style.layout.min_size, 16.0);
+                style.px::<1>(style.layout.size + 8, 16.0);
+                style.px::<1>(style.layout.padding + 8, 4.0);
+                style.px::<1>(style.layout.padding + 24, 4.0);
+                style.px::<4>(style.layout.corner_radii, 8.0);
+                style.background(color);
                 style.flex_shrink(0.0);
             });
-            let label = g.text_shared(SharedString::owned(&badge.text), 12.0, 700.0, [0.0, 0.0, 1.0, 1.0]);
-            badges = g.child(badges, g.child(pill, label));
+            let number = g.text_shared(SharedString::owned(&count), 12.0, 700.0, [0.0, 0.0, 1.0, 1.0]);
+            badges = g.child(badges, g.child(badge, number));
         }
         let line = g.style(g.flex(g.div()), |style| {
             style.put(style.layout.align_items, 4u8);
@@ -338,23 +424,14 @@ pub fn install(image: &Image) -> String {
             return format!("ChannelBadges: {e}");
         }
     }
+    crate::plugins::natives::register("setChannelTyping", typing_indicator::update);
+    crate::plugins::natives::register("setChannelUnread", set_unread);
     crate::plugins::natives::register("setChannelBadges", |args| {
         let config = args[0].as_object().map(|entries| {
-            let mut badges = BTreeMap::new();
-            for (key, value) in entries {
-                let Some(text) = value["text"].as_str() else { continue };
-                let color = value["color"]
-                    .as_str()
-                    .and_then(styles::parse_css_color)
-                    .map_or([0.65, 0.86, 0.65, 1.0], |(color, _)| color);
-                badges.insert(
-                    key.clone(),
-                    Badge {
-                        text: text.chars().take(128).collect(),
-                        color,
-                    },
-                );
-            }
+            let badges = entries
+                .iter()
+                .filter_map(|(key, value)| Some((key.clone(), Badge::parse(value)?)))
+                .collect();
             Arc::new(Config {
                 badges,
                 single: args[1] == true,
@@ -365,6 +442,35 @@ pub fn install(image: &Image) -> String {
         Ok(true.into())
     });
     "ChannelBadges: channel names ready".into()
+}
+
+#[test]
+fn channel_badges_keep_the_label_and_fall_back_to_the_type_color() {
+    use serde_json::json;
+    let label = "🎤".repeat(129);
+    let mut value = json!({"text": label, "color": "invalid", "defaultColor": "#3ba55d"});
+    let badge = Badge::parse(&value).unwrap();
+    assert_eq!(badge.text, label);
+    assert_eq!(badge.color, styles::parse_css_color("#3ba55d").unwrap().0);
+    value["color"] = json!("#ffa50080");
+    value["text"] = json!("");
+    let badge = Badge::parse(&value).unwrap();
+    assert_eq!(badge.color, styles::parse_css_color("#ffa50080").unwrap().0);
+    assert!(badge.text.is_empty());
+}
+
+#[test]
+fn unread_count_badge_caps_only_counts_above_99_and_replaces_old_rows() {
+    use serde_json::json;
+    set_unread(&json!([{"1":0,"2":99,"3":100,"4":101,"invalid":5},true])).unwrap();
+    assert_eq!(
+        *UNREAD.read().unwrap(),
+        BTreeMap::from([(2, "99".into()), (3, "+99".into()), (4, "+99".into())])
+    );
+    set_unread(&json!([{"3":1001},false])).unwrap();
+    assert_eq!(*UNREAD.read().unwrap(), BTreeMap::from([(3, "1001".into())]));
+    set_unread(&json!([null])).unwrap();
+    assert!(UNREAD.read().unwrap().is_empty());
 }
 
 #[test]

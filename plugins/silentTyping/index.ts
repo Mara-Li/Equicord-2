@@ -160,12 +160,13 @@ function isGloballyEnabled(): boolean {
 function isImplicitlyAllowed(channelId?: string): 0 | 1 | 2 {
     if (!channelId) return 0;
     const channel = ChannelStore.getChannel(channelId);
+    if (!channel) return 0;
     const me = UserStore.getCurrentUser()?.id;
     if (settings.store.alwaysEnableInActiveVoiceChat && me && VoiceStateStore.getVoiceStateForUser(me)?.channel_id === channelId) {
         return 1;
     }
 
-    const threshold = channel?.guild_id
+    const threshold = channel.guild_id
         ? settings.store.temporaryEnableThresholdServers
         : settings.store.temporaryEnableThresholdDirectMessages;
     if (threshold <= 0 || !me) return 0;
@@ -479,8 +480,10 @@ definePlugin({
     },
     gateway: {
         READY() {
+            lastSentByChannel.clear();
             typing.clear();
             refreshIndicators();
+            refresh();
         },
         "equicord:channel-select"({ channelId }) {
             lastChannelId = channelId;

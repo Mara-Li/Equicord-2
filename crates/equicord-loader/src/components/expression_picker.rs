@@ -1243,7 +1243,11 @@ fn collection_page(g: &Gpui, entry: &ExtensionEntry) -> Div {
         s.flex_grow(1.0);
         s.px::<1>(s.layout.min_size + 8, 0.0);
     });
-    let ink = if crate::api::styles::host_light_mode() { [0.0, 0.0, 0.12, 1.0] } else { TEXT };
+    let ink = if crate::api::styles::host_light_mode() {
+        [0.0, 0.0, 0.12, 1.0]
+    } else {
+        TEXT
+    };
     let header = g.style(g.flex(g.div()), |s| {
         s.width(1.0);
         s.px::<1>(s.layout.size + 8, 40.0);

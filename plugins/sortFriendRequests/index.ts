@@ -1,5 +1,5 @@
 import * as DataStore from "@api/DataStore";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { RelationshipStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
@@ -47,6 +47,8 @@ function requestLabel(rel: Record<string, any>) {
     const date = new Date(time).toLocaleDateString();
     return since === null ? `${direction}, first seen ${date}` : `${direction}, ${date}`;
 }
+
+migratePluginSettings("SortFriends", "SortFriendRequests");
 
 definePlugin({
     name: "SortFriends",

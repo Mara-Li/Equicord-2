@@ -555,6 +555,47 @@ pub(super) struct Sites {
 
 impl Sites {
     pub(super) fn resolve(image: &Image) -> Result<Self, String> {
+        image.cached_locate(
+            "gpui::surface_native_input",
+            |s: &Sites, w| {
+                w.usize(s.listeners.down);
+                w.usize(s.listeners.up);
+                w.usize(s.listeners.movement);
+                w.usize(s.listeners.exit);
+                w.code(s.listeners.grow);
+                w.usize(s.event.down_button);
+                w.usize(s.event.move_button);
+                w.code(s.event.control.entry);
+                w.code(s.event.control.prevent);
+                w.code(s.event.control.propagate);
+            },
+            |r| {
+                Some(Sites {
+                    listeners: Listeners {
+                        down: r.usize()?,
+                        up: r.usize()?,
+                        movement: r.usize()?,
+                        exit: r.usize()?,
+                        grow: r.code()?,
+                    },
+                    event: MouseEventLayout {
+                        down_button: r.usize()?,
+                        move_button: r.usize()?,
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        window_position: None,
+                        control: MouseControl {
+                            entry: r.code()?,
+                            prevent: r.code()?,
+                            propagate: r.code()?,
+                        },
+                    },
+                })
+            },
+            || Self::resolve_uncached(image),
+        )
+    }
+
+    fn resolve_uncached(image: &Image) -> Result<Self, String> {
         let listeners = Listeners::resolve(image)?;
         let control = Control::resolve(image)?;
         let offsets = if image.arm64 {

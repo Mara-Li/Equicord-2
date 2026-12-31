@@ -41,6 +41,18 @@ pub fn disable(image: &Image) -> String {
 
 // The expiry state fn shares its callers with a build_expiry.rs fn, on Linux through the GOT.
 fn locate(image: &Image) -> Result<(usize, Vec<u8>), String> {
+    image.cached_locate(
+        "build_expiry",
+        |(state, never): &(usize, Vec<u8>), w| {
+            w.code(*state);
+            w.bytes(never);
+        },
+        |r| Some((r.code()?, r.bytes()?)),
+        || locate_uncached(image),
+    )
+}
+
+fn locate_uncached(image: &Image) -> Result<(usize, Vec<u8>), String> {
     if image.arm64 {
         return locate_arm64(image);
     }

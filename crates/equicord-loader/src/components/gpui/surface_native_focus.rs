@@ -46,6 +46,30 @@ impl Sites {
 }
 
 pub(super) fn resolve(image: &Image, draw_roots: usize) -> Result<Sites, String> {
+    image.cached_locate(
+        "gpui::surface_native_focus",
+        |s: &Sites, w| {
+            w.proof_code(draw_roots);
+            w.code(s.registration);
+            w.opt_usize(s.tree_offset);
+            w.code(s.draw);
+            w.usize(s.focus);
+            w.usize(s.active);
+        },
+        |r| {
+            Some(Sites {
+                registration: r.code()?,
+                tree_offset: r.opt_usize()?,
+                draw: r.code()?,
+                focus: r.usize()?,
+                active: r.usize()?,
+            })
+        },
+        || resolve_uncached(image, draw_roots),
+    )
+}
+
+fn resolve_uncached(image: &Image, draw_roots: usize) -> Result<Sites, String> {
     let mut registrations = BTreeMap::<_, usize>::new();
     for owner in owners(image, "it has no element id") {
         let entry = if image.arm64 {

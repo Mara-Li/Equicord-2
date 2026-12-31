@@ -1455,6 +1455,105 @@ mod native {
     }
 
     pub(super) fn resolve(image: &Image) -> Result<Native, String> {
+        image.cached_locate(
+            "api::rest::native",
+            |n: &Native, w| {
+                let Ok(layout) = &n.layout else {
+                    // Only cache complete native layouts; if layout failed, let it re-evaluate.
+                    w.usize(usize::MAX);
+                    return;
+                };
+                w.code(n.send_bytes);
+                w.opt_addr(n.send_vtable);
+                w.code(n.join_drop);
+                w.code(n.box_drop);
+                w.code(n.error_drop);
+                w.code(n.body);
+                w.addr(n.static_bytes.0);
+                w.usize(n.token.client);
+                w.usize(n.token.no_token);
+                w.usize(match n.spawn_args {
+                    SpawnArgs::LocationFifth => 0,
+                    SpawnArgs::ZeroThenLocation => 1,
+                });
+                w.usize(n.reply.bytes);
+                w.usize(n.reply.status);
+                w.usize(layout.size);
+                w.opt_usize(layout.parts_content_type);
+                w.usize(layout.content_type);
+                w.usize(layout.body);
+                w.usize(layout.headers);
+                w.usize(layout.flags);
+                let mut defaults_bytes = Vec::with_capacity(layout.defaults.len() * 8);
+                for &word in &layout.defaults {
+                    defaults_bytes.extend_from_slice(&word.to_le_bytes());
+                }
+                w.bytes(&defaults_bytes);
+            },
+            |r| {
+                let send_bytes = r.code()?;
+                let send_vtable = r.opt_addr()?;
+                let join_drop = r.code()?;
+                let box_drop = r.code()?;
+                let error_drop = r.code()?;
+                let body = r.code()?;
+                let static_bytes = StaticBytesVtable(r.addr()?);
+                let token = TokenField {
+                    client: r.usize()?,
+                    no_token: r.usize()?,
+                };
+                let spawn_args = match r.usize()? {
+                    0 => SpawnArgs::LocationFifth,
+                    1 => SpawnArgs::ZeroThenLocation,
+                    _ => return None,
+                };
+                let reply = ReplyField {
+                    bytes: r.usize()?,
+                    status: r.usize()?,
+                };
+                let size = r.usize()?;
+                let parts_content_type = r.opt_usize()?;
+                let content_type = r.usize()?;
+                let body_off = r.usize()?;
+                let headers = r.usize()?;
+                let flags = r.usize()?;
+                let defaults_bytes = r.bytes()?;
+                if !defaults_bytes.len().is_multiple_of(8) {
+                    return None;
+                }
+                let defaults: Vec<u64> = defaults_bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&chunk| u64::from_le_bytes(chunk))
+                    .collect();
+                Some(Native {
+                    send_bytes,
+                    send_vtable,
+                    join_drop,
+                    box_drop,
+                    error_drop,
+                    body,
+                    static_bytes,
+                    layout: Ok(Layout {
+                        size,
+                        defaults,
+                        parts_content_type,
+                        content_type,
+                        body: body_off,
+                        headers,
+                        flags,
+                    }),
+                    token,
+                    spawn_args,
+                    reply,
+                })
+            },
+            || resolve_uncached(image),
+        )
+    }
+
+    fn resolve_uncached(image: &Image) -> Result<Native, String> {
         let code = image.code().ok_or("executable code range missing")?;
         let word = |at: usize| {
             image

@@ -1258,7 +1258,7 @@ extern "C-unwind" fn compose(out: usize, pane: usize, channel: u64, a: usize, b:
     // SAFETY: set before the entry is patched.
     let original: Compose = unsafe { std::mem::transmute(COMPOSER_TRAMP.load(Ordering::Acquire)) };
     let previous_cx = COMPOSER_CX.swap(c, Ordering::Relaxed);
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     // SAFETY: the same pane and Context as remember, borrowed only during this render.
     let _counter = unsafe { crate::patches::character_counter::begin(pane, c) };
     let built = original(out, pane, channel, a, b, c);
@@ -1330,9 +1330,10 @@ unsafe extern "C-unwind" fn append(parent: *mut Div, list: *const [usize; 3]) ->
     let g = Gpui;
     let Some(buttons) = buttons else {
         reset_actions();
-        let row = unsafe { original(parent, list) };
-        let hidden = g.style(row, |style| style.put(style.layout.display, 3u8));
-        return add_buttons(&g, g.child(g.flex(g.div()), hidden), &wrappers);
+        let mut hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
+        // SAFETY: the native append moves out of `hidden`, so the initialized parent is still ours to move.
+        let row = unsafe { g.child(parent.read(), original(&mut hidden, list)) };
+        return add_buttons(&g, row, &wrappers);
     };
     let collapse = cfg!(windows)
         && buttons
@@ -1401,7 +1402,7 @@ pub fn install(image: &Image) -> String {
     if let Some(fields) = fields {
         let _ = super::composer::FIELDS.set(fields);
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     if let Err(err) = crate::patches::character_counter::install(image, row.render) {
         crate::log(&format!("CharacterCounter: {err}"));
     }
@@ -1515,8 +1516,8 @@ mod tests {
             pins.address("attach_row", attach);
             pins.address("action_row", row.site);
             pins.address("append", row.append);
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            if variable == "EQUICORD_TEST_PE" {
+            #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+            if !image.arm64 && matches!(variable, "EQUICORD_TEST_PE" | "EQUICORD_TEST_ELF") {
                 let counter = crate::patches::character_counter::locate(&image, row.render).unwrap();
                 pins.address("counter", counter.render.0);
                 pins.address("counter_measure", counter.measure.0);

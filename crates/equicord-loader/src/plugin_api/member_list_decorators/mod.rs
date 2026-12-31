@@ -23,6 +23,7 @@ const DEFAULT_SIZE: f32 = 16.0;
 pub enum Row {
     Member { guild: u64, user: u64, owner: bool },
     Dm { channel: u64 },
+    Voice { user: u64 },
 }
 
 impl Row {
@@ -34,6 +35,9 @@ impl Row {
             }),
             Row::Dm { channel } => json!({
                 "type": "dm", "guildId": "", "userId": "", "channelId": id(channel), "isOwner": false,
+            }),
+            Row::Voice { user } => json!({
+                "type": "voice", "guildId": "", "userId": id(user), "channelId": "", "isOwner": false,
             }),
         }
     }
@@ -49,6 +53,7 @@ impl Row {
             "dm" => Some(Row::Dm {
                 channel: id("channelId")?,
             }),
+            "voice" => Some(Row::Voice { user: id("userId")? }),
             _ => None,
         }
     }
@@ -58,6 +63,7 @@ impl Row {
 enum OnlyIn {
     Guilds,
     Dms,
+    Voice,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,9 +130,11 @@ struct Registration {
 
 impl Registration {
     fn shows_in(&self, row: Row) -> bool {
-        !matches!(
+        matches!(
             (self.only_in, row),
-            (Some(OnlyIn::Guilds), Row::Dm { .. }) | (Some(OnlyIn::Dms), Row::Member { .. })
+            (None | Some(OnlyIn::Guilds), Row::Member { .. })
+                | (None | Some(OnlyIn::Dms), Row::Dm { .. })
+                | (Some(OnlyIn::Voice), Row::Voice { .. })
         )
     }
 }
@@ -163,7 +171,8 @@ pub fn register(owner: &str, payload: &Value) -> Result<(), String> {
         None => None,
         Some("guilds") => Some(OnlyIn::Guilds),
         Some("dms") => Some(OnlyIn::Dms),
-        Some(other) => return Err(format!("onlyIn is \"guilds\" or \"dms\", not \"{other}\"")),
+        Some("voice") => Some(OnlyIn::Voice),
+        Some(other) => return Err(format!("unknown decorator location {other}")),
     };
     {
         let mut registry = registry();
@@ -225,7 +234,8 @@ fn ask(rows: &[Row]) {
 pub fn refresh(user: Option<u64>) {
     let mut rows = Vec::new();
     for (&row, answers) in registry().answers.iter_mut().flatten() {
-        if matches!((user, row), (Some(user), Row::Member { user: shown, .. }) if user != shown) {
+        if matches!((user, row), (Some(user), Row::Member { user: shown, .. } | Row::Voice { user: shown }) if user != shown)
+        {
             continue;
         }
         answers.asked = Instant::now();
@@ -325,7 +335,8 @@ pub fn for_row(row: Row) -> Vec<Decoration> {
 }
 
 pub fn clicked(click: &str) {
-    if let Ok(payload) = serde_json::from_str::<Value>(click) {
+    if let Ok(mut payload) = serde_json::from_str::<Value>(click) {
+        payload["detail"] = Value::from(crate::components::gpui::click_count());
         let event = if payload["slot"] == "profile_section" {
             "equicord:extension-click"
         } else {

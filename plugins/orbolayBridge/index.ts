@@ -1,5 +1,4 @@
 import * as DataStore from "@api/DataStore";
-import { sendGatewayPayload } from "@api/Gateway";
 import { connectWs } from "@api/LocalSocket";
 import { definePluginSettings, Settings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, RelationshipStore, StreamerModeStore, UserStore, VoiceActions, VoiceStateStore } from "@api/Stores";
@@ -24,8 +23,6 @@ let retryTimer: number | null = null;
 let voiceChatEnabled = false;
 let currentGuildId: string | null = null;
 let currentChannelId: string | null = null;
-let selfMute = false;
-let selfDeaf = false;
 const userChannels = new Map<string, string | null>();
 const guildSounds = new Map<string, Map<string, SoundboardSoundPayload>>();
 
@@ -172,8 +169,6 @@ async function syncVoiceChannel() {
     const vs = me ? VoiceStateStore.getVoiceStateForUser(String(me)) : null;
     currentGuildId = vs?.guild_id ? String(vs.guild_id) : null;
     currentChannelId = vs?.channel_id ? String(vs.channel_id) : null;
-    selfMute = Boolean(vs?.self_mute);
-    selfDeaf = Boolean(vs?.self_deaf);
     if (me) userChannels.set(String(me), currentChannelId);
     if (!currentChannelId) {
         if (previous) sendOrbolay({ cmd: "CHANNEL_LEFT" });
@@ -207,15 +202,13 @@ function handleIncoming(msg: Record<string, any>) {
             VoiceActions.toggleSelfDeaf();
             break;
         case "DISCONNECT":
-            sendGatewayPayload(4, { guild_id: currentGuildId, channel_id: null, self_mute: selfMute, self_deaf: selfDeaf });
+            VoiceActions.disconnect();
             break;
         case "STOP_STREAM": {
             const me = UserStore.getCurrentUser()?.id;
-            if (!me || !currentChannelId) return;
-            const streamKey = currentGuildId
-                ? `guild:${currentGuildId}:${currentChannelId}:${me}`
-                : `call:${currentChannelId}:${me}`;
-            sendGatewayPayload(19, { stream_key: streamKey });
+            const channelId = me && VoiceStateStore.getVoiceStateForUser(me)?.channel_id;
+            if (!channelId || !ChannelStore.getChannel(channelId)) return;
+            VoiceActions.stopStream(channelId);
             break;
         }
         case "NAVIGATE": {
@@ -310,8 +303,6 @@ definePlugin({
         voiceChatEnabled = false;
         currentGuildId = null;
         currentChannelId = null;
-        selfMute = false;
-        selfDeaf = false;
         userChannels.clear();
         guildSounds.clear();
     },
@@ -409,8 +400,6 @@ definePlugin({
                 const prevChannel = currentChannelId;
                 currentGuildId = guildId;
                 currentChannelId = channelId;
-                selfMute = Boolean(data.self_mute);
-                selfDeaf = Boolean(data.self_deaf);
 
                 if (channelId && channelId !== prevChannel) {
                     const states = VoiceStateStore.getVoiceStatesForChannel(channelId);

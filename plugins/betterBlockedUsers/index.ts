@@ -22,7 +22,7 @@ const settings = definePluginSettings({
                 if (!id) continue;
                 const user = UserStore.getUser(id) ?? rel.user;
                 const name = user?.global_name || user?.username || id;
-                if (!`${name} ${user?.username ?? ""} ${id}`.toLowerCase().includes(search)) continue;
+                if (search && id !== search && !user?.username?.toLowerCase().includes(search) && !user?.global_name?.toLowerCase().includes(search)) continue;
                 if (children.length > limit) {
                     children.push({ type: "button", id: "more", label: "Show More", action: "more" });
                     break;
@@ -63,7 +63,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "BetterBlockedUsers",
-    description: "Search blocked users and copy names. On Windows x64, open their full profiles without the extra prompt.",
+    description: "Search blocked users, copy names and open blocked profiles without the extra prompt.",
     tags: ["Appearance", "Shortcuts"],
     authors: [EquicordDevs.TheArmagan],
     settings,

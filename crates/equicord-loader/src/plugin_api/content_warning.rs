@@ -95,15 +95,13 @@ pub(super) fn hover(g: &Gpui, row: Div, key: u64) -> Div {
 }
 
 pub(super) fn cover(g: &Gpui, original: [u64; 4], id: u64, key: u64, click: bool) -> Div {
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
     let blurred = crate::patches::content_warning::blur(original);
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos"))))]
     let blurred: Option<[u64; 4]> = None;
     let row = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
-        if click {
-            style.put(style.layout.mouse_cursor, 5u8);
-        }
+        style.put(style.layout.mouse_cursor, 5u8);
         if blurred.is_some() {
             return;
         }

@@ -31,8 +31,25 @@ function syncMember(guildId: string, member: Record<string, any>) {
     if (!guildId || !id || !("communication_disabled_until" in member)) return;
     const key = guildId + ":" + id;
     const until = Date.parse(member.communication_disabled_until);
-    if (timeouts.size >= 4096) timeouts.delete(timeouts.keys().next().value!);
-    timeouts.set(key, Number.isFinite(until) ? until : 0);
+    const next = Number.isFinite(until) ? until : 0;
+    const previous = timeouts.get(key);
+    if (previous === next) return;
+    if (previous === undefined && timeouts.size >= 4096) {
+        if (!next) return;
+        timeouts.delete(timeouts.keys().next().value!);
+    }
+    timeouts.set(key, next);
+    return !!next || !!previous;
+}
+
+function updateMembers(guildId: string, members: Record<string, any>[]) {
+    let changed = false;
+    for (const member of members) {
+        if (syncMember(guildId, member)) changed = true;
+    }
+    if (!changed) return;
+    scheduleExpiry();
+    refreshMessageDecorations();
 }
 
 function scheduleExpiry() {
@@ -161,10 +178,24 @@ definePlugin({
             scheduleExpiry();
         },
         GUILD_MEMBER_UPDATE(member: Record<string, any>) {
-            if (!("communication_disabled_until" in member)) return;
-            syncMember(member.guild_id, member);
-            scheduleExpiry();
-            refreshMessageDecorations();
+            updateMembers(member.guild_id, [member]);
+        },
+        GUILD_MEMBER_ADD(member: Record<string, any>) {
+            updateMembers(member.guild_id, [member]);
+        },
+        GUILD_MEMBER_REMOVE(member: Record<string, any>) {
+            updateMembers(member.guild_id, [{ ...member, communication_disabled_until: null }]);
+        },
+        GUILD_MEMBERS_CHUNK({ guild_id, members }) {
+            if (Array.isArray(members)) updateMembers(guild_id, members);
+        },
+        GUILD_MEMBER_LIST_UPDATE({ guild_id, ops }) {
+            const members = [];
+            for (const op of ops ?? []) {
+                if (op.item?.member) members.push(op.item.member);
+                for (const item of op.items ?? []) if (item.member) members.push(item.member);
+            }
+            updateMembers(guild_id, members);
         },
     },
 });

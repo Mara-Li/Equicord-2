@@ -91,7 +91,8 @@ export function addMentionAccessory(owner: "MentionAvatars" | "RoleColorEverywhe
                     }
                 }
             }
-            const color = colors ? roleColor(top) : undefined;
+            let color = colors ? roleColor(top) : undefined;
+            if (colors && !role) color = equicord.native.getMentionColor?.(id, !!guildId, !!color) ?? color;
             if (!avatars && !color) continue;
             const { name, url } = role
                 ? { name: top?.name || id, url: top?.icon && `https://cdn.discordapp.com/role-icons/${id}/${top.icon}.webp?size=24&quality=lossless` }

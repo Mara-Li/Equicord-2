@@ -68,19 +68,47 @@ interface Group {
     name?: string | null;
     icon?: string | null;
     recipients?: { username: string; }[];
+    recipient_ids?: string[];
+}
+
+interface Guild {
+    id: string;
+    name?: string;
+    icon?: string | null;
+    properties?: { name: string; icon?: string | null; };
+    unavailable?: boolean;
+}
+
+interface Ready {
+    user?: { id: string; };
+    users?: { id: string; username: string; }[];
+    guilds?: Guild[];
+    private_channels?: Group[];
+    relationships?: Relationship[];
+    merged_members?: { user_id?: string; user?: { id: string; }; roles?: string[]; }[][];
 }
 
 let me: string | undefined;
 let lists: Lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
 const guildIcons = new Map<string, string>();
 const groupIcons = new Map<string, string>();
-let checking = false;
+let generation = 0;
 let active = false;
 let initialCheck: number | undefined;
 const selfRemoved = new Set<string>();
 const selfRemovedTimers = new Map<string, number>();
 const guildRoles = new Map<string, string[]>();
 const selfRemovedRoles = new Set<string>();
+
+function clearAccount() {
+    for (const timer of selfRemovedTimers.values()) clearTimeout(timer);
+    selfRemovedTimers.clear();
+    selfRemoved.clear();
+    guildIcons.clear();
+    groupIcons.clear();
+    me = undefined;
+    lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
+}
 
 function notify(text: string, userId?: string, iconUrl?: string) {
     const user = userId && getCachedUser(userId);
@@ -103,8 +131,10 @@ function save() {
     ]).catch(error => log.warn("Could not save relationships", error));
 }
 
-function groupName(group: Group) {
-    return group.name || (group.recipients ?? []).map(r => r.username).join(", ");
+function groupName(group: Group, users?: Map<string, string>) {
+    if (group.name) return group.name;
+    if (group.recipients?.length) return group.recipients.map(r => r.username).join(", ");
+    return (group.recipient_ids ?? []).map(id => users?.get(id) ?? getCachedUser(id)?.username).filter(Boolean).join(", ");
 }
 
 function track({ id, type, user }: Relationship) {
@@ -134,38 +164,55 @@ function leftGroup(id: string) {
     if (!consumeSelfRemoved(id) && settings.store.groups) notify(`You were removed from the group ${name}.`, undefined, icon);
 }
 
-async function syncAndRunChecks() {
-    if (checking || !active) return;
-    checking = true;
+async function syncAndRunChecks(ready?: Ready) {
+    if (!active) return;
+    const current = ++generation;
     try {
-        const [user, guilds, channels, relationships] = await Promise.all(
-            ["/users/@me", "/users/@me/guilds", "/users/@me/channels", "/users/@me/relationships"].map(url => RestAPI.get(url)),
-        );
-        if (!active) return;
-        const userId = user.body.id as string;
+        let userId = ready?.user?.id;
+        let guilds = ready?.guilds;
+        let channels = ready?.private_channels;
+        let relationships = ready?.relationships;
+        if (!userId || !guilds || !channels || !relationships) {
+            const responses = await Promise.all(
+                ["/users/@me", "/users/@me/guilds", "/users/@me/channels", "/users/@me/relationships"].map(url => RestAPI.get(url)),
+            );
+            if (current !== generation) return;
+            userId = responses[0].body.id;
+            guilds = responses[1].body;
+            channels = responses[2].body;
+            relationships = responses[3].body;
+        }
+        if (!userId || !guilds || !channels || !relationships) return;
         const [oldGuilds, oldGroups, oldFriends] = await DataStore.getMany([
             `relationship-notifier-guilds-${userId}`,
             `relationship-notifier-groups-${userId}`,
             `relationship-notifier-friends-${userId}`,
         ]);
-        if (!active) return;
+        if (current !== generation) return;
         me = userId;
         const legacy = oldGuilds && oldGroups && oldFriends ? undefined : Storage.get<Lists | undefined>(me);
         guildIcons.clear();
         groupIcons.clear();
-        for (const g of guilds.body as Array<{ id: string; icon?: string | null; }>) {
-            if (g.icon) guildIcons.set(g.id, `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png`);
+        lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
+        const users = new Map(ready?.users?.map(u => [u.id, u.username]));
+        for (const g of guilds) {
+            const old = oldGuilds?.get(g.id);
+            const name = g.properties?.name ?? g.name ?? old?.name ?? legacy?.guilds[g.id];
+            if (!name) continue;
+            lists.guilds[g.id] = name;
+            const icon = g.properties?.icon ?? g.icon;
+            if (icon) guildIcons.set(g.id, `https://cdn.discordapp.com/icons/${g.id}/${icon}.png`);
+            else if (g.unavailable && old?.iconURL) guildIcons.set(g.id, old.iconURL);
         }
-        for (const ch of channels.body as Group[]) {
-            if (ch.type === 3 && ch.icon) groupIcons.set(ch.id, `https://cdn.discordapp.com/channel-icons/${ch.id}/${ch.icon}.png`);
+        for (const ch of channels) {
+            if (ch.type !== 3) continue;
+            lists.groups[ch.id] = groupName(ch, users);
+            if (ch.icon) groupIcons.set(ch.id, `https://cdn.discordapp.com/channel-icons/${ch.id}/${ch.icon}.png`);
         }
-        lists = {
-            guilds: Object.fromEntries(guilds.body.map((guild: { id: string; name: string; }) => [guild.id, guild.name])),
-            groups: Object.fromEntries(channels.body.filter((channel: Group) => channel.type === 3).map((group: Group) => [group.id, groupName(group)])),
-            friends: {},
-            requests: {},
-        };
-        relationships.body.forEach(track);
+        for (const rel of relationships) {
+            const username = users.get(rel.id);
+            track(!rel.user && username ? { ...rel, user: { username } } : rel);
+        }
         save();
         if (!settings.store.offlineRemovals) return;
 
@@ -188,7 +235,7 @@ async function syncAndRunChecks() {
             }
         }
         if (settings.store.friendRequestCancels) {
-            const kept = new Set(relationships.body.filter((r: Relationship) => [1, 2, 3, 4].includes(r.type)).map((r: Relationship) => r.id));
+            const kept = new Set(relationships.filter(r => [1, 2, 3, 4].includes(r.type)).map(r => r.id));
             for (const id of oldFriends?.requests ?? Object.keys(legacy?.requests ?? {})) {
                 const name = getCachedUser(id)?.username ?? legacy?.requests[id] ?? id;
                 if (!kept.has(id)) notify(`Friend request from ${name} has been revoked.`, id);
@@ -196,8 +243,6 @@ async function syncAndRunChecks() {
         }
     } catch (e) {
         log.warn(`could not load your servers, groups and friends: ${e instanceof Error ? e.message : e}`);
-    } finally {
-        checking = false;
     }
 }
 
@@ -214,18 +259,12 @@ definePlugin({
     },
     stop() {
         active = false;
-        checking = false;
+        generation++;
         clearTimeout(initialCheck);
         initialCheck = undefined;
-        for (const timer of selfRemovedTimers.values()) clearTimeout(timer);
-        selfRemovedTimers.clear();
-        selfRemoved.clear();
         guildRoles.clear();
         selfRemovedRoles.clear();
-        guildIcons.clear();
-        groupIcons.clear();
-        me = undefined;
-        lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
+        clearAccount();
     },
     onBeforeRestRequest(request) {
         const member = /\/guilds\/(\d+)\/members\/(\d+|@me)(?:\/roles\/(\d+))?(?:\?|$)/.exec(request.url);
@@ -252,14 +291,17 @@ definePlugin({
         }, 10000));
     },
     gateway: {
-        READY(data: { user?: { id: string; }; guilds?: { id: string; }[]; merged_members?: { user_id: string; roles?: string[]; }[][]; }) {
+        READY(data: Ready) {
+            clearTimeout(initialCheck);
+            initialCheck = undefined;
+            if (me !== data.user?.id) clearAccount();
             guildRoles.clear();
             selfRemovedRoles.clear();
             data?.guilds?.forEach((guild, i) => {
-                const self = data.merged_members?.[i]?.find(m => m.user_id === data.user?.id);
+                const self = data.merged_members?.[i]?.find(m => (m.user_id ?? m.user?.id) === data.user?.id);
                 if (self?.roles) guildRoles.set(guild.id, self.roles.map(String));
             });
-            void syncAndRunChecks();
+            void syncAndRunChecks(data);
         },
         GUILD_MEMBER_UPDATE({ guild_id, user, roles }: { guild_id: string; user: { id: string; }; roles: string[]; }) {
             if (user?.id !== me || !Array.isArray(roles)) return;
@@ -274,7 +316,7 @@ definePlugin({
             const names = removed.map(id => `"${guildRolesList.find(r => r.id === id)?.name ?? id}"`);
             notify(`You lost the role(s) ${names.join(", ")} in ${name}`, undefined, guildIcons.get(guild_id));
         },
-        GUILD_CREATE(guild: { id: string; name?: string; icon?: string | null; properties?: { name: string; icon?: string | null; }; unavailable?: boolean; }) {
+        GUILD_CREATE(guild: Guild) {
             const name = guild.properties?.name ?? guild.name;
             if (guild.unavailable || !name) return;
             lists.guilds[guild.id] = name;

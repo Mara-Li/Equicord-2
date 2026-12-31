@@ -37,7 +37,11 @@ function showDevices() {
     const names = current.sessions.map(session => current.saved[session.id_hash].name);
     function markViewed(saveNames: boolean) {
         if (!current || account?.id !== current.id || current.id !== UserStore.getCurrentUser()?.id) return;
-        const { saved } = account;
+        const { saved, sessions } = account;
+        const active = new Set(sessions.map(session => session.id_hash));
+        for (const key of Object.keys(saved)) {
+            if (!active.has(key)) delete saved[key];
+        }
         current.sessions.forEach(({ id_hash }, i) => {
             const entry = saved[id_hash];
             if (!entry) return;
@@ -101,13 +105,12 @@ async function checkNewSessions(): Promise<void> {
     const dataKey = "BetterSessions_savedSessions_" + userId;
     const { body, ok } = await RestAPI.get<{ user_sessions: AuthSession[]; }>({ url: "/auth/sessions" });
     if (check !== request || !ok || !Array.isArray(body?.user_sessions) || !body.user_sessions.length) return;
-    const previous = account && account.id === userId ? account.saved : await DataStore.get<Record<string, SavedSession>>(dataKey) ?? {};
+    const saved = account && account.id === userId ? account.saved : await DataStore.get<Record<string, SavedSession>>(dataKey) ?? {};
     if (check !== request || UserStore.getCurrentUser()?.id !== userId) return;
-    const saved: Record<string, SavedSession> = {};
     for (const session of body.user_sessions) {
         const key = session.id_hash;
-        saved[key] = previous[key] ?? { name: "", isNew: true };
-        if (previous[key]) continue;
+        if (Object.hasOwn(saved, key)) continue;
+        saved[key] = { name: "", isNew: true };
         showNotification({
             title: "BetterSessions",
             body: `New session:\n${session.client_info.os} · ${session.client_info.platform} · ${session.client_info.location}`,

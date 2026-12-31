@@ -154,6 +154,7 @@
         if (decorationAnswers.size > 4096) decorationAnswers.clear();
         const decorators = [];
         for (const [identifier, { render, onlyIn }] of memberDecorators) {
+            if ((row.type === "voice") !== (onlyIn === "voice")) continue;
             if ((onlyIn === "guilds" && dm) || (onlyIn === "dms" && !dm)) continue;
             const items = [guard(`member list decorator ${identifier}`, () => render(props))].flat().filter(item => item && typeof item === "object" && !(item instanceof Promise));
             decorationAnswers.set(decorationKey(row, identifier), items);
@@ -172,7 +173,7 @@
     const clickDecorator = payload => {
         if (payload?.owner !== manifest.name) return;
         const item = decorationAnswers.get(decorationKey(payload, payload.identifier))?.[payload.index];
-        if (typeof item?.onClick === "function") guard(`member list decorator ${payload.identifier}`, () => item.onClick());
+        if (typeof item?.onClick === "function") guard(`member list decorator ${payload.identifier}`, () => item.onClick(payload.detail ?? 1));
     };
     const addMemberListDecorator = (identifier, render, onlyIn) => {
         if (typeof render !== "function") throw new TypeError("addMemberListDecorator expects a render function");
@@ -691,6 +692,7 @@
 
     const stores = Object.freeze({
         me: () => queryStore("me"),
+        sessionPlatforms: () => queryStore("sessionPlatforms"),
         status: () => queryStore("status") ?? { status: "online", activities: [] },
         user: id => queryStore("user", String(id)),
         guild: id => queryStore("guild", String(id)),
@@ -699,6 +701,7 @@
         channel: id => queryStore("channel", String(id)),
         channels: guildId => queryStore("channels", guildId ? String(guildId) : "") ?? [],
         cachedDmSummaries: () => queryStore("cachedDmSummaries") ?? [],
+        cachedUnreadMessages: () => queryStore("cachedUnreadMessages") ?? {},
         unreadChannels: batch => queryStore("unreadChannels", batch === undefined ? "" : JSON.stringify(batch)) ?? [],
         activeChannelId: () => queryStore("activeChannelId") ?? null,
         windowFocused: () => queryStore("windowFocused") ?? true,
@@ -1448,11 +1451,11 @@
                     host.pickFile(id);
                 });
             },
-            pickFiles({ accept = "", multiple = false } = {}) {
+            pickFiles({ accept = "", multiple = false, audio = false } = {}) {
                 return new Promise((resolve, reject) => {
                     const id = host.requestId();
-                    requests.set(id, { resolve, reject, file: "pickFiles" });
-                    host.pickFiles(id, String(accept), Boolean(multiple));
+                    requests.set(id, { resolve, reject, file: audio && !multiple ? "pickAudio" : "pickFiles" });
+                    host.pickFiles(id, String(accept), Boolean(multiple), Boolean(audio));
                 });
             },
             saveJson(defaultName, content) {
@@ -1693,15 +1696,19 @@
                 return Array.isArray(list) ? list.filter(item => item && item.id != null) : [];
             };
             const sendMenu = (slot, target, id, items) => {
-                const menu = menuItems(items).map(item => ({
+                const encodeItem = (item, root) => ({
                     id: String(item.id),
                     label: String(item.label ?? item.id),
+                    ...(root && slot === "window_menu" && item.children?.length ? {
+                        children: menuItems(item.children).map(child => encodeItem(child, false)),
+                    } : {}),
                     ...(typeof item.icon === "string" ? { icon: item.icon } : {}),
                     ...(item.danger ? { danger: true } : {}),
                     ...(typeof item.checked === "boolean" ? { checked: item.checked } : {}),
                     ...(item.disabled ? { disabled: true } : {}),
-                    ...(item.dontCloseOnAction ? { dontCloseOnAction: true } : {}),
-                }));
+                    ...(item.dontCloseOnAction || slot === "window_menu" && typeof item.popout === "function" ? { dontCloseOnAction: true } : {}),
+                });
+                const menu = menuItems(items).map(item => encodeItem(item, true));
                 return Boolean(JSON.parse(host.extensionOp("update", JSON.stringify({
                     slot,
                     target,
@@ -1714,7 +1721,18 @@
                 const target = String(payload.target ?? "");
                 const items = buttonMenus.get(`${payload.slot}\0${target}\0${payload.id}`);
                 if (!items) return;
-                const item = menuItems(items).find(item => String(item.id) === payload.item);
+                const rows = menuItems(items);
+                const parent = payload.parent == null ? null : rows.find(item => String(item.id) === payload.parent);
+                const item = (payload.parent == null ? rows : menuItems(parent?.children)).find(item => String(item.id) === payload.item);
+                if (item?.disabled || parent?.disabled) return;
+                if (payload.slot === "window_menu" && typeof item?.popout === "function") {
+                    const request = activePopout = {};
+                    windowMenus.update(payload.id, { popoutItem: item.id, popout: null });
+                    return guard(`ui-popout:${payload.id}`, async () => {
+                        const popout = await item.popout();
+                        if (activePopout === request) windowMenus.update(payload.id, { popout });
+                    });
+                }
                 if (typeof item?.action === "function") guard(`ui-menu:${payload.slot}:${payload.id}`, () => item.action(enrichClick(payload)));
                 if (payload.open && typeof items === "function") sendMenu(payload.slot, target, payload.id, items);
             };
@@ -1841,6 +1859,7 @@
                 },
             });
             const windowMenus = makeSlot("window_menu");
+            let activePopout;
             const accessorySlot = makeSlot("message_accessory");
             function toUiNode(value, inline = false) {
                 if (Array.isArray(value)) {
@@ -2132,6 +2151,10 @@
                 stopRenderingProfileSections = undefined;
             }
             const profileTabs = Object.freeze({
+                open(userId, id = manifest.name) {
+                    return profileTabFactories.has(id)
+                        && JSON.parse(host.extensionOp("openProfileTab", JSON.stringify({ userId, id }))).ok;
+                },
                 refresh(userId, id = manifest.name) {
                     host.extensionOp("refreshProfileTab", JSON.stringify({ userId, id }));
                 },
@@ -2161,6 +2184,9 @@
             const profileSectionSlot = makeSlot("profile_section");
             const profileSections = Object.freeze({
                 ...profileSectionSlot,
+                refresh(userId, id = manifest.name) {
+                    host.extensionOp("refreshProfileSection", JSON.stringify({ userId, id }));
+                },
                 addProfileSection(id, render, priority = 0, includeModal = false) {
                     if (typeof render !== "function") return profileSectionSlot.add(...arguments);
                     id = String(id);
@@ -2331,6 +2357,7 @@
             return Object.freeze({
                 contextMenus: Object.freeze({
                     open({ clientX, clientY }, navId, items) {
+                        activePopout = null;
                         windowMenus.add(navId, { x: clientX, y: clientY });
                         return windowMenus.openMenu(navId, items);
                     },
@@ -2800,7 +2827,7 @@
             let nextId = 1;
             let nextRequest = 1;
             let processing = null;
-            const createAudioPlayer = (audio, options = {}) => {
+            const createAudioPlayer = (audio, options = {}, preview) => {
                 const original = { audio: String(audio), volume: number(options?.volume, 100, 0, 100), speed: number(options?.speed, 1, 0.0625, 16) };
                 const p = {
                     id: 0,
@@ -2840,7 +2867,8 @@
                             else log.warn(`could not play ${original.audio.slice(0, 100)}: ${message}`);
                         },
                     });
-                    send(options?.analyze ? "analyze" : "load", p.id, original);
+                    if (preview && original.audio === "blob:preview") host.audioOp("preview", p.id, preview);
+                    else send(options?.analyze ? "analyze" : "load", p.id, original);
                 };
                 const destroy = () => {
                     if (!p.id) return;
@@ -3277,6 +3305,7 @@
             if (typeof plugin.audioProcessor === "function") equicord.audio.addAudioProcessor(manifest.name, plugin.audioProcessor.bind(plugin));
             for (const badge of plugin.userProfileBadges ?? []) guard("userProfileBadges", () => addProfileBadge(badge));
             if (plugin.renderMemberListDecorator) addMemberListDecorator(manifest.name, plugin.renderMemberListDecorator.bind(plugin));
+            if (plugin.renderVoiceUserDecorator) addMemberListDecorator(manifest.name + ":voice", plugin.renderVoiceUserDecorator.bind(plugin), "voice");
             const result = plugin.start?.();
             if (result instanceof Promise) result.catch(error => log.error("start:", error));
             return !!plugin.settingsTab;
@@ -3387,8 +3416,11 @@
             if (file) {
                 if (error !== undefined) return reject(new Error(error));
                 if (file === "pick") return resolve(parsed.cancelled ? null : (text ?? null));
-                if (file === "pickFiles") {
-                    return resolve(parsed.cancelled ? null : parsed.files.map(({ name, bytesBase64 }) => ({ name, bytes: base64ToBytes(bytesBase64) })));
+                if (file === "pickFiles" || file === "pickAudio") {
+                    return resolve(parsed.cancelled ? null : parsed.files.map(({ bytesBase64, ...picked }) => {
+                        if (file === "pickAudio") picked.preview = callbacks => equicord.audio.createAudioPlayer("blob:preview", callbacks, bytesBase64);
+                        return { ...picked, bytes: base64ToBytes(bytesBase64) };
+                    }));
                 }
                 if (file === "upload") return resolve({ size: parsed.size, chunk: host.takeUploadChunk(id) });
                 return resolve(Boolean(parsed.saved));
@@ -3407,6 +3439,7 @@
                 return resolve(Object.freeze({
                     url: finalUrl,
                     redirected: finalUrl !== url,
+                    bytesBase64: b64,
                     status,
                     ok: status >= 200 && status < 300,
                     headers: Object.freeze({ get: name => named.get(String(name).toLowerCase()) ?? null, has: name => named.has(String(name).toLowerCase()) }),

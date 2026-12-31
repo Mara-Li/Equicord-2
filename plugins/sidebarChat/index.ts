@@ -2,7 +2,7 @@ import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { addHeaderBarButton, updateHeaderBarButton } from "@api/HeaderBar";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, MessageStore, PermissionStore, RelationshipStore, UserStore } from "@api/Stores";
+import { ChannelStore, MessageStore, PermissionStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import { openChannel, openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -137,6 +137,15 @@ function panel(): Equicord.UiNode | null {
     const controls: Equicord.UiNode[] = [
         {
             type: "button",
+            id: "switch-sidebar-channel",
+            label: "Switch Channels",
+            icon: "icons/ArrowsLeftRight.svg",
+            variant: "secondary",
+            size: "small",
+            action: "switch",
+        },
+        {
+            type: "button",
             id: "open-sidebar-channel",
             label: isPopout ? "Close Popout" : "Popout Chat",
             icon: isPopout ? "icons/XSmall.svg" : "icons/WindowLaunch.svg",
@@ -144,27 +153,16 @@ function panel(): Equicord.UiNode | null {
             size: "small",
             action: "popout",
         },
-    ];
-    if (previousChannelId && previousChannelId !== activeChannelId) {
-        controls.push({
+        {
             type: "button",
-            id: "previous-sidebar-channel",
-            label: "Switch Channels",
-            icon: "icons/ArrowsLeftRight.svg",
-            variant: "secondary",
+            id: "close-sidebar",
+            label: "Close",
+            icon: "icons/XSmall.svg",
+            variant: "danger_secondary",
             size: "small",
-            action: "previous",
-        });
-    }
-    controls.push({
-        type: "button",
-        id: "close-sidebar",
-        label: "Close",
-        icon: "icons/XSmall.svg",
-        variant: "danger_secondary",
-        size: "small",
-        action: "close",
-    });
+            action: "close",
+        },
+    ];
 
     return {
         type: "stack",
@@ -339,8 +337,12 @@ definePlugin({
                             openChannel?.(activeChannelId, ChannelStore.getChannel(activeChannelId)?.guild_id ?? null, messageId);
                         }
                     } else if (action === "close") closeSidebar();
-                    else if (action === "previous" && previousChannelId) {
-                        void openSidebar(previousChannelId);
+                    else if (action === "switch") {
+                        const main = SelectedChannelStore.getChannelId() ?? channelId;
+                        if (!activeChannelId || !main || main === activeChannelId || !canOpenChannel(main)) return;
+                        if (openChannel?.(activeChannelId, ChannelStore.getChannel(activeChannelId)?.guild_id ?? null)) {
+                            void openSidebar(main);
+                        }
                     } else if ((action === "popout" || action === "open") && activeChannelId) {
                         togglePopoutChannel(activeChannelId);
                     } else if (activeChannelId && (!channelId || activeChannelId === channelId)) {

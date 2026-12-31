@@ -58,11 +58,11 @@ definePlugin({
         const guild = message.guild_id ?? channel?.guild_id;
         const key = guild && `${guild}:${author.id}`;
         const local = key && (updates.get(key) ?? message.member?.pronouns ?? profiles[key]);
-        const raw = local?.trim() || (updates.get(author.id) ?? author.pronouns ?? profiles[author.id]);
+        const raw = local || (updates.get(author.id) ?? author.pronouns ?? profiles[author.id]);
         const cleaned = raw?.trim().replace(/\n+/g, "");
         if (!cleaned) return null;
         const text = settings.store.pronounsFormat === "LOWERCASE" ? cleaned.toLowerCase() : cleaned;
-        return { type: "text", text, tooltip: "Pronouns", color: "muted", size: 12 };
+        return { type: "text", text: `• ${text}`, tooltip: "Pronouns", color: "muted", size: 12 };
     },
 
     gateway: {

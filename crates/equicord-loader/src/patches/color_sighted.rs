@@ -1,5 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::Value;
 
 use super::locate::functions_referencing;
 use crate::api::settings_model;
@@ -69,13 +71,26 @@ pub fn locate_color_sighted(image: &Image) -> Result<usize, String> {
     }
 }
 
+fn status_shape(status: u8, mobile: u8, typing: u8, settings: &BTreeMap<String, Value>) -> (u8, u8) {
+    if status != 0 && settings.get("plugins.ColorSighted.enabled") == Some(&Value::Bool(true)) {
+        return (0, 0);
+    }
+    if status != u8::MAX
+        && mobile == 1
+        && typing == 0
+        && settings.get("plugins.PlatformIndicators.enabled") == Some(&Value::Bool(true))
+        && settings.get("plugins.PlatformIndicators.colorMobileIndicator") != Some(&Value::Bool(false))
+    {
+        return (0, mobile);
+    }
+    (status, mobile)
+}
+
 extern "C" fn color_sighted_detour(out: *mut f32, avatar_size: usize, status: u8, is_mobile: u8, is_typing: u8) {
-    let (eff_status, eff_mobile) = if status != 0 && settings_model::get_or("plugins.ColorSighted.enabled", false) {
-        // Status 0 = Online (solid circle); force is_mobile = 0 so non-online mobile
-        // users don't get rendered as a phone icon. Real RGBA color is written by caller.
-        (0u8, 0u8)
-    } else {
+    let (eff_status, eff_mobile) = if status == 0 {
         (status, is_mobile)
+    } else {
+        settings_model::with_read(|settings| status_shape(status, is_mobile, is_typing, settings))
     };
     let orig = COLOR_SIGHTED_TRAMP.load(Ordering::Acquire);
     let f: extern "C" fn(*mut f32, usize, u8, u8, u8) = unsafe { std::mem::transmute(orig) };
@@ -128,6 +143,31 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_shape_preserves_typing_and_respects_color_sighted() {
+        let mut settings = BTreeMap::new();
+        assert_eq!(status_shape(1, 1, 0, &settings), (1, 1));
+        settings.insert("plugins.PlatformIndicators.enabled".into(), Value::Bool(true));
+        for status in [1, 2, 3, 4] {
+            assert_eq!(status_shape(status, 1, 0, &settings), (0, 1));
+            assert_eq!(status_shape(status, 0, 0, &settings), (status, 0));
+            assert_eq!(status_shape(status, 1, 1, &settings), (status, 1));
+        }
+        assert_eq!(status_shape(255, 1, 0, &settings), (255, 1));
+        settings.insert(
+            "plugins.PlatformIndicators.colorMobileIndicator".into(),
+            Value::Bool(false),
+        );
+        assert_eq!(status_shape(2, 1, 0, &settings), (2, 1));
+        settings.insert(
+            "plugins.PlatformIndicators.colorMobileIndicator".into(),
+            Value::Bool(true),
+        );
+        settings.insert("plugins.ColorSighted.enabled".into(), Value::Bool(true));
+        assert_eq!(status_shape(2, 1, 0, &settings), (0, 0));
+        assert_eq!(status_shape(0, 1, 0, &settings), (0, 1));
+    }
 
     #[test]
     fn locates_the_x86_sites() {

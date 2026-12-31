@@ -2,7 +2,7 @@ import { findGroupChildrenByChildId } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings, migratePluginSetting } from "@api/Settings";
-import { MessageStore, RelationshipStore, UserStore } from "@api/Stores";
+import { MessageStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { getLegacyUserSetting } from "@api/UserSettings";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
@@ -255,7 +255,7 @@ function resolveAuthorNameParts(
     isWebhook = false,
 ): RenderedPart[] | null {
     if (!author || typeof author.username !== "string") return null;
-    const streamerMode = Boolean(getLegacyUserSetting("streamer_mode", false));
+    const streamerMode = equicord.native.streamerMode?.() ?? Boolean(getLegacyUserSetting("streamer_mode", false));
     const userId = String(author.id ?? "");
     const isBot = Boolean(author.bot);
     const hasBotDisc = isBot && author.discriminator && !isNaN(Number(author.discriminator)) && Number(author.discriminator) !== 0;
@@ -407,11 +407,22 @@ function rewriteMessageNames(msg: Record<string, any>) {
     return Object.keys(patch).length ? patch : undefined;
 }
 
+function refreshNames(channelId = SelectedChannelStore.getChannelId()) {
+    if (!channelId) return;
+    for (const message of MessageStore.getMessages(channelId, 256)) {
+        if (!message?.id) continue;
+        const patch = rewriteMessageNames(message);
+        if (patch) updateMessage(channelId, message.id, patch);
+    }
+}
+
 async function saveCustomNickname(userId: string, nickname: string): Promise<void> {
     const trimmed = nickname.trim().slice(0, 32).trim();
     if (trimmed) customNicknames[userId] = trimmed;
     else delete customNicknames[userId];
     await DataStore.set(CUSTOM_NICKNAMES_KEY, customNicknames);
+    if (!running) return;
+    refreshNames();
     settings.store.triggerNameRerender = !settings.store.triggerNameRerender;
 }
 
@@ -458,7 +469,7 @@ definePlugin({
                             { id: "smyn-save", label: "Save", variant: "primary", action: "save" },
                             { id: "smyn-cancel", label: "Cancel", variant: "secondary", action: "cancel" },
                         ],
-                        onAction(action, value) {
+                        async onAction(action, value) {
                             if (action === "set-nickname") {
                                 draft = (value ?? "").slice(0, 32);
                                 modal.update({ body: buildBody() });
@@ -466,11 +477,11 @@ definePlugin({
                             }
                             if (action === "reset") {
                                 draft = "";
-                                void saveCustomNickname(userId, "");
+                                await saveCustomNickname(userId, "");
                                 modal.update({ body: buildBody() });
                                 return;
                             }
-                            if (action === "save") void saveCustomNickname(userId, draft);
+                            if (action === "save") await saveCustomNickname(userId, draft);
                             modal.close();
                         },
                     });
@@ -486,6 +497,7 @@ definePlugin({
         const saved = await DataStore.get<Record<string, string>>(CUSTOM_NICKNAMES_KEY);
         if (!running) return;
         customNicknames = saved && typeof saved === "object" ? { ...saved } : {};
+        if (Object.keys(customNicknames).length) refreshNames();
     },
 
     stop() {
@@ -499,15 +511,17 @@ definePlugin({
             renderedNames.clear();
         },
         "equicord:messages-loaded"({ channelId }: { channelId: string; }) {
-            if (!channelId) return;
-            for (const message of MessageStore.getMessages(channelId, 256)) {
-                if (!message?.id) continue;
-                const patch = rewriteMessageNames(message);
-                if (patch) updateMessage(channelId, message.id, patch);
-            }
+            refreshNames(channelId);
+        },
+        "equicord:streamer-mode"() {
+            refreshNames();
         },
         RELATIONSHIP_UPDATE() {
+            refreshNames();
             settings.store.triggerNameRerender = !settings.store.triggerNameRerender;
+        },
+        RELATIONSHIP_REMOVE() {
+            refreshNames();
         },
     },
 
@@ -531,6 +545,17 @@ definePlugin({
                 if (rewriteMemberPrimaryName(m, true)) changed = true;
             }
             if (changed) return chunk;
+        },
+        GUILD_MEMBER_LIST_UPDATE(data: Record<string, any>) {
+            if (!settings.store.memberList || !Array.isArray(data.ops)) return;
+            let changed = false;
+            for (const op of data.ops) {
+                if (rewriteMemberPrimaryName(op.item?.member, true)) changed = true;
+                for (const item of op.items ?? []) {
+                    if (rewriteMemberPrimaryName(item.member, true)) changed = true;
+                }
+            }
+            if (changed) return data;
         },
         VOICE_STATE_UPDATE(vs: Record<string, any>) {
             if (settings.store.voiceChannels && rewriteMemberPrimaryName(vs?.member, Boolean(vs?.guild_id))) return vs;

@@ -1,6 +1,6 @@
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { refreshMessageDecorations } from "@api/MessageDecorations";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migratePluginToSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
 import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
@@ -27,6 +27,35 @@ interface TagConfig {
 type TagConfigMap = Record<TagName, TagConfig>;
 
 let removeStyle: (() => void) | undefined;
+const memberRoles = new Map<string, string[] | null>();
+
+function updateMember(guildId: string, member: Record<string, any>, removed = false) {
+    const userId = member?.user?.id ?? member?.user_id;
+    if (!guildId || !userId || (!removed && !Array.isArray(member.roles))) return false;
+    const key = guildId + ":" + userId;
+    const previous = memberRoles.get(key);
+    if (removed ? previous === null : previous && previous.length === member.roles.length
+        && previous.every((role, i) => role === member.roles[i])) return false;
+    memberRoles.delete(key);
+    memberRoles.set(key, removed ? null : member.roles);
+    if (memberRoles.size > 4096) memberRoles.delete(memberRoles.keys().next().value!);
+    return true;
+}
+
+function memberChanged(data: Record<string, any>, event: string) {
+    if (!updateMember(data.guild_id, data, event === "GUILD_MEMBER_REMOVE")) return;
+    const userId = data.user?.id ?? data.user_id;
+    refreshMemberListDecorators(userId);
+    refreshMessageDecorations(userId);
+}
+
+function clearGuild({ id }: { id: string }) {
+    const count = memberRoles.size;
+    for (const key of memberRoles.keys()) {
+        if (key.startsWith(id + ":")) memberRoles.delete(key);
+    }
+    if (memberRoles.size !== count) refreshTags();
+}
 
 function refreshTags() {
     refreshMemberListDecorators();
@@ -69,8 +98,13 @@ function getTag(user: any, channel: any, isChat: boolean, message?: any): string
     if (!channel) return null;
 
     const configs = getTagConfigs();
-    const ownerId = GuildStore.getGuild(channel.guild_id ?? "")?.owner_id;
-    const perms = PermissionStore.computePermissions(channel, user.id, message?.member?.roles) ?? 0n;
+    const guild = GuildStore.getGuild(channel.guild_id ?? "");
+    const ownerId = guild?.owner_id;
+    const roles = memberRoles.get(channel.guild_id + ":" + user.id);
+    const snapshot = guild && roles !== undefined
+        ? { ...guild, members: [{ user_id: user.id, roles }] }
+        : message?.member?.roles;
+    const perms = PermissionStore.computePermissions(channel, user.id, snapshot) ?? 0n;
 
     for (const tag of TAG_DEFS) {
         if (isChat ? !configs[tag.name].showInChat : !configs[tag.name].showInNotChat) continue;
@@ -87,6 +121,8 @@ function getTag(user: any, channel: any, isChat: boolean, message?: any): string
 
     return null;
 }
+
+migratePluginToSettings(true, "MoreUserTags", "NoAppsAllowed", "noAppsAllowed");
 
 const settings = definePluginSettings({
     dontShowForBots: {
@@ -182,6 +218,31 @@ definePlugin({
     settings,
     start: updateAppTag,
     gateway: {
+        READY() {
+            memberRoles.clear();
+            refreshTags();
+        },
+        GUILD_CREATE: clearGuild,
+        GUILD_DELETE: clearGuild,
+        GUILD_MEMBER_ADD: memberChanged,
+        GUILD_MEMBER_UPDATE: memberChanged,
+        GUILD_MEMBER_REMOVE: memberChanged,
+        GUILD_MEMBERS_CHUNK({ guild_id, members }) {
+            if (!Array.isArray(members)) return;
+            let changed = false;
+            for (const member of members) if (updateMember(guild_id, member)) changed = true;
+            if (changed) refreshTags();
+        },
+        GUILD_MEMBER_LIST_UPDATE({ guild_id, ops }) {
+            if (!Array.isArray(ops)) return;
+            let changed = false;
+            for (const op of ops) {
+                for (const item of Array.isArray(op.items) ? op.items : [op.item]) {
+                    if (item?.member && updateMember(guild_id, item.member)) changed = true;
+                }
+            }
+            if (changed) refreshTags();
+        },
         GUILD_ROLE_CREATE: refreshTags,
         GUILD_ROLE_UPDATE: refreshTags,
         GUILD_ROLE_DELETE: refreshTags,
@@ -193,6 +254,7 @@ definePlugin({
         },
     },
     stop() {
+        memberRoles.clear();
         removeStyle?.();
         removeStyle = undefined;
     },

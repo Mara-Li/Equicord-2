@@ -523,6 +523,40 @@ pub(crate) fn paste_handler(image: &Image, entry: usize) -> Result<usize, String
 }
 
 fn locate(image: &Image, entry: usize) -> Result<Found, String> {
+    let key = format!("edit_attachments::{entry}");
+    image.cached_locate(
+        &key,
+        |f: &Found, w| {
+            w.code(f.begin);
+            w.usize(f.state.pane);
+            w.usize(f.state.message);
+            w.code(f.field.render);
+            w.usize(f.field.editor);
+            w.code(f.field.site);
+            w.code(f.field.child);
+            w.code(f.paste);
+        },
+        |r| {
+            Some(Found {
+                begin: r.code()?,
+                state: State {
+                    pane: r.usize()?,
+                    message: r.usize()?,
+                },
+                field: Field {
+                    render: r.code()?,
+                    editor: r.usize()?,
+                    site: r.code()?,
+                    child: r.code()?,
+                },
+                paste: r.code()?,
+            })
+        },
+        || locate_uncached(image, entry),
+    )
+}
+
+fn locate_uncached(image: &Image, entry: usize) -> Result<Found, String> {
     let begin = image
         .choose_in_file(&[b"src/chat/pane_edit.rs"], 75, Survivors::One, |(start, _)| Ok(start))
         .named("edit start")?;

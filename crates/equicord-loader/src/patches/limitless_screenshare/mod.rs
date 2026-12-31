@@ -14,6 +14,15 @@ pub mod presets;
 static SCREENSHARE_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
 pub fn locate_limitless_screenshare(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "limitless_screenshare",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || locate_limitless_screenshare_uncached(image),
+    )
+}
+
+fn locate_limitless_screenshare_uncached(image: &Image) -> Result<usize, String> {
     let f1 = functions_referencing(image, b"2026-05-frontier-tuning");
     let f2 = functions_referencing(image, b"useStreamSettingsItems");
     let mut hits = Vec::new();

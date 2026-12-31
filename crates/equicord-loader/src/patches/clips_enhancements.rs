@@ -1,13 +1,16 @@
+use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::locate::{functions_referencing, x86_entry};
+use super::locate::functions_referencing;
 use crate::api::settings_model;
+use crate::components::gpui;
+use crate::utils::arguments::{self, Abi};
 use crate::utils::flow::{self, Value};
 use crate::utils::hook::replace_direct_call;
-use crate::utils::image::Image;
-use crate::utils::ops::{Op, Target};
+use crate::utils::image::{Callees, Image, Slots};
+use crate::utils::ops::{self, Op, Target};
 
 const MENUS: [(&str, &[u32], &[u32]); 3] = [
     (
@@ -44,19 +47,26 @@ fn locate_menus(image: &Image) -> Result<(usize, Vec<Menu>), String> {
         return Err("clip length settings not unique".into());
     };
     let (_, end) = image.function_bounds(start).ok_or("missing clip settings body")?;
+    let abi = arguments::abi(image).map_err(|e| e.describe("clip settings"))?;
+    let first = usize::from(abi != Abi::Arm64);
     let mut menus = Vec::new();
     let mut builder = None;
     for (id, required, extra) in MENUS {
         let mut matches = Vec::new();
         flow::walk::<()>(image, start, end, |ins, state| {
             if let Op::Call(Target::Direct(target)) = ins.op
-                && let Value::Address(label) = state.argument(1)
-                && state.argument(2) == Value::Constant(id.len() as u64)
+                && matches!(state.value(flow::output_register(abi)), Value::Stack(_))
+                && let Value::Address(label) = state.argument(first)
+                && state.argument(first + 1) == Value::Constant(id.len() as u64)
                 && image.read(label, id.len()) == Some(id.as_bytes())
-                && let Value::Address(options) = state.argument(5)
-                && let Value::Constant(count @ 1..=64) = state.argument(6)
-                && matches!(state.argument(8), Value::Address(_))
-                && matches!(state.argument(10), Value::Address(_))
+                && let Value::Address(options) = state.argument(first + 4)
+                && let Value::Constant(count @ 1..=64) = state.argument(first + 5)
+                && match state.argument(first + 7) {
+                    Value::Address(_) => true,
+                    Value::Static(slot) => image.slot(slot, Slots::InCode).is_some(),
+                    _ => false,
+                }
+                && matches!(state.argument(first + 9), Value::Address(_))
             {
                 matches.push((ins.at, target, options, count as usize));
             }
@@ -86,28 +96,56 @@ fn locate_menus(image: &Image) -> Result<(usize, Vec<Menu>), String> {
             choices: choices(&native, extra),
         });
     }
-    let target = x86_entry(image, builder.ok_or("missing clip dropdown")?, 13)?;
+    let target = builder.ok_or("missing clip dropdown")?;
+    let slots = if abi == Abi::Arm64 { 11 } else { 13 };
+    arguments::forwards(image, target, slots).map_err(|e| e.describe("clip dropdown"))?;
+    let (_, end) = image.function_bounds(target).ok_or("missing clip dropdown body")?;
+    let calls = image.branches_of(target, Callees::DIRECT_AND_SLOT_CALLS);
+    let mut result = None;
+    let mut packed_index_and_generation = false;
+    flow::walk_with_output::<()>(image, target, end, |ins, state| {
+        if let Op::Load {
+            mem,
+            size: 4,
+            pair: Some(_),
+            ..
+        } = ins.op
+            && state.address(mem, 0) == Value::Stack(16)
+        {
+            packed_index_and_generation = true;
+        }
+        if let Op::Call(_) = ins.op
+            && state.value(flow::output_register(abi)) == Value::Output
+            && let Some(&(_, to)) = calls.iter().find(|&&(at, _)| at == ins.at)
+        {
+            result = Some(to);
+        }
+        ControlFlow::Continue(())
+    });
+    if abi == Abi::Arm64 && !packed_index_and_generation {
+        return Err("missing packed clip index and generation".into());
+    }
+    let mut output = result.ok_or("clip dropdown return missing")?;
+    for _ in 0..3 {
+        output = match ops::code(image, output, output + 8).first().map(|i| i.op) {
+            Some(Op::Jump(Target::Direct(to))) => to,
+            Some(Op::Jump(Target::Slot(slot))) => image.slot(slot, Slots::InCode).ok_or("clip return thunk missing")?,
+            _ => break,
+        };
+    }
+    if output != gpui::locate::basics(image)?.into_any {
+        return Err("clip dropdown does not return an AnyElement".into());
+    }
     Ok((target, menus))
 }
 
-type Dropdown = unsafe extern "C-unwind" fn(
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    u32,
-    usize,
-    u8,
-    usize,
-    u32,
-    u32,
-) -> usize;
+#[repr(C)]
+struct Element(MaybeUninit<[usize; 4]>);
+
+type Dropdown =
+    unsafe extern "C-unwind" fn(usize, usize, usize, usize, usize, usize, u32, usize, u8, usize, u32, u32) -> Element;
 
 unsafe extern "C-unwind" fn dropdown(
-    out: usize,
     id: usize,
     len: usize,
     title: usize,
@@ -120,7 +158,7 @@ unsafe extern "C-unwind" fn dropdown(
     select: usize,
     index: u32,
     generation: u32,
-) -> usize {
+) -> Element {
     let (options, count) = if settings_model::get_or("plugins.ClipsEnhancements.enabled", false)
         && let Some(menus) = MENUS_READY.get()
         && let Some(menu) = menus
@@ -131,11 +169,11 @@ unsafe extern "C-unwind" fn dropdown(
     } else {
         (options, count)
     };
-    // SAFETY: the three calls share a verified Win64 builder. MENUS_READY owns the u32 slices for the process lifetime.
+    // SAFETY: the three calls share a verified builder. MENUS_READY owns the u32 slices for the process lifetime.
     unsafe {
         let build: Dropdown = std::mem::transmute(BUILDER.load(Ordering::Acquire));
         build(
-            out, id, len, title, help, options, count, current, label, disabled, select, index, generation,
+            id, len, title, help, options, count, current, label, disabled, select, index, generation,
         )
     }
 }
@@ -177,7 +215,6 @@ fn adds_sorted_clip_options_once_and_keeps_source_last() {
 #[test]
 fn clip_dropdown_only_substitutes_known_options_while_enabled() {
     unsafe extern "C-unwind" fn capture(
-        out: usize,
         id: usize,
         len: usize,
         title: usize,
@@ -190,8 +227,8 @@ fn clip_dropdown_only_substitutes_known_options_while_enabled() {
         select: usize,
         index: u32,
         generation: u32,
-    ) -> usize {
-        assert_eq!([out, id, len, title, help, label, select], [1, 2, 3, 4, 5, 9, 11]);
+    ) -> Element {
+        assert_eq!([id, len, title, help, label, select], [2, 3, 4, 5, 9, 11]);
         assert_eq!((current, disabled, index, generation), (60, 1, 12, 13));
         if options != 6 {
             // SAFETY: the only other slice is owned by the installed test menu.
@@ -200,7 +237,7 @@ fn clip_dropdown_only_substitutes_known_options_while_enabled() {
                 [30, 45, 60]
             );
         }
-        count
+        Element(MaybeUninit::new([count, label, select, generation as usize]))
     }
 
     let _home = settings_model::tests::Home::new("clip-dropdown");
@@ -218,19 +255,22 @@ fn clip_dropdown_only_substitutes_known_options_while_enabled() {
     for (enabled, count, expected) in [(true, 2, 3), (true, 1, 1), (false, 2, 2)] {
         settings_model::set("plugins.ClipsEnhancements.enabled", enabled);
         // SAFETY: capture treats the forwarded arguments as numbers and never dereferences the sentinel.
-        let result = unsafe { dropdown(1, 2, 3, 4, 5, 6, count, 60, 9, 1, 11, 12, 13) };
-        assert_eq!(result, expected);
+        let result = unsafe { dropdown(2, 3, 4, 5, 6, count, 60, 9, 1, 11, 12, 13) };
+        // SAFETY: capture initializes all four words.
+        assert_eq!(unsafe { result.0.assume_init() }, [expected, 9, 11, 13]);
     }
 }
 
 #[test]
 fn locates_clip_settings() {
-    let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-        return;
-    };
-    let (builder, menus) = locate_menus(&image).unwrap();
-    let mut pins = crate::utils::pins::Pins::open(&image, "clips_enhancements");
-    pins.address("dropdown", builder);
-    pins.addresses("menu", menus.iter().map(|menu| menu.site));
-    pins.addresses("options", menus.iter().map(|menu| menu.original));
+    for var in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        let Some((_memory, image)) = crate::utils::image::testing::load(var) else {
+            continue;
+        };
+        let (builder, menus) = locate_menus(&image).unwrap_or_else(|e| panic!("{var}: {e}"));
+        let mut pins = crate::utils::pins::Pins::open(&image, "clips_enhancements");
+        pins.address("dropdown", builder);
+        pins.addresses("menu", menus.iter().map(|menu| menu.site));
+        pins.addresses("options", menus.iter().map(|menu| menu.original));
+    }
 }

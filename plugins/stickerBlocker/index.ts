@@ -199,24 +199,14 @@ function stickerMenuItem(id: string, channelId?: string | null) {
 }
 
 const messageContextMenuPatch: NavContextMenuPatchCallback = (children, { channelId, messageId, stickerId }) => {
-    if (!channelId || !messageId) return;
+    if (!channelId || !messageId || !stickerId) return;
     const msg = MessageStore.getMessage(channelId, messageId);
-    const items: any[] = Array.isArray(msg?.sticker_items) ? msg.sticker_items : [];
-    const candidates = [...items, ...removedByMessage.get(messageId)?.stickers ?? []]
-        .filter(s => s?.id && s.format_type !== 3 && (!stickerId || s.id === stickerId));
-    if (!candidates.length) return;
+    const sticker = msg?.sticker_items?.find((s: Sticker) => s.id === stickerId)
+        ?? msg?.stickers?.find((s: Sticker) => s.id === stickerId)
+        ?? removedByMessage.get(messageId)?.stickers.find(s => s.id === stickerId);
+    if (!sticker || sticker.format_type === 3) return;
     const group = findGroupChildrenByChildId("copy-link", children) ?? children;
-    if (candidates.length === 1) {
-        group.push(stickerMenuItem(candidates[0].id, channelId));
-        return;
-    }
-    group.push({
-        id: "sticker-blocker", label: "Stickers",
-        children: candidates.map(sticker => {
-            const item = stickerMenuItem(sticker.id, channelId);
-            return { ...item, id: item.id + "-" + sticker.id, label: item.label + ": " + (sticker.name || sticker.id) };
-        }),
-    });
+    group.push(stickerMenuItem(stickerId, channelId));
 };
 
 definePlugin({

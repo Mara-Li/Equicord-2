@@ -22,6 +22,15 @@ pub fn open(image: &Image) -> String {
 }
 
 fn evaluator(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "app_access::evaluator",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || evaluator_uncached(image),
+    )
+}
+
+fn evaluator_uncached(image: &Image) -> Result<usize, String> {
     let mut readers: Vec<usize> = image
         .find(b"-phoenix-app-access")
         .into_iter()

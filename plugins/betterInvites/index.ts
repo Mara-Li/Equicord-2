@@ -113,13 +113,15 @@ definePlugin({
                     nodes.push({
                         type: "row",
                         gap: 4,
+                        wrap: true,
+                        marginBottom: 5,
                         align: "center",
                         children: [
                             {
-                                type: "row", action: openUserProfile ? info.inviterId : undefined,
+                                type: "row", flexShrink: 0, action: openUserProfile ? info.inviterId : undefined,
                                 children: [{ type: "avatar", userId: info.inviterId, name: info.inviterName, src: info.inviterAvatar, size: 18 }],
                             },
-                            { type: "text", text, size: 14 },
+                            { type: "text", text, size: 14, color: "theme:text-subtle", flexGrow: 1 },
                         ],
                     });
                 }
@@ -127,7 +129,7 @@ definePlugin({
                     const expires = Math.round(Date.parse(info.expiresAt) / 1000);
                     if (Number.isFinite(expires)) {
                         nodes.push({
-                            type: "icon", icon: "icons/CircleInformation.svg", color: "muted", size: 18,
+                            type: "icon", icon: "icons/CircleInformation.svg", color: "theme:text-muted", size: 18,
                             tooltip: `This invite will expire <t:${expires}:R>`,
                         });
                     }

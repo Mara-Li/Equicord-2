@@ -1,7 +1,7 @@
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, PermissionStore, UserStore, VoiceActions, VoiceStateStore } from "@api/Stores";
+import { ChannelStore, MediaEngineStore, PermissionStore, UserStore, VoiceActions, VoiceStateStore } from "@api/Stores";
 import { EquicordDevs, PermissionsBits } from "@utils/constants";
 import { confirmAction } from "@utils/modal";
 import { openChannel, openExternal, showToast } from "@utils/native";
@@ -41,22 +41,21 @@ const settings = definePluginSettings({
             { label: "Left", value: "left", default: true },
             { label: "Right", value: "right" },
         ],
-        hidden: true,
     },
 });
 
 definePlugin({
     name: "VoiceButtons",
-    description: "Adds chat, mute and deafen buttons to voice participants in member and DM lists.",
+    description: "Adds chat, mute and deafen buttons to voice participants.",
     tags: ["Servers", "Utility", "Voice"],
     authors: [EquicordDevs.nicola02nb, EquicordDevs.omaw],
     settings,
 
-    renderMemberListDecorator({ user, guildId }) {
+    renderVoiceUserDecorator({ user }) {
         const targetId = user?.id;
         if (!targetId) return null;
         const voice = VoiceStateStore.getVoiceStateForUser(targetId);
-        if (!voice?.channel_id || (guildId && voice.guild_id !== guildId)) return null;
+        if (!voice?.channel_id) return null;
         const channelId = voice.channel_id;
         const self = targetId === UserStore.getCurrentUser()?.id;
         const options = settings.store;
@@ -65,6 +64,11 @@ definePlugin({
         const handle = user.username ? "@" + user.username : targetId;
         const displayName = options.whichNameToShow === "global" ? user.global_name || handle
             : options.whichNameToShow === "both" && user.global_name ? user.global_name + " / " + handle : handle;
+
+        function useServer(channel: any, deafen: boolean) {
+            return channel?.guild_id && settings.store.useServer && (!self || settings.store.serverSelf)
+                && PermissionStore.can(deafen ? PermissionsBits.DEAFEN_MEMBERS : PermissionsBits.MUTE_MEMBERS, channel);
+        }
 
         async function run(action: "chat" | "mute" | "deafen") {
             const state = VoiceStateStore.getVoiceStateForUser(targetId);
@@ -95,7 +99,7 @@ definePlugin({
             const deafen = action === "deafen";
             const channel = ChannelStore.getChannel(state.channel_id);
             const guildId = state.guild_id || channel?.guild_id;
-            const canUseServer = Boolean(guildId && settings.store.useServer && PermissionStore.can(deafen ? PermissionsBits.DEAFEN_MEMBERS : PermissionsBits.MUTE_MEMBERS, channel) && (!self || settings.store.serverSelf));
+            const canUseServer = useServer(channel, deafen);
             if (self && !canUseServer) {
                 if (deafen) VoiceActions.toggleSelfDeaf();
                 else VoiceActions.toggleSelfMute();
@@ -122,15 +126,23 @@ definePlugin({
         }
 
         const buttons: Equicord.MemberListDecoration[] = [];
-        for (const [action, enabled, icon, label] of [
-            ["chat", options.showChatButton, "Chat", "Message"],
-            ["mute", options.showMuteButton, "MicrophoneSlash", "Mute / Unmute"],
-            ["deafen", options.showDeafenButton, "HeadphonesSlash", "Deafen / Undeafen"],
+        const channel = ChannelStore.getChannel(channelId);
+        const serverMute = useServer(channel, false);
+        const serverDeafen = useServer(channel, true);
+        const muted = serverMute ? voice.mute : self && MediaEngineStore.isSelfMute();
+        const deafened = serverDeafen ? voice.deaf : self && MediaEngineStore.isSelfDeaf();
+        const name = self ? "yourself" : displayName;
+        const mute = serverMute ? (muted ? "Unserver Mute" : "Server Mute") : muted ? "Unmute" : "Mute";
+        const deafen = serverDeafen ? (deafened ? "Unserver Deafen" : "Server Deafen") : deafened ? "Undeafen" : "Deafen";
+        for (const [action, enabled, icon, tooltip, active] of [
+            ["chat", options.showChatButton, "Chat", self ? "Navigate to DMs" : "Open DMs with " + displayName, false],
+            ["mute", options.showMuteButton, muted ? "MicrophoneSlash" : "Microphone", mute + " " + name, muted],
+            ["deafen", options.showDeafenButton, deafened ? "HeadphonesSlash" : "Headphones", deafen + " " + name, deafened],
         ] as const) {
             if (!enabled) continue;
             buttons.push({
-                icon: "icons/" + icon + ".svg", size: 16, color: disabled ? "muted" : "default",
-                tooltip: disabled ? undefined : label + " " + displayName,
+                icon: "icons/" + icon + ".svg", size: 16, color: disabled ? "muted" : active ? "danger" : "default",
+                tooltip: disabled ? undefined : tooltip,
                 onClick: disabled ? undefined : () => void run(action),
             });
         }

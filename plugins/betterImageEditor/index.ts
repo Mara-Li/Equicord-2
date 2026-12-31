@@ -289,7 +289,7 @@ function importAll(json: string, limit: number): Promise<number> {
                     continue;
                 }
                 const shelfKey = `${picture.kind}:${picture.group}:${picture.sig}`;
-                if (known.has(shelfKey)) continue;
+                if (known.has(shelfKey) || !decodeDataUrlInfo(file) || !decodeDataUrlInfo(thumb)) continue;
 
                 const id = makeId();
                 known.add(shelfKey);

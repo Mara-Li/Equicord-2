@@ -1,30 +1,72 @@
 //! UserPFP overrides for avatars rendered by plugin controls.
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::RwLock;
 
 use serde_json::Value;
 
 use crate::api::{settings_model, state};
+use crate::components::artwork;
 
 static AVATARS: RwLock<Option<HashMap<u64, String>>> = RwLock::new(None);
 
 pub(crate) fn set(args: &Value) -> Result<Value, String> {
-    let next = match &args[0] {
+    let next: Option<HashMap<u64, String>> = match &args[0] {
         Value::Null => None,
         Value::Object(entries) => Some(
             entries
                 .iter()
                 .filter_map(|(id, url)| {
-                    let url = url.as_str().filter(|url| url.starts_with("https://"))?;
-                    Some((id.parse().ok()?, url.to_owned()))
+                    let id = id.parse().ok()?;
+                    let url = url.as_str()?;
+                    if url.starts_with("https://") {
+                        return Some((id, url.to_owned()));
+                    }
+                    let (prefix, data) = url.split_once(',')?;
+                    let (format, ext) = match prefix {
+                        "data:image/png;base64" => (image::ImageFormat::Png, "png"),
+                        "data:image/jpeg;base64" => (image::ImageFormat::Jpeg, "jpg"),
+                        _ => return None,
+                    };
+                    if data.len() > 4 * 1024 * 1024 {
+                        return None;
+                    }
+                    let bytes = crate::bridge::b64_decode(data);
+                    let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+                    if !matches!(reader.into_dimensions(), Ok((1..=4096, 1..=4096))) {
+                        return None;
+                    }
+                    let mut hash = DefaultHasher::new();
+                    bytes.hash(&mut hash);
+                    let path = format!("equicord/userpfp/{id}-{}.{ext}", hash.finish());
+                    artwork::add(path.clone(), bytes);
+                    Some((id, path))
                 })
                 .collect(),
         ),
         _ => return Err("Expected a map of user IDs to avatar URLs or null".into()),
     };
-    *AVATARS.write().unwrap_or_else(|err| err.into_inner()) = next;
+    let mut avatars = AVATARS.write().unwrap_or_else(|err| err.into_inner());
+    if let Some(previous) = avatars.take() {
+        for (id, path) in previous {
+            if path.starts_with("equicord/userpfp/") && next.as_ref().and_then(|map| map.get(&id)) != Some(&path) {
+                artwork::remove(&path);
+            }
+        }
+    }
+    *avatars = next;
+    drop(avatars);
     crate::components::gpui::redraw_workspace();
     Ok(Value::Bool(true))
+}
+
+pub(crate) fn asset(url: &str) -> Option<&str> {
+    if url.starts_with("equicord/userpfp/") {
+        return Some(url);
+    }
+    url.starts_with("https://")
+        .then(|| super::notifications::loaded_image(url))?
+        .map(|(path, _)| path)
 }
 
 pub(crate) fn source(user: u64, original: Option<&str>) -> Option<String> {

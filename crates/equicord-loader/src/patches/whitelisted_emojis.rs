@@ -62,7 +62,8 @@ struct Whitelist {
     unicode: bool,
     server: bool,
     names: BTreeSet<String>,
-    ids: BTreeSet<usize>,
+    manual_ids: BTreeSet<usize>,
+    guild_emojis: Option<BTreeSet<usize>>,
 }
 
 impl Whitelist {
@@ -77,8 +78,11 @@ impl Whitelist {
             && let Some(serde_json::Value::Array(saved)) = datastore::get(None, "whitelisted-emojis")
         {
             for item in saved {
-                if let Some(id) = item["id"].as_str().and_then(|id| id.parse().ok()) {
-                    list.ids.insert(id);
+                if let Some(id) = item["id"].as_str()
+                    && (item["name"] == id || item["name"].is_null())
+                    && let Ok(id) = id.parse()
+                {
+                    list.manual_ids.insert(id);
                 }
                 for key in ["name", "surrogates"] {
                     if let Some(value) = item[key].as_str() {
@@ -90,28 +94,25 @@ impl Whitelist {
         if settings_model::get_or("plugins.NoServerEmojis.enabled", false) {
             let scope = settings_model::value("plugins.NoServerEmojis.shownEmojis");
             match scope.as_ref().and_then(|value| value.as_str()).unwrap_or("onlyUnicode") {
-                "onlyUnicode" => {
-                    list.server = true;
-                    list.ids.clear();
-                }
+                "onlyUnicode" => list.guild_emojis = Some(BTreeSet::new()),
                 "currentServer" => {
                     let channel = extensions::live_context().channel_id;
                     let guild = state::channel_guild_id(channel)
                         .map(|id| state::query("guild", &id.to_string(), ""))
                         .unwrap_or_default();
-                    list.ids = guild["emojis"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|emoji| emoji["id"].as_str()?.parse().ok())
-                        .filter(|id| !list.server || list.ids.contains(id))
-                        .collect();
-                    list.server = true;
+                    list.guild_emojis = Some(
+                        guild["emojis"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|emoji| emoji["id"].as_str()?.parse().ok())
+                            .collect(),
+                    );
                 }
                 _ => {}
             }
         }
-        (list.unicode || list.server).then_some(list)
+        (list.unicode || list.server || list.guild_emojis.is_some()).then_some(list)
     }
 }
 
@@ -132,7 +133,26 @@ unsafe fn filter(
         let keep = match entry.kind {
             2 if list.unicode => unicode(unsafe { entry.data[0].assume_init() })
                 .is_none_or(|(emoji, name)| list.names.contains(emoji) || list.names.contains(name)),
-            0 | 1 if list.server => list.ids.contains(&unsafe { entry.data[3].assume_init() }),
+            0 | 1 => {
+                let id = unsafe { entry.data[3].assume_init() };
+                if list.guild_emojis.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                    continue;
+                }
+                if !list.server || list.manual_ids.contains(&id) {
+                    true
+                } else {
+                    // SAFETY: the custom emoji formatter borrows this pointer and length as its name argument.
+                    let name = unsafe {
+                        let ptr = entry.data[1].assume_init() as *const u8;
+                        let len = entry.data[2].assume_init();
+                        if ptr.is_null() || !(1..=128).contains(&len) {
+                            continue;
+                        }
+                        std::slice::from_raw_parts(ptr, len)
+                    };
+                    std::str::from_utf8(name).is_ok_and(|name| list.names.contains(name))
+                }
+            }
             _ => true,
         };
         if keep {
@@ -265,11 +285,29 @@ fn locate(image: &Image) -> Result<Targets, String> {
     let mut tone = false;
     let mut custom = false;
     let mut stride = false;
-    flow::walk::<()>(image, extend, end, |ins, _| {
+    flow::walk::<()>(image, extend, end, |ins, state| {
         match ins.op {
             Op::Address { target, .. } => {
                 tone |= image.read(target + 2, 12) == Some(b"::skin-tone-");
-                custom |= image.read(target, 13) == Some(b"a\x01<\xc0\x01:\xc0\x01:\xc0\x01>\0");
+            }
+            Op::Call(_) => {
+                if let Value::Address(format) = state.argument(1)
+                    && image.read(format, 12) == Some(b"\x01<\xc0\x01:\xc0\x01:\xc0\x01>\0")
+                    && let Value::Stack(args) = state.argument(2)
+                    && let Value::Stack(name) = state.pointee(Value::Stack(args + 16))
+                    && let Value::Stack(id) = state.pointee(Value::Stack(args + 32))
+                    && let Value::Address(display) = state.pointee(Value::Stack(args + 8))
+                    && state.pointee(Value::Stack(args + 24)) == Value::Address(display)
+                    && let Value::Loaded {
+                        from,
+                        offset: 64,
+                        size: 8,
+                    } = state.pointee(Value::Stack(id))
+                {
+                    custom |= [(name, 48), (name + 8, 56)].into_iter().all(|(slot, offset)| {
+                        state.pointee(Value::Stack(slot)) == Value::Loaded { from, offset, size: 8 }
+                    });
+                }
             }
             Op::Load { dst, mem, size, .. } => {
                 fields.insert((mem.base, mem.accessed(), size));
@@ -406,7 +444,7 @@ fn no_server_emojis_limits_suggestions_to_the_active_guild() {
     settings_model::set(enabled, true);
     settings_model::remove(scope);
     let list = Whitelist::current().unwrap();
-    assert!(list.server && !list.unicode && list.ids.is_empty());
+    assert!(!list.server && !list.unicode && list.guild_emojis == Some(BTreeSet::new()));
     settings_model::put(scope, json!("all"));
     assert!(Whitelist::current().is_none());
     settings_model::put(scope, json!("currentServer"));
@@ -416,16 +454,36 @@ fn no_server_emojis_limits_suggestions_to_the_active_guild() {
         {"id":"300000000000000012","channels":[{"id":"300000000000000013","type":0}],"emojis":[{"id":"21"}]}
     ]}).to_string());
     extensions::record_active_channel(300000000000000011);
-    assert_eq!(Whitelist::current().unwrap().ids, BTreeSet::from([20, 22]));
+    assert_eq!(
+        Whitelist::current().unwrap().guild_emojis.unwrap(),
+        BTreeSet::from([20, 22])
+    );
     state::ingest(
         "GUILD_EMOJIS_UPDATE",
         r#"{"guild_id":"300000000000000010","emojis":[{"id":"23"}]}"#,
     );
-    assert_eq!(Whitelist::current().unwrap().ids, BTreeSet::from([23]));
+    assert_eq!(
+        Whitelist::current().unwrap().guild_emojis.unwrap(),
+        BTreeSet::from([23])
+    );
     extensions::record_active_channel(300000000000000013);
-    assert_eq!(Whitelist::current().unwrap().ids, BTreeSet::from([21]));
+    assert_eq!(
+        Whitelist::current().unwrap().guild_emojis.unwrap(),
+        BTreeSet::from([21])
+    );
+    state::ingest(
+        "THREAD_LIST_SYNC",
+        r#"{"guild_id":"300000000000000010","threads":[{"id":"300000000000000014","type":11,"parent_id":"300000000000000011"}]}"#,
+    );
+    extensions::record_active_channel(300000000000000014);
+    assert_eq!(
+        Whitelist::current().unwrap().guild_emojis.unwrap(),
+        BTreeSet::from([23])
+    );
+    state::ingest("THREAD_DELETE", r#"{"id":"300000000000000014"}"#);
+    assert!(Whitelist::current().unwrap().guild_emojis.unwrap().is_empty());
     extensions::clear_active_channel();
-    assert!(Whitelist::current().unwrap().ids.is_empty());
+    assert!(Whitelist::current().unwrap().guild_emojis.unwrap().is_empty());
     for key in [enabled, scope, whitelist] {
         settings_model::remove(key);
     }
@@ -484,27 +542,28 @@ fn whitelisted_emojis_keep_the_order_and_release_only_excluded_results() {
             entry.kind = 99;
         }
     }
-    let list = Whitelist {
-        names: BTreeSet::from(["fire".into()]),
-        ids: BTreeSet::from([20]),
-        ..Default::default()
-    };
-    for (unicode, server, expected) in [
-        (false, false, vec![10, 11, 20, 21, 22]),
-        (true, false, vec![11, 20, 21, 22]),
-        (false, true, vec![10, 11, 20, 22]),
-        (true, true, vec![11, 20, 22]),
+    for (unicode, server, guild_emojis, expected) in [
+        (false, false, None, vec![10, 11, 20, 21, 22, 23, 24]),
+        (true, false, None, vec![11, 20, 21, 22, 23, 24]),
+        (false, true, None, vec![10, 11, 20, 22, 23, 24]),
+        (true, true, None, vec![11, 20, 22, 23, 24]),
+        (true, true, Some(BTreeSet::from([21, 23])), vec![11, 22, 23]),
+        (false, true, Some(BTreeSet::new()), vec![10, 11, 22]),
     ] {
         let list = Whitelist {
             unicode,
             server,
-            names: list.names.clone(),
-            ids: list.ids.clone(),
+            names: BTreeSet::from(["fire".into(), "wave".into()]),
+            manual_ids: BTreeSet::from([24]),
+            guild_emojis,
         };
-        let mut entries = [(2, 10), (2, 11), (0, 20), (1, 21), (2, 22)].map(|(kind, id)| Entry {
-            prefix: [MaybeUninit::uninit(); 32],
-            kind,
-            data: [MaybeUninit::new(id); 5],
+        let mut entries = [(2, 10), (2, 11), (0, 20), (1, 21), (2, 22), (1, 23), (0, 24)].map(|(kind, id)| {
+            let name = if matches!(id, 20 | 23) { "wave" } else { "Wave" };
+            Entry {
+                prefix: [MaybeUninit::uninit(); 32],
+                kind,
+                data: [id, name.as_ptr() as usize, name.len(), id, 0].map(MaybeUninit::new),
+            }
         });
         let mut results = Results {
             capacity: entries.len(),
@@ -524,7 +583,7 @@ fn whitelisted_emojis_keep_the_order_and_release_only_excluded_results() {
                 release,
             );
         }
-        // SAFETY: each synthetic entry stores its ID in every data word.
+        // SAFETY: each synthetic entry stores its ID in the first word.
         let kept: Vec<_> = entries[..results.len]
             .iter()
             .map(|e| unsafe { e.data[0].assume_init() })

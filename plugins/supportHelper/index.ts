@@ -1,15 +1,18 @@
+import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccessories";
 import { isPluginEnabled, plugins } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
 import { Settings } from "@api/Settings";
-import { UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, MessageStore, PermissionStore, UserStore } from "@api/Stores";
 import { getUserSettingLazy } from "@api/UserSettings";
-import { Devs, EquicordDevs } from "@utils/constants";
+import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import { log } from "@utils/Logger";
 import { showAlert } from "@utils/modal";
-import { getDebugInfo } from "@utils/native";
+import { getDebugInfo, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const GUILD_ID = "1173279886065029291";
+const SUPPORT_CHANNEL_ID = "1297590739911573585";
+const HELPER_ROLE = "1509542478905213088";
 const ShowCurrentGame = getUserSettingLazy<boolean>("status", "showCurrentGame")!;
 const ShowEmbeds = getUserSettingLazy<boolean>("textAndImages", "renderEmbeds")!;
 const PLATFORM_NAMES: Record<string, string> = { windows: "Windows", linux: "Linux", macos: "MacOS" };
@@ -20,6 +23,17 @@ function isAnyPluginDev(id: string | undefined) {
 
 function canUseCommands(ctx: Equicord.CommandContext) {
     return isAnyPluginDev(UserStore.getCurrentUser()?.id) || ctx.guild?.id === GUILD_ID;
+}
+
+function isSupportRequest(message: Record<string, any> | undefined) {
+    if (message?.channel_id !== SUPPORT_CHANNEL_ID || message.vencordEmbeddedBy || !message.author?.id) return false;
+    if (!message.content?.includes("/equicord-debug") && !message.content?.includes("/equicord-plugins")) return false;
+    const channel = ChannelStore.getChannel(SUPPORT_CHANNEL_ID);
+    if (channel?.guild_id !== GUILD_ID || !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return false;
+    const member = GuildStore.getGuild(GUILD_ID)?.members?.find(
+        (m: { user?: { id: string }; user_id?: string }) => (m.user?.id ?? m.user_id) === message.author.id,
+    );
+    return (member?.roles ?? message.member?.roles)?.includes(HELPER_ROLE) === true;
 }
 
 function generateDebugInfoMessage() {
@@ -153,6 +167,38 @@ definePlugin({
     description: "Helps us provide support to you",
     authors: [Devs.Ven],
     tags: ["Utility"],
+
+    start() {
+        addMessageAccessory("SupportHelper", ({ message }) => {
+            if (!isSupportRequest(message)) return null;
+            return {
+                type: "row", gap: 8,
+                children: [
+                    { type: "button", id: "vc-dbg", label: "Run /equicord-debug", variant: "secondary", action: "debug" },
+                    { type: "button", id: "vc-plg-list", label: "Run /equicord-plugins", variant: "secondary", action: "plugins" },
+                ],
+            };
+        }, undefined, async ({ action, channelId, messageId }) => {
+            if (channelId !== SUPPORT_CHANNEL_ID || !messageId || (action !== "debug" && action !== "plugins")) return;
+            if (!isSupportRequest(MessageStore.getMessage(channelId, messageId))) return;
+            const result = action === "debug" ? generateDebugInfoMessage() : generatePluginList();
+            if (typeof result === "string") {
+                await RestAPI.post({ url: `/channels/${channelId}/messages`, body: { content: result } });
+                return;
+            }
+            try {
+                await uploadPluginListFile(channelId, result.fileContent, result.filename);
+                showToast?.("Plugin list uploaded successfully!", "success");
+            } catch (e) {
+                log.error("Failed to upload plugin list:", e);
+                showToast?.("Failed to upload plugin list", "critical");
+            }
+        });
+    },
+
+    stop() {
+        removeMessageAccessory("SupportHelper");
+    },
 
     commands: [
         {

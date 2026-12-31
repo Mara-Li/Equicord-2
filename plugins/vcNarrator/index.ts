@@ -47,10 +47,10 @@ function formatTemplate(
     nickname = displayName,
 ): string {
     return template
-        .replace(/\{\{USER\}\}/gi, cleanName(user) || (user ? "Someone" : ""))
-        .replace(/\{\{DISPLAY_NAME\}\}/gi, cleanName(displayName) || (displayName ? "Someone" : ""))
-        .replace(/\{\{NICKNAME\}\}/gi, cleanName(nickname) || (nickname ? "Someone" : ""))
-        .replace(/\{\{CHANNEL\}\}/gi, cleanName(channel) || "channel")
+        .replaceAll("{{USER}}", cleanName(user) || (user ? "Someone" : ""))
+        .replaceAll("{{CHANNEL}}", cleanName(channel) || "channel")
+        .replaceAll("{{DISPLAY_NAME}}", cleanName(displayName) || (displayName ? "Someone" : ""))
+        .replaceAll("{{NICKNAME}}", cleanName(nickname) || (nickname ? "Someone" : ""))
         .trim();
 }
 
@@ -243,23 +243,24 @@ definePlugin({
     tags: ["Voice", "Accessibility"],
     settings,
     settingsAboutComponent(): Equicord.UiNode {
+        const examples: Equicord.UiNode[] = voices?.some(v => /^en(-|$)/i.test(v.language)) ? [
+            { type: "heading", title: "Play Example Sounds" },
+            {
+                type: "row", gap: 6, wrap: true,
+                children: SAMPLE_TYPES.map((t): Equicord.UiNode => ({
+                    type: "button",
+                    id: `vcn-sample-${t}`,
+                    label: t.charAt(0).toUpperCase() + t.slice(1),
+                    action: `sample:${t}`,
+                })),
+            },
+        ] : [];
         return {
             type: "stack", gap: 8,
             children: [
                 { type: "text", text: "You can customise the spoken messages below. You can disable specific messages by setting them to nothing" },
                 { type: "text", text: "The special placeholders {{USER}}, {{DISPLAY_NAME}}, {{NICKNAME}} and {{CHANNEL}} will be replaced with the user's name (nothing if it's yourself), the user's display name, the user's nickname on current server and the channel's name respectively" },
-                { type: "heading", title: "Play Example Sounds" },
-                {
-                    type: "row",
-                    gap: 6,
-                    wrap: true,
-                    children: SAMPLE_TYPES.map((t): Equicord.UiNode => ({
-                        type: "button",
-                        id: `vcn-sample-${t}`,
-                        label: t.charAt(0).toUpperCase() + t.slice(1),
-                        action: `sample:${t}`,
-                    })),
-                },
+                ...examples,
             ],
         };
     },
@@ -299,6 +300,9 @@ definePlugin({
     gateway: {
         "equicord:speech-voices"(data: { voices: Voice[] | null; }) {
             voices = data.voices;
+            if (voices?.length && settings.store.voice && !voices.some(v => v.name === settings.store.voice)) {
+                settings.store.voice = "";
+            }
             language = "";
             equicord.refreshSettingsTab();
         },

@@ -4,6 +4,7 @@ import { definePluginSettings } from "@api/Settings";
 import { pickJson, saveJson } from "@api/Files";
 import { ChannelStore, GuildStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
+import { getUserSettingLazy } from "@api/UserSettings";
 import { EquicordDevs } from "@utils/constants";
 import { copyToClipboard } from "@utils/clipboard";
 import { showToast } from "@utils/native";
@@ -14,6 +15,7 @@ const LEGACY_LOCAL_KEY = "ProfileSets_presets";
 const LEGACY_PRESETS_KEY = "ProfileDataset";
 const MAIN_PRESETS_KEY = "ProfilePresets_v2_Main";
 const SERVER_PRESETS_KEY = "ProfilePresets_v2_Server";
+const customStatus = getUserSettingLazy<CustomStatusData | null>("status", "customStatus");
 const STYLE_ID = "profile-sets";
 
 const STYLE_CSS = `.vc-profile-presets-section {
@@ -183,6 +185,28 @@ async function reload() {
     syncProfileSection();
 }
 
+async function profileImage(user: string, field: "avatars" | "banners", hash?: string | null, guild?: string) {
+    if (!hash || !/^[a-zA-Z0-9_]+$/.test(hash)) return null;
+    const size = field === "avatars" ? 512 : 1024;
+    const file = hash + (hash.startsWith("a_") ? ".gif" : ".png");
+    const paths = [`${field}/${user}`];
+    if (guild) paths.unshift(`guilds/${guild}/users/${user}/${field}`);
+    for (const path of paths) {
+        for (const suffix of [`?size=${size}`, `?size=${size / 2}`, ""]) {
+            try {
+                const response = await fetch(`https://cdn.discordapp.com/${path}/${file}${suffix}`);
+                if (!response.ok) continue;
+                const type = response.headers.get("content-type")?.split(";")[0];
+                if (!type || !/^image\/(png|gif|jpeg|webp)$/.test(type)) continue;
+                if (response.bytesBase64) return `data:${type};base64,${response.bytesBase64}`;
+            } catch {
+                continue;
+            }
+        }
+    }
+    return null;
+}
+
 function openPresets() {
     const id = owner;
     if (!id || id !== getUserId() || writing) {
@@ -269,7 +293,8 @@ function openPresets() {
                     const server = section === "server";
                     const guild = server ? ChannelStore.getChannel(SelectedChannelStore.getChannelId() ?? "")?.guild_id : undefined;
                     const cached = server && !guild ? null : equicord.stores.profile(id, guild);
-                    const profile = server ? cached?.guild_member_profile : cached?.user_profile;
+                    const guildProfile = server ? cached?.guild_member_profile : undefined;
+                    const profile = guildProfile ?? cached?.user_profile;
                     if (!profile) {
                         showToast?.("Open your profile in the selected context first.", "warning");
                         return;
@@ -287,6 +312,12 @@ function openPresets() {
                     const style = source?.display_name_styles ?? user.display_name_styles;
                     const fontId = style?.font_id ?? style?.fontId;
                     const effectId = style?.effect_id ?? style?.effectId;
+                    const status = server ? null : customStatus.getSetting();
+                    const [avatarDataUrl, bannerDataUrl] = await Promise.all([
+                        profileImage(id, "avatars", member?.avatar ?? user.avatar, member?.avatar ? guild : undefined),
+                        profileImage(id, "banners", profile.banner ?? cached?.user_profile?.banner, guildProfile?.banner ? guild : undefined),
+                    ]);
+                    if (!current()) return;
                     if (action === "save") target = next.length;
                     next[target] = {
                         ...(action === "update" ? preset : {}),
@@ -295,6 +326,12 @@ function openPresets() {
                         accentColor: profile.accent_color ?? null, themeColors: profile.theme_colors ?? null,
                         globalName: server ? member?.nick ?? null : user.global_name ?? null,
                         primaryGuildId: server ? null : user.primary_guild?.identity_guild_id ?? null,
+                        avatarDataUrl,
+                        bannerDataUrl,
+                        customStatus: server ? null : {
+                            text: status?.text ?? "", emojiId: status?.emojiId ?? "0",
+                            emojiName: status?.emojiName ?? "", expiresAtMs: status?.expiresAtMs ?? "0",
+                        },
                         avatarDecoration: decoration?.asset && decoration.sku_id
                             ? { asset: decoration.asset, skuId: decoration.sku_id } : null,
                         profileEffect: effect?.sku_id && (!effect.expires_at || Date.parse(effect.expires_at) > Date.now()) ? {

@@ -1,7 +1,6 @@
-import { addKeyListener } from "@api/Keyboard";
-import { draw, viewport } from "@api/Overlay";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
+import { setPartyMode } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const Intensity = {
@@ -20,6 +19,7 @@ const settings = definePluginSettings({
             { label: "Project X", value: Intensity.ProjectX },
         ],
         restartNeeded: false,
+        onChange: value => setPartyMode?.(null, Number(value)),
     },
 });
 
@@ -30,55 +30,9 @@ definePlugin({
     authors: [Devs.UwUDev],
     settings,
     start() {
-        const pieces: { x: number; y: number; dx: number; dy: number; size: number; color: string }[] = [];
-        const colors = ["#ff699a", "#ffda65", "#54e0ba", "#849cff"];
-        let combo = 0, last = 0;
-        let showing = false;
-        addKeyListener("keydown", event => {
-            if (event.textInputFocused === false || event.ctrlKey || event.altKey || event.metaKey || event.key.length !== 1) return;
-            const view = viewport();
-            if (!view) return;
-            const now = Date.now();
-            combo = now - last > 1500 ? 1 : combo + 1;
-            last = now;
-            const level = settings.store.superIntensePartyMode;
-            if (combo < (level === Intensity.Normal ? 5 : 1)) return;
-            showing = true;
-            for (let i = 0; i < [5, 8, 15][level] && pieces.length < 511; i++) {
-                pieces.push({
-                    x: view.width / 2, y: view.height,
-                    dx: Math.random() * 28 - 14, dy: -8 - Math.random() * 14,
-                    size: [16, 12, 25][level], color: colors[Math.floor(Math.random() * colors.length)],
-                });
-            }
-        }, { passive: true });
-        setInterval(() => {
-            if (!showing) return;
-            const view = viewport();
-            if (!view) {
-                pieces.length = combo = 0;
-                showing = false;
-                draw([]);
-                return;
-            }
-            for (let i = pieces.length - 1; i >= 0; i--) {
-                const piece = pieces[i];
-                piece.x += piece.dx;
-                piece.y += piece.dy;
-                piece.dy += 1;
-                if (piece.y > view.height) pieces.splice(i, 1);
-            }
-            const remaining = 1500 - (Date.now() - last);
-            if (remaining > 0) {
-                draw([...pieces, {
-                    text: `${combo}x`, color: colors[combo % colors.length],
-                    x: view.width / 2 - 20, y: view.height - 96, size: 24,
-                    opacity: Math.min(1, remaining / 300),
-                }]);
-            } else {
-                showing = pieces.length > 0;
-                draw(pieces);
-            }
-        }, 33);
+        setPartyMode?.(true, settings.store.superIntensePartyMode);
+    },
+    stop() {
+        setPartyMode?.(false, null);
     },
 });

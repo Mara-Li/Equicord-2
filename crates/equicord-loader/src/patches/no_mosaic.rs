@@ -72,6 +72,25 @@ enum HostCall {
 }
 
 pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
+    image.cached_locate(
+        "no_mosaic",
+        |t: &NoMosaicTargets, w| {
+            w.code(t.layout_mosaic);
+            w.code(t.host_alloc);
+            w.code(t.host_dealloc);
+        },
+        |r| {
+            Some(NoMosaicTargets {
+                layout_mosaic: r.code()?,
+                host_alloc: r.code()?,
+                host_dealloc: r.code()?,
+            })
+        },
+        || locate_no_mosaic_uncached(image),
+    )
+}
+
+fn locate_no_mosaic_uncached(image: &Image) -> Result<NoMosaicTargets, String> {
     let notices = functions_referencing(image, b"clip-message-notice");
     if notices.is_empty() {
         return Err("clip-message-notice not found".to_owned());
@@ -214,18 +233,26 @@ fn single_rows(
     max_width: f32,
     layout: impl Fn(*mut RawVec<MosaicRow>, *const f32, usize, f32),
 ) -> bool {
-    let alloc_addr = super::gateway::allocator();
-    let dealloc_addr = NO_MOSAIC_DEALLOC.load(Ordering::Relaxed);
     if !ENABLED.load(Ordering::Acquire)
         || ratios.is_null()
         || out.is_null()
         || !max_width.is_finite()
         || max_width <= 0.0
-        || len <= 1
+        || len == 0
         || len > 128
-        || alloc_addr == 0
-        || dealloc_addr == 0
     {
+        return false;
+    }
+
+    // SAFETY: `ratios` holds `len` floats.
+    let ratios = unsafe { std::slice::from_raw_parts(ratios, len) };
+    if let [ratio] = ratios {
+        layout(out, ratio, 1, attachment_width(*ratio, max_width));
+        return true;
+    }
+    let alloc_addr = super::gateway::allocator();
+    let dealloc_addr = NO_MOSAIC_DEALLOC.load(Ordering::Relaxed);
+    if alloc_addr == 0 || dealloc_addr == 0 {
         return false;
     }
 
@@ -241,17 +268,13 @@ fn single_rows(
     }
 
     let mut built = 0usize;
-    for i in 0..len {
+    for (i, ratio) in ratios.iter().enumerate() {
         let mut tmp = RawVec::<MosaicRow> {
             cap: 0,
             ptr: core::ptr::null_mut(),
             len: 0,
         };
-        // SAFETY: `ratios` holds `len` floats.
-        let ratio = unsafe { *ratios.add(i) };
-        let item_max_width = attachment_width(ratio, max_width);
-        // SAFETY: as above, one ratio from index `i`.
-        layout(&mut tmp, unsafe { ratios.add(i) }, 1, item_max_width);
+        layout(&mut tmp, ratio, 1, attachment_width(*ratio, max_width));
         if tmp.len == 1 && !tmp.ptr.is_null() {
             // SAFETY: Phoenix returned one initialized row in a buffer of `tmp.cap` rows, `out_ptr` has room for `len`.
             unsafe {
@@ -404,6 +427,20 @@ mod tests {
         assert_eq!(attachment_width(0.5, 600.0), 175.0);
         assert_eq!(attachment_width(1.0, 600.0), 350.0);
         assert_eq!(attachment_width(2.0, 600.0), 600.0);
+    }
+
+    #[test]
+    fn single_attachment_uses_the_same_width_as_a_stacked_row() {
+        let mut out = std::mem::MaybeUninit::<RawVec<MosaicRow>>::uninit();
+        let ratio = 0.5;
+        let previous = ENABLED.swap(true, Ordering::AcqRel);
+        let called = std::cell::Cell::new(None);
+        let handled = single_rows(out.as_mut_ptr(), &ratio, 1, 600.0, |slot, input, len, width| {
+            called.set(Some((slot, input, len, width)));
+        });
+        ENABLED.store(previous, Ordering::Release);
+        assert!(handled);
+        assert_eq!(called.get(), Some((out.as_mut_ptr(), &raw const ratio, 1, 175.0)));
     }
 
     #[test]

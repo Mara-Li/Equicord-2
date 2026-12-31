@@ -251,6 +251,9 @@ mod tests {
 
     #[test]
     fn respects_plugin_and_service_switches() {
+        let _lock = settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let enabled = "plugins.OpenInApp.enabled";
         let spotify = "plugins.OpenInApp.spotify";
         let previous = [settings_model::value(enabled), settings_model::value(spotify)];

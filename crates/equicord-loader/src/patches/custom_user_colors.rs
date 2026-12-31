@@ -172,20 +172,40 @@ fn resolve_color(author: &str, in_guild: bool, plain: bool) -> Option<[f32; 4]> 
     {
         return Some(value);
     }
-    if crate::api::settings_model::get_or("plugins.EditUsers.enabled", false)
-        && let Some(entry) = EDIT_COLORS
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .get(author)
-            .copied()
-        && (entry.override_role_color || !in_guild || plain)
-    {
-        return Some(entry.color);
+    if let Some(color) = edit_color(author, in_guild && !plain) {
+        return Some(color);
     }
     IRC.read()
         .unwrap_or_else(|err| err.into_inner())
         .as_ref()?
         .color(author, in_guild, plain)
+}
+
+fn edit_color(author: &str, has_role_color: bool) -> Option<[f32; 4]> {
+    let entry = EDIT_COLORS
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(author)
+        .copied()?;
+    ((entry.override_role_color || !has_role_color)
+        && crate::api::settings_model::get_or("plugins.EditUsers.enabled", false))
+    .then_some(entry.color)
+}
+
+fn mention_color(args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let user = args[0].as_str().ok_or("getMentionColor expects a user ID")?;
+    let custom = COLORS.read().unwrap_or_else(|err| err.into_inner()).get(user).copied();
+    let color = custom.or_else(|| {
+        if args[1] != true {
+            return None;
+        }
+        edit_color(user, args[2] == true)
+    });
+    let Some([h, s, l, _]) = color else {
+        return Ok(serde_json::Value::Null);
+    };
+    let rgb = crate::components::theme_engine::hsl_to_rgba_u32(h * 360.0, s, l, 255) >> 8;
+    Ok(serde_json::Value::String(format!("#{rgb:06x}")))
 }
 
 extern "C-unwind" fn set_color(node: usize, color: *const [f32; 4]) -> usize {
@@ -257,6 +277,7 @@ pub fn install(image: &Image) -> String {
         gpui::redraw_workspace();
         Ok(serde_json::Value::Bool(true))
     });
+    natives::register("getMentionColor", mention_color);
     natives::register("setCustomUserColors", |args| {
         let colors = args[0].as_object().ok_or("setCustomUserColors expects an object")?;
         let colors = colors
@@ -267,6 +288,7 @@ pub fn install(image: &Image) -> String {
             })
             .collect();
         *COLORS.write().unwrap_or_else(|err| err.into_inner()) = colors;
+        crate::plugin_api::message_accessories::refresh_accessories(None);
         gpui::redraw_workspace();
         Ok(serde_json::Value::Bool(true))
     });
@@ -297,6 +319,7 @@ pub fn install(image: &Image) -> String {
                 .collect()
         };
         *EDIT_COLORS.write().unwrap_or_else(|err| err.into_inner()) = entries;
+        crate::plugin_api::message_accessories::refresh_accessories(None);
         gpui::redraw_workspace();
         Ok(serde_json::Value::Bool(true))
     });
@@ -360,6 +383,10 @@ fn edit_user_color_respects_override_role_color_and_does_not_overwrite_custom_us
     assert_eq!(resolve_color("848339671629299742", false, false), Some(edit_red));
     assert_eq!(resolve_color("848339671629299742", true, true), Some(edit_red));
     assert_eq!(resolve_color("848339671629299742", true, false), None);
+    let mention = |guild, colored| mention_color(&serde_json::json!(["848339671629299742", guild, colored])).unwrap();
+    assert!(mention(true, true).is_null());
+    assert!(mention(false, false).is_null());
+    assert_eq!(mention(true, false), "#ff0000");
 
     EDIT_COLORS.write().unwrap_or_else(|e| e.into_inner()).insert(
         "848339671629299742".into(),
@@ -369,12 +396,15 @@ fn edit_user_color_respects_override_role_color_and_does_not_overwrite_custom_us
         },
     );
     assert_eq!(resolve_color("848339671629299742", true, false), Some(edit_red));
+    assert_eq!(mention(true, true), "#ff0000");
 
     COLORS
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert("848339671629299742".into(), cuc_blue);
     assert_eq!(resolve_color("848339671629299742", true, false), Some(cuc_blue));
+    assert_eq!(mention(true, true), "#0000ff");
+    assert_eq!(mention(false, false), "#0000ff");
     *IRC.write().unwrap() = Some(IrcColors {
         seed: String::new(),
         saturation: 1.0,

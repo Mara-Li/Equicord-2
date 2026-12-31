@@ -257,6 +257,8 @@ fn on_attach() {
         status.push(patches::media_playback_speed::install(host));
         status.push(patches::streaming_codec_disabler::install(host));
         status.push(patches::no_rpc::install(host));
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+        status.push(patches::no_system_badge::install(host));
         status.push(patches::volume_booster::install(host));
         status.push(patches::block_krisp::install(host));
         status.push(patches::unlocked_avatar_zoom::install(host));
@@ -265,7 +267,6 @@ fn on_attach() {
         status.push(patches::no_onboarding_delay::install(host));
         status.extend(patches::never_pause_previews::install(host));
         status.push(patches::better_upload_button::install(host));
-        #[cfg(target_arch = "x86_64")]
         status.push(patches::better_youtube_embeds::install(host));
         status.push(patches::no_typing_animation::install(host));
         status.push(patches::gif_paste::install(host));
@@ -290,30 +291,40 @@ fn on_attach() {
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::clean_channel_name::install(host));
         status.push(patches::cleaner_channel_groups::install(host));
+        status.push(patches::client_side_block::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::channel_badges::install(host));
         #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
         status.push(patches::channel_tabs::install(host));
         status.push(patches::drag_favorite_emotes::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
         status.push(patches::content_warning::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
         status.push(patches::copy_file_contents::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::crash_handler::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::corrupt_notice::install(host));
+        #[cfg(any(
+            all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
         status.push(patches::clips_enhancements::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::clip_experiments::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::declutter::install(host));
+        status.push(patches::party_mode::install(host));
         status.push(patches::picture_in_picture::install(host));
+        status.push(patches::pin_dms::install(host));
         status.push(patches::plain_folder_icon::install(host));
         status.push(patches::color_sighted::install(host));
         status.push(patches::custom_user_colors::install(host));
         status.push(patches::better_activities::install(host));
         status.push(patches::banners_everywhere::install(host));
         status.push(patches::decor::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::no_reply_mention::install(host));
         status.push(patches::no_role_headers::install(host));
         status.push(patches::force_owner_crown::install(host));
         status.push(patches::clickable_roles::install(host));
@@ -333,6 +344,14 @@ fn on_attach() {
         status.push(patches::font_loader::install(host));
         status.extend(patches::native_audio::install(host));
         status.push(patches::message_alerts::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::voice_messages_in_background::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::whos_watching::install(host));
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+        status.push(patches::notification_title::install(host));
+        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+        status.push(patches::one_ping_per_dm::install(host));
         status.push(patches::open_channel::install(host));
         #[cfg(target_arch = "x86_64")]
         status.push(patches::thread_names::install(host));
@@ -416,6 +435,10 @@ fn on_attach() {
     }
     #[cfg(target_os = "linux")]
     status.push(plugins::notrack::install());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(host) = &host {
+        status.push(patches::title::linux::install(host));
+    }
     #[cfg(target_os = "linux")]
     status.push(host.as_ref().map_or_else(
         || "global shortcuts: host image not found".to_owned(),

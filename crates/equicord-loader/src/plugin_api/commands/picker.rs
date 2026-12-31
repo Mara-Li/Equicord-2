@@ -696,6 +696,28 @@ fn hookable(image: &Image, targets: &Targets) -> Result<(), String> {
 }
 
 pub fn locate(image: &Image) -> Result<Targets, String> {
+    image.cached_locate(
+        "commands::picker",
+        |t: &Targets, w| {
+            w.addr(t.table_start);
+            w.usize(t.table_end - t.table_start);
+            w.code(t.collect_fn);
+        },
+        |r| {
+            let table_start = r.addr()?;
+            let span = r.usize()?;
+            let collect_fn = r.code()?;
+            Some(Targets {
+                table_start,
+                table_end: table_start.checked_add(span)?,
+                collect_fn,
+            })
+        },
+        || locate_uncached(image),
+    )
+}
+
+fn locate_uncached(image: &Image) -> Result<Targets, String> {
     // 1. Anchor on "COMMAND_SHRUG_DESCRIPTION" inside the static BUILT_IN_COMMANDS table. Some builds carry two copies.
     let shrug_entries: Vec<usize> = image
         .find(b"COMMAND_SHRUG_DESCRIPTION")
@@ -753,6 +775,19 @@ pub fn locate(image: &Image) -> Result<Targets, String> {
 /// Locate Phoenix's built-in command rewriter (`rewrite_built_in_command`), its `RawVec::try_allocate_in` callee and
 /// the executor calling it, the one function writing the shrug and table flip faces that names no command.
 pub fn locate_executor(image: &Image) -> Result<(usize, usize, usize), String> {
+    image.cached_locate(
+        "commands::executor",
+        |&(rewrite_fn, try_alloc, execute_fn), w| {
+            w.code(rewrite_fn);
+            w.code(try_alloc);
+            w.code(execute_fn);
+        },
+        |r| Some((r.code()?, r.code()?, r.code()?)),
+        || locate_executor_uncached(image),
+    )
+}
+
+fn locate_executor_uncached(image: &Image) -> Result<(usize, usize, usize), String> {
     let [shrug, flip, names, executor] = ["¯\\_(ツ)_/¯", "(╯°□°)╯︵ ┻━┻", "tableflip", "new_nick"].map(|needle| {
         image
             .find(needle.as_bytes())
@@ -813,6 +848,18 @@ pub fn locate_executor(image: &Image) -> Result<(usize, usize, usize), String> {
 /// Locate the option converter built-in commands run each typed value through, and the offset of the option kind it
 /// dispatches on. The executor's caller builds the typed options in the call right before the executor.
 pub fn locate_converter(image: &Image, execute_fn: usize) -> Result<(usize, i64), String> {
+    image.cached_locate(
+        "commands::converter",
+        |&(converter, kind_offset): &(usize, i64), w| {
+            w.code(converter);
+            w.i64(kind_offset);
+        },
+        |r| Some((r.code()?, r.i64()?)),
+        || locate_converter_uncached(image, execute_fn),
+    )
+}
+
+fn locate_converter_uncached(image: &Image, execute_fn: usize) -> Result<(usize, i64), String> {
     let runners: BTreeSet<usize> = image
         .callers(execute_fn)
         .into_iter()

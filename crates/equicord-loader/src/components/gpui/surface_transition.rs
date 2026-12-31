@@ -14,19 +14,21 @@ pub(super) struct Curve(pub(super) [f32; 4]);
 
 impl Curve {
     const EASE: Self = Self([0.25, 0.1, 0.25, 1.0]);
+    pub(super) const EASE_OUT: Self = Self([0.0, 0.0, 0.58, 1.0]);
+    pub(super) const EASE_IN_OUT: Self = Self([0.42, 0.0, 0.58, 1.0]);
 
     fn named(name: &str) -> Option<Self> {
         Some(match name {
             "ease" => Self::EASE,
             "linear" => Self([0.0, 0.0, 1.0, 1.0]),
             "ease-in" => Self([0.42, 0.0, 1.0, 1.0]),
-            "ease-out" => Self([0.0, 0.0, 0.58, 1.0]),
-            "ease-in-out" => Self([0.42, 0.0, 0.58, 1.0]),
+            "ease-out" => Self::EASE_OUT,
+            "ease-in-out" => Self::EASE_IN_OUT,
             _ => return None,
         })
     }
 
-    fn sample(self, fraction: f32) -> f32 {
+    pub(super) fn sample(self, fraction: f32) -> f32 {
         if fraction <= 0.0 || fraction >= 1.0 {
             return fraction.clamp(0.0, 1.0);
         }
@@ -388,9 +390,15 @@ fn opacity_lerp(start: f32, end: f32, progress: f32) -> f32 {
     (start + (end - start) * progress).clamp(0.0, 1.0)
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) fn animate_text_color(view: u64, value: [f32; 4], duration: f32) -> [f32; 4] {
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub(crate) fn animate_text_color(value: [f32; 4], duration: f32) -> [f32; 4] {
     use crate::api::styles::{hsl_to_rgb, rgb_to_hsla};
+    #[cfg(windows)]
+    let view = super::Gpui::active_render_view_id();
+    #[cfg(target_os = "linux")]
+    let window = super::surface_scene::DRAW_WINDOW.get();
+    #[cfg(target_os = "linux")]
+    let view = super::Gpui::rendered_view_id(window as *mut _);
     thread_local! {
         static COLORS: RefCell<HashMap<ElementId, Animated<[f32; 4]>>> = RefCell::new(HashMap::new());
     }
@@ -411,7 +419,13 @@ pub(crate) fn animate_text_color(view: u64, value: [f32; 4], duration: f32) -> [
             )
         })
     });
+    #[cfg(windows)]
     super::surface_hooks::schedule_motion_frame(running);
+    #[cfg(target_os = "linux")]
+    // SAFETY: with_native_draw holds this Window until the draw callback returns.
+    if running && window != 0 && !unsafe { super::surface_animation::request_frame(window) } {
+        crate::plugin_api::surface_classes::redraw();
+    }
     color
 }
 

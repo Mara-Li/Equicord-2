@@ -5,7 +5,7 @@ import * as Storage from "@api/Storage";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { confirmAction } from "@utils/modal";
-import { showToast, transcribeVoiceMessage } from "@utils/native";
+import { hasVoicePlayerButton, showToast, transcribeVoiceMessage, voiceModelCache } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
 
@@ -20,7 +20,10 @@ const LEGACY_MODELS: Record<string, string> = {
 };
 
 let running = false;
-let pending: { id: string; messageId: string; key: string; } | undefined;
+let nextRunId = 0;
+const opened = new Set<string>();
+let pending: { id: string; messageId: string; key: string; status: string; } | undefined;
+let failure: { key: string; error: string; } | undefined;
 
 function getCache(): Record<string, string> {
     const raw = Storage.get<unknown>(CACHE_KEY, {});
@@ -132,6 +135,30 @@ const settings = definePluginSettings({
     },
     deleteModalFiles: {
         type: OptionType.COMPONENT,
+        description: "Delete cached files from storage.",
+        render(): Equicord.UiNode {
+            let bytes: number;
+            try {
+                bytes = voiceModelCache?.("size") ?? 0;
+            } catch {
+                return { type: "text", text: "Could not read the model cache." };
+            }
+            return {
+                type: "button", id: "vmt-clear-models", action: "clear", variant: "danger",
+                label: `Delete all cached files (${(bytes / 1024 / 1024).toFixed(2)} MB)`, disabled: bytes === 0,
+            };
+        },
+        onAction(action: string) {
+            if (action !== "clear") return;
+            try {
+                voiceModelCache?.("clear");
+            } catch (error) {
+                showToast?.(error instanceof Error ? error.message : "Could not delete cached files.", "critical");
+            }
+        },
+    },
+    clearTranscripts: {
+        type: OptionType.COMPONENT,
         description: "Clear saved transcripts.",
         render(): Equicord.UiNode {
             const cache = getCache();
@@ -164,6 +191,8 @@ const settings = definePluginSettings({
         onAction(action: string) {
             if (action === "clear") {
                 pending = undefined;
+                failure = undefined;
+                opened.clear();
                 Storage.set(CACHE_KEY, {});
                 refreshMessageAccessories();
                 showToast?.("Cleared transcripts.", "success");
@@ -172,7 +201,7 @@ const settings = definePluginSettings({
     },
 });
 
-async function handleTranscribeClick(event: Equicord.UiClickEvent): Promise<void> {
+async function handleTranscribeClick(event: { channelId?: string; messageId?: string; }): Promise<void> {
     const msg = await getContextMessage(event);
     if (!running) return;
     const att = findVoiceAttachment(msg);
@@ -180,14 +209,23 @@ async function handleTranscribeClick(event: Equicord.UiClickEvent): Promise<void
         showToast?.("VoiceMessageTranscriber: no voice message attachment on this message.", "info");
         return;
     }
+    const messageId = String(msg.id);
+    if (settings.store.embed && opened.delete(messageId)) {
+        refreshMessageAccessories(messageId);
+        return;
+    }
     const cached = transcript(msg, att);
+    if (settings.store.embed && (cached || pending?.messageId === messageId)) {
+        opened.add(messageId);
+        refreshMessageAccessories(messageId);
+        return;
+    }
     if (cached) return displayTranscript(msg.id, cached);
     if (!transcribeVoiceMessage || !att.url) {
         showToast?.("Voice transcription is unavailable.", "critical");
         return;
     }
-    const messageId = String(msg.id);
-    const id = `${messageId}:${Date.now()}`;
+    const id = `${messageId}:${Date.now()}:${++nextRunId}`;
     const { selectedModel, useGpu, quantized, language, translate } = settings.store;
     const key = cacheKey(messageId);
     const request = {
@@ -211,7 +249,13 @@ async function handleTranscribeClick(event: Equicord.UiClickEvent): Promise<void
                 });
                 return;
             }
-            pending = { id, messageId, key };
+            pending = { id, messageId, key, status: download ? "Loading Model..." : "Downloading Audio..." };
+            failure = undefined;
+            if (settings.store.embed) {
+                opened.add(messageId);
+                refreshMessageAccessories(messageId);
+                return;
+            }
             showToast?.(download ? "Downloading Whisper model..." : "Transcribing on this device...", "info");
         } catch {
             showToast?.("Could not start voice transcription.", "critical");
@@ -235,20 +279,37 @@ definePlugin({
         }
 
         addMessageAccessory("VoiceMessageTranscriber", ({ message }) => {
-            if (!settings.store.embed) return null;
+            if (!settings.store.embed || !opened.has(message.id)) return null;
             const att = findVoiceAttachment(message);
             if (!att) return null;
             const text = transcript(message, att);
-            if (!text) return null;
+            const key = cacheKey(message.id);
+            const status = pending?.key === key ? pending.status : undefined;
+            const error = failure?.key === key ? failure.error : undefined;
+            if (!text && !status && !error) return null;
             return {
                 type: "stack", gap: 4, width: settings.store.maintainHorizontal ? 300 : undefined,
                 children: [
-                    { type: "text", text, size: 13 },
-                    { type: "button", id: "copy", label: "Copy Transcript", action: "copy", size: "small" },
+                    {
+                        type: "row", gap: 4, align: "center", children: [
+                            { type: "text", text: status || (error ? "Transcription Error" : "Transcription"), size: 13 },
+                            ...(text ? [{ type: "button" as const, id: "copy", label: "Copy Text", action: "copy", size: "small" as const }] : []),
+                            { type: "button", id: "close", label: "×", tooltip: "Close", action: "close", size: "small" },
+                        ],
+                    },
+                    { type: "text", text: text || error || "Transcribing in progress...", size: 13 },
+                    ...(error ? [{ type: "button" as const, id: "retry", label: "Retry", action: "retry", size: "small" as const }] : []),
                 ],
             };
         }, undefined, ({ channelId, messageId, action }) => {
-            if (action !== "copy" || !channelId || !messageId) return;
+            if (!channelId || !messageId) return;
+            if (action === "close" || action === "retry") {
+                opened.delete(messageId);
+                refreshMessageAccessories(messageId);
+                if (action === "retry") void handleTranscribeClick({ channelId, messageId });
+                return;
+            }
+            if (action !== "copy") return;
             const message = MessageStore.getMessage(channelId, messageId);
             const att = findVoiceAttachment(message);
             if (!message || !att) return;
@@ -258,12 +319,20 @@ definePlugin({
     },
 
     gateway: {
-        "equicord:voice-transcript"({ id, text, error }: { id: string; text?: string; error?: string; }) {
+        "equicord:transcribe-voice": handleTranscribeClick,
+        "equicord:voice-transcript"({ id, text, error, status }: { id: string; text?: string; error?: string; status?: string; }) {
             if (!running || !pending || pending.id !== id) return;
             const { messageId, key } = pending;
+            if (status) {
+                pending.status = status;
+                if (opened.has(messageId)) refreshMessageAccessories(messageId);
+                return;
+            }
             pending = undefined;
             if (!text?.trim()) {
-                showToast?.(error || "No speech detected.", "critical");
+                failure = { key, error: error || "No speech detected." };
+                if (settings.store.embed) refreshMessageAccessories(messageId);
+                else showToast?.(failure.error, "critical");
                 return;
             }
             Storage.set(CACHE_KEY, { ...getCache(), [key]: text });
@@ -274,6 +343,7 @@ definePlugin({
     messagePopoverButton: {
         icon: "icons/Transcript.svg",
         render(message) {
+            if (hasVoicePlayerButton?.() && (Number(message.flags) & IS_VOICE_MESSAGE)) return null;
             if (!findVoiceAttachment(message)) return null;
             return { icon: "icons/Transcript.svg", label: settings.store.translate ? "Translate Voice Message" : "Voice Transcript", onClick: handleTranscribeClick };
         },
@@ -282,6 +352,8 @@ definePlugin({
     stop() {
         running = false;
         pending = undefined;
+        failure = undefined;
+        opened.clear();
         removeMessageAccessory("VoiceMessageTranscriber");
     },
 });

@@ -40,6 +40,27 @@ pub(super) fn div_style_access(image: &Image, style_mut: usize) -> Option<(usize
 }
 
 pub(super) fn locate(image: &Image, basics: &Basics) -> Result<StyleResolver, &'static str> {
+    image
+        .cached_locate(
+            "gpui::surface_resolver",
+            |s: &StyleResolver, w| {
+                w.code(s.entry);
+                w.code(s.refine);
+                w.usize(s.div_interactivity);
+            },
+            |r| {
+                Some(StyleResolver {
+                    entry: r.code()?,
+                    refine: r.code()?,
+                    div_interactivity: r.usize()?,
+                })
+            },
+            || locate_uncached(image, basics).map_err(str::to_owned),
+        )
+        .map_err(|_| "GPUI computed style resolver or refinement unavailable")
+}
+
+fn locate_uncached(image: &Image, basics: &Basics) -> Result<StyleResolver, &'static str> {
     let (div_interactivity, style) =
         div_style_access(image, basics.style_mut).ok_or("GPUI Div Interactivity layout unavailable")?;
 
@@ -167,6 +188,20 @@ fn drawable_methods_match(image: &Image, layout: usize, prepaint: usize) -> bool
 // Both Drawable phases clone the optional ElementId before they push it on the
 // window stack. Require agreement on the field and the cloning function.
 pub(super) fn element_id(image: &Image, into_any: usize) -> Option<usize> {
+    image
+        .cached_locate(
+            "gpui::surface_element_id",
+            |&field: &usize, w| {
+                w.proof_code(into_any);
+                w.usize(field);
+            },
+            |r| r.usize(),
+            || element_id_uncached(image, into_any).ok_or_else(|| "missing".to_owned()),
+        )
+        .ok()
+}
+
+fn element_id_uncached(image: &Image, into_any: usize) -> Option<usize> {
     let DrawableMethods { layout, prepaint, .. } = drawable_x64(image, into_any)?;
     let a = element_id_fields(image, layout)?;
     let b = element_id_fields(image, prepaint)?;
@@ -228,6 +263,39 @@ pub(super) struct AncestrySites {
     target_os = "macos"
 ))]
 pub(super) fn ancestry(
+    image: &Image,
+    into_any: usize,
+    element_id: usize,
+    div_field: usize,
+) -> Result<AncestrySites, String> {
+    image.cached_locate(
+        "gpui::surface_ancestry",
+        |a: &AncestrySites, w| {
+            w.proof_code(into_any);
+            w.code(a.layout);
+            w.code(a.prepaint);
+            w.code(a.paint);
+            w.usize(a.interactivity);
+        },
+        |r| {
+            Some(AncestrySites {
+                layout: r.code()?,
+                prepaint: r.code()?,
+                paint: r.code()?,
+                interactivity: r.usize()?,
+            })
+        },
+        || ancestry_uncached(image, into_any, element_id, div_field),
+    )
+}
+
+#[cfg(any(
+    test,
+    all(windows, target_arch = "aarch64"),
+    target_os = "linux",
+    target_os = "macos"
+))]
+fn ancestry_uncached(
     image: &Image,
     into_any: usize,
     element_id: usize,
@@ -374,6 +442,15 @@ fn locates_badge_directory_layout() {
 }
 
 pub(super) fn draw_roots(image: &Image) -> Result<usize, String> {
+    image.cached_locate(
+        "gpui::draw_roots",
+        |&at, w| w.code(at),
+        |r| r.code(),
+        || draw_roots_uncached(image),
+    )
+}
+
+fn draw_roots_uncached(image: &Image) -> Result<usize, String> {
     let entries = image
         .find("window root".as_bytes())
         .into_iter()

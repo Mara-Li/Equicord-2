@@ -1,4 +1,5 @@
 import { addContextMenuItem } from "@api/ContextMenu";
+import { viewport } from "@api/Overlay";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
@@ -26,6 +27,7 @@ const settings = definePluginSettings({
 
 function openImageModal(folderId: string, folderColor = 0): void {
     const current = settings.store.folderIcons[folderId];
+    const previewSize = (viewport()?.height || 840) / 5;
     let url = current?.url ?? "";
     let size = 100;
     const body = (): Equicord.UiNode => ({
@@ -35,13 +37,16 @@ function openImageModal(folderId: string, folderColor = 0): void {
             { type: "input", id: "cfi-url", value: url, placeholder: "https://example.com/image.png", action: "url" },
             ...(URL.parse(url)?.protocol === "https:" ? [
                 {
-                    type: "stack" as const, width: 168, height: 168, radius: 56, overflowHidden: true,
+                    type: "stack" as const, width: previewSize, height: previewSize, radius: previewSize * 0.33, overflowHidden: true,
                     align: "center" as const, justify: "center" as const,
                     background: `#${folderColor.toString(16).padStart(6, "0")}66`,
-                    children: [{ type: "image" as const, src: url, size: 168 * size / 100 }],
+                    children: [{ type: "image" as const, src: url, size: previewSize * size / 100, radius: 0 }],
                 },
                 { type: "text" as const, text: "Change the size of the folder icon" },
-                { type: "slider" as const, id: "cfi-size", value: size, markers: [25, 200], stickToMarkers: false, action: "size" },
+                {
+                    type: "slider" as const, id: "cfi-size", value: size, action: "size",
+                    markers: Array.from({ length: 176 }, (_, i) => i + 25), showMarkers: false,
+                },
             ] : url ? [{ type: "text" as const, text: "Enter an HTTPS image URL.", color: "danger" }] : []),
         ],
     });

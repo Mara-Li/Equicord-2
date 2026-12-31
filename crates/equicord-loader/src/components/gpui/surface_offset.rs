@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicI16, Ordering};
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
@@ -8,6 +9,30 @@ use crate::utils::image::Image;
 
 const SLOT: usize = size_of::<usize>();
 const POINT: usize = size_of::<[f32; 2]>();
+static CURSOR_BUDDY_OFFSET: AtomicI16 = AtomicI16::new(0);
+
+pub(super) fn register_cursor_buddy() {
+    crate::plugins::natives::register("setCursorBuddyOffset", |args| {
+        let (Some(x), Some(y)) = (args[0].as_i64(), args[1].as_i64()) else {
+            return Ok(false.into());
+        };
+        Ok(set_cursor_buddy_offset(x, y).into())
+    });
+}
+
+pub(crate) fn set_cursor_buddy_offset(x: i64, y: i64) -> bool {
+    if !(-2..=1).contains(&x) || !(-2..=1).contains(&y) {
+        return false;
+    }
+    let offset = i16::from_ne_bytes([x as u8, y as u8]);
+    if CURSOR_BUDDY_OFFSET.swap(offset, Ordering::AcqRel) != offset {
+        #[cfg(windows)]
+        super::surface_hooks::redraw_surfaces();
+        #[cfg(not(windows))]
+        super::surface_native::redraw();
+    }
+    true
+}
 
 pub(super) struct OffsetStack {
     field: usize,
@@ -17,6 +42,41 @@ pub(super) struct OffsetStack {
 
 impl OffsetStack {
     pub(super) fn resolve(image: &Image, div_prepaint: usize) -> Result<Self, &'static str> {
+        image
+            .cached_locate(
+                "gpui::surface_offset_stack",
+                |o: &OffsetStack, w| {
+                    w.proof_code(div_prepaint);
+                    w.usize(o.field);
+                    w.code(o.grow);
+                    match o.bounds {
+                        Some(b) => {
+                            w.usize(1);
+                            w.code(b.entry);
+                            w.usize(b.layout_id);
+                        }
+                        None => w.usize(0),
+                    }
+                },
+                |r| {
+                    let field = r.usize()?;
+                    let grow = r.code()?;
+                    let bounds = match r.usize()? {
+                        1 => Some(BoundsQuery {
+                            entry: r.code()?,
+                            layout_id: r.usize()?,
+                        }),
+                        0 => None,
+                        _ => return None,
+                    };
+                    Some(OffsetStack { field, grow, bounds })
+                },
+                || Self::resolve_uncached(image, div_prepaint).map_err(str::to_owned),
+            )
+            .map_err(|_| "GPUI element-offset stack unavailable")
+    }
+
+    fn resolve_uncached(image: &Image, div_prepaint: usize) -> Result<Self, &'static str> {
         // Identify the offset vector through the same layout-bounds call
         // that prepaint uses to obtain the element's position and dimensions.
         let (field, bounds) = if image.arm64 {
@@ -252,6 +312,15 @@ impl OffsetStack {
             _viewport: viewport,
             _mouse_block: mouse_block,
         })
+    }
+
+    pub(super) unsafe fn cursor_buddy(&self, window: usize, main: usize) -> Option<Scope> {
+        let offset = CURSOR_BUDDY_OFFSET.load(Ordering::Acquire);
+        if offset == 0 || window != main {
+            return None;
+        }
+        // SAFETY: the draw callback holds the main Window until this scope drops.
+        unsafe { self.enter(window, offset.to_ne_bytes().map(|v| v as i8 as f32)) }
     }
 
     pub(super) unsafe fn enter(&self, window: usize, offset: [f32; 2]) -> Option<Scope> {
@@ -890,6 +959,38 @@ fn arm_grow(image: &Image, code: &[(usize, Ins)], field: usize) -> Option<usize>
             && saved == (field + 2 * SLOT) as i64)
             .then(|| locate::unwrap_arm64_call(image, call, grow))?
     }))
+}
+
+#[test]
+fn cursor_buddy_limits_steps_and_restores_the_window_on_unload() {
+    let _home = crate::api::settings_model::tests::Home::new("cursor-buddy-offset");
+    assert!(set_cursor_buddy_offset(-2, 1));
+    assert!(!set_cursor_buddy_offset(2, 0));
+    assert!(!set_cursor_buddy_offset(0, -3));
+    assert_eq!(CURSOR_BUDDY_OFFSET.load(Ordering::Acquire).to_ne_bytes(), [254, 1]);
+    let mut points = [[10.0, 12.0], [0.0; 2]];
+    let mut stack = NativeStack {
+        capacity: points.len(),
+        points: points.as_mut_ptr(),
+        len: 1,
+    };
+    let window = (&mut stack as *mut NativeStack) as usize;
+    let layout = OffsetStack {
+        field: 0,
+        grow: 0,
+        bounds: None,
+    };
+    // SAFETY: this mock window holds a native stack header and one spare point.
+    unsafe {
+        assert!(layout.cursor_buddy(window, 0).is_none());
+        let guard = layout.cursor_buddy(window, window).unwrap();
+        assert_eq!(points[1], [8.0, 13.0]);
+        assert_eq!(stack.len, 2);
+        drop(guard);
+        assert_eq!(stack.len, 1);
+    }
+    crate::plugin_api::overlay::update("CursorBuddy", "[]");
+    assert_eq!(CURSOR_BUDDY_OFFSET.load(Ordering::Acquire), 0);
 }
 
 #[test]

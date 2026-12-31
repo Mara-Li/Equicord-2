@@ -1,6 +1,6 @@
 import { definePluginSettings } from "@api/Settings";
 import { UserProfileStore, UserStore } from "@api/Stores";
-import { setUsrbgBanners, usrbgBanner } from "@utils/native";
+import { openExternal, setUsrbgBanners, usrbgBanner } from "@utils/native";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -42,6 +42,12 @@ definePlugin({
     authors: [Devs.AutumnVN, Devs.katlyn, Devs.pylix, Devs.TheKodeToad],
     isVencord: true,
     settings,
+    settingsAboutComponent() {
+        return { type: "button", id: "request", label: "Get your own USRBG banner", action: "request" };
+    },
+    onAboutAction(action) {
+        if (action === "request") openExternal?.("https://github.com/AutumnVN/usrbg#how-to-request-your-own-usrbg-banner");
+    },
     start() {
         pending = load(++generation);
     },
@@ -56,9 +62,10 @@ definePlugin({
             const token = generation;
             await pending;
             if (generation !== token || !pending) return null;
-            if (settings.store.nitroFirst && (UserProfileStore.getUserProfile(userId)?.banner || UserStore.getUser(userId)?.banner)) return null;
             const src = usrbgBanner?.(userId);
-            return src ? { type: "image", src, height: 100, radius: 8 } : null;
+            if (!src) return null;
+            if (settings.store.nitroFirst && (UserProfileStore.getUserProfile(userId)?.banner || UserStore.getUser(userId)?.banner)) return null;
+            return { type: "image", src, height: 100, radius: 8 };
         },
     },
 });

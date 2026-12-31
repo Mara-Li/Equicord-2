@@ -251,7 +251,7 @@ mod flusher {
     }
 }
 
-fn read_store<R>(store: Option<&str>, f: impl FnOnce(&BTreeMap<String, Value>) -> R) -> R {
+pub(crate) fn read_store<R>(store: Option<&str>, f: impl FnOnce(&BTreeMap<String, Value>) -> R) -> R {
     let path = store_path(store);
     if let Ok(guard) = cache().read()
         && let Some(map) = guard.get(&path)
@@ -290,7 +290,7 @@ fn mutate_store_sync<R>(
 }
 
 #[cfg(test)]
-fn mutate_store<R>(
+pub(crate) fn mutate_store<R>(
     store: Option<&str>,
     f: impl FnOnce(&mut BTreeMap<String, Value>) -> (bool, R),
 ) -> Result<R, String> {
@@ -298,7 +298,7 @@ fn mutate_store<R>(
 }
 
 #[cfg(not(test))]
-fn mutate_store<R>(
+pub(crate) fn mutate_store<R>(
     store: Option<&str>,
     f: impl FnOnce(&mut BTreeMap<String, Value>) -> (bool, R),
 ) -> Result<R, String> {

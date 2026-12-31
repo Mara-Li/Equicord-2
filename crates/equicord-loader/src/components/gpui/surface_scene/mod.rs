@@ -10,7 +10,7 @@ static REM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 // The frame key is an HWND on Windows. Only Window::draw borrows a GPUI Window,
 // even when the paint replay hooks are unavailable.
 thread_local! {
-    static DRAW_WINDOW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DRAW_WINDOW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct RestoreWindow(usize);

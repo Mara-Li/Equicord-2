@@ -609,6 +609,11 @@ impl Engine {
                     let _ = reply.try_send(verdict);
                 }
             }
+            Task::LocalActivity { id, activity } => {
+                crate::plugin_api::local_activity::update(id, activity, |data| {
+                    self.before("equicord:local-activity", data, Instant::now() + super::BEFORE_LIMIT)
+                });
+            }
             Task::After { event, data } => {
                 for index in self.listeners("after", &event) {
                     self.call_worker(

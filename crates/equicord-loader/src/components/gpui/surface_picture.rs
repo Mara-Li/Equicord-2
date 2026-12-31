@@ -68,7 +68,12 @@ pub(super) unsafe fn add(div: *mut Div, div_field: usize, id: &str, app: usize) 
             unsafe { push(div, line) };
         }
         for picture in [content, background].into_iter().flatten() {
-            let layer = g.fill_image(&picture.url, radius, cover, picture.tint);
+            let layer = g.fill_image(
+                &crate::api::styles::image_url(&picture.url),
+                radius,
+                cover,
+                picture.tint,
+            );
             // SAFETY: the new Div has the layout of the one the caller passed.
             let own = unsafe { layer.0.as_ptr().add(div_field).cast::<usize>().read_unaligned() };
             surface_refs::adopt(own);

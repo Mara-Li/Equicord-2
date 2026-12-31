@@ -1,3 +1,4 @@
+import { refreshProfileSection } from "@api/ProfileSections";
 import { definePluginSettings } from "@api/Settings";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
@@ -43,7 +44,7 @@ const PlatformArt: Record<string, [dark: string, light?: string]> = {
     youtube: ["account_sync_youtube_light_and_dark"],
 };
 
-const githubOrgsCache = new Map<string, string[]>();
+const githubOrgsCache = new Map<string, { username: string; orgs: string[]; expires: number; }>();
 
 function getPlatformUrl(account: Record<string, any>): string | null {
     const type = String(account?.type ?? "").toLowerCase();
@@ -75,23 +76,6 @@ function platformIcon(type: string, light?: boolean) {
     const art = PlatformArt[type]?.map(name => `platforms/img_${name}.svg`);
     const image = type === "soundcloud" ? "equicord/songlink/soundcloud.png" : light && art?.[1] || art?.[0];
     return { label: type, image, imageLight: light === undefined ? art?.[1] : undefined, imageSize: settings.store.iconSize };
-}
-
-async function fetchGithubOrgs(username: string): Promise<string[]> {
-    const key = username.toLowerCase();
-    const cached = githubOrgsCache.get(key);
-    if (cached) return cached;
-    githubOrgsCache.set(key, []);
-    try {
-        const response = await fetch(`https://api.github.com/users/${encodeURIComponent(username)}/orgs`);
-        if (!response.ok) return [];
-        const orgs = await response.json<{ login?: string; }[]>();
-        const list = Array.isArray(orgs) ? orgs.map(org => String(org?.login ?? "")).filter(Boolean) : [];
-        githubOrgsCache.set(key, list);
-        return list;
-    } catch {
-        return [];
-    }
 }
 
 const settings = definePluginSettings({
@@ -133,7 +117,7 @@ definePlugin({
 
     renderProfileSection: {
         includeModal: true,
-        async render({ userId, isModal }) {
+        render({ userId, isModal }) {
             if (isModal && !settings.store.showOnModal) return null;
             const profile = equicord.stores.profile(userId);
             const accounts = profile?.connected_accounts;
@@ -154,10 +138,31 @@ definePlugin({
                     variant: "secondary",
                 });
                 if (account.type === "github" && settings.store.showGithubOrgs) {
-                    for (const org of await fetchGithubOrgs(account.name)) {
+                    const username = String(account.name);
+                    const cached = githubOrgsCache.get(userId);
+                    const orgs = cached?.username === username ? cached.orgs : [];
+                    if (cached?.username !== username || cached.expires <= Date.now()) {
+                        if (!cached && githubOrgsCache.size >= 256) githubOrgsCache.delete(githubOrgsCache.keys().next().value!);
+                        const entry = { username, orgs, expires: Infinity };
+                        githubOrgsCache.set(userId, entry);
+                        void fetch(`https://api.github.com/users/${encodeURIComponent(username)}/orgs`).then(async response => {
+                            const data = response.ok && await response.json<{ login?: string; }[]>();
+                            if (githubOrgsCache.get(userId) !== entry) return;
+                            if (!Array.isArray(data)) {
+                                entry.expires = Date.now() + 60_000;
+                                return;
+                            }
+                            entry.orgs = data.map(org => String(org?.login ?? "")).filter(Boolean);
+                            entry.expires = Date.now() + 300_000;
+                            refreshProfileSection(userId);
+                        }).catch(() => {
+                            entry.expires = Date.now() + 60_000;
+                        });
+                    }
+                    for (const org of orgs) {
                         children.push({
                             type: "button", id: "connection-" + children.length,
-                            ...platformIcon("github", light), tooltip: org,
+                            ...platformIcon("github", light), tooltip: org, variant: "secondary",
                             action: "https://github.com/" + encodeURIComponent(org),
                         });
                     }

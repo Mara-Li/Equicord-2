@@ -72,9 +72,11 @@ function badge(key: string) {
     const options: Record<string, string | boolean> = settings.store;
     const name = key === "nsfw" ? "NSFW" : key[0].toUpperCase() + key.slice(1);
     if (!options[`show${name}Badge`]) return;
+    const defaultColor = colors[key] || "#5865f2";
     return {
-        text: String(options[key + "BadgeLabel"]).trim(),
-        color: String(options[key + "BadgeColor"]).trim() || colors[key] || "#5865f2",
+        text: String(options[key + "BadgeLabel"]),
+        color: String(options[key + "BadgeColor"]).trim() || defaultColor,
+        defaultColor,
     };
 }
 
@@ -87,7 +89,7 @@ definePlugin({
 
     start() {
         if (setChannelBadges) {
-            const badges: Record<string, { text: string; color: string; }> = {};
+            const badges: Record<string, NonNullable<ReturnType<typeof badge>>> = {};
             for (const [id, key] of Object.entries({ ...types, locked: "locked", nsfw: "nsfw", rules: "rules", unknown: "unknown" })) {
                 const item = badge(key);
                 if (item) badges[id] = item;
@@ -116,7 +118,7 @@ definePlugin({
             const tips: string[] = [];
             for (const key of keys) {
                 const item = key === type ? channelBadge : badge(key);
-                if (!item?.text) continue;
+                if (!item) continue;
                 const { text, color: bg } = item;
                 children.push({ type: "badge", text, bg, color: "#ffffff" });
                 if (key === "locked") tips.push("This channel is locked.");

@@ -5,11 +5,12 @@ import { draw, viewport } from "@api/Overlay";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
-import { openChannel, showToast } from "@utils/native";
+import { getDebugInfo, openChannel, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const STORAGE_KEY = "RDMSwitch_history";
 const LEGACY_STORAGE_KEY = "RecentDMSwitcher_history";
+const mac = getDebugInfo?.()?.os === "macos";
 
 let recentDmIds: string[] = [];
 let isCyclingSessionActive = false;
@@ -117,8 +118,8 @@ function beginCycleSession() {
     const currentId = SelectedChannelStore.getChannelId();
     cycleSnapshot = sanitizeIds([
         ...(currentId && isDmChannel(ChannelStore.getChannel(currentId)) ? [currentId] : []),
-        ...recentDmIds,
-    ]).filter(id => isDmChannel(ChannelStore.getChannel(id)));
+        ...recentDmIds.filter(id => isDmChannel(ChannelStore.getChannel(id))),
+    ]);
 
     cycleIndex = 0;
 }
@@ -196,7 +197,7 @@ function endCycleSession() {
 }
 
 function onKeyDown(e: KeyboardEvent) {
-    if (!e.ctrlKey) return;
+    if (!e.ctrlKey && !(mac && e.metaKey)) return;
 
     if (e.key === "Tab") {
         e.preventDefault();
@@ -206,7 +207,8 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 function onKeyUp(e: KeyboardEvent) {
-    if (e.key === "Control" && !e.ctrlKey) endCycleSession();
+    if (e.key !== "Control" && !(mac && e.key === "Meta")) return;
+    if (!e.ctrlKey && !e.metaKey) endCycleSession();
 }
 
 function getDisplayName(id: string): string {
@@ -260,8 +262,10 @@ definePlugin({
     },
 
     gateway: {
-        "equicord:channel-select"({ channelId }: { channelId: string; }) {
-            if (!isCyclingSessionActive) touchDm(channelId);
+        "equicord:channel-select"({ channelId, guildId }: { channelId: string; guildId?: string | null; }) {
+            if (!isCyclingSessionActive) return touchDm(channelId);
+            const target = cycleSnapshot[cycleIndex];
+            if (guildId && target && target !== channelId && isDmChannel(ChannelStore.getChannel(target))) openChannel?.(target);
         },
         CHANNEL_DELETE(data: Record<string, any>) {
             const id = typeof data?.id === "string" ? data.id : "";

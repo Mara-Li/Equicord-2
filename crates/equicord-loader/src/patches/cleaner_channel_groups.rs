@@ -63,39 +63,38 @@ pub fn locate_cleaner_channel_groups(image: &Image) -> Result<LivePatchTarget, S
     let Some((ms, me)) = image.function_bounds(cat_menu) else {
         return Err("COLLAPSE_CATEGORY menu missing bounds".to_owned());
     };
-    let mut vis_fns = Vec::new();
     let mut direct_callees: Vec<usize> = image.calls_in(ms, me).into_iter().map(|(_, c)| c).collect();
     direct_callees.sort_unstable();
     direct_callees.dedup();
-    let mut bodies = image.functions_in_file(b"libdiscord/crates/channels/src/lib.rs");
-    for callee in direct_callees {
-        bodies.extend(
-            image
-                .call_refs(callee)
+    let mut channel_fns: Option<Vec<(usize, usize)>> = None;
+    // Check for the `0x0029dc21` text/announcement/forum channel-type bitmask
+    // (`movz wR/xR, #0xdc21` + `movk wR/xR, #0x29, lsl #16`), then retain only functions
+    // from channels/src/lib.rs or that share a direct callee with the collapse category menu.
+    let mut vis_fns = Vec::new();
+    for pc in image.find_arm64_words(0x7FFF_FFE0, 0x529B_8420).unwrap_or_default() {
+        let Some((w0, w1)) = read_u32(image, pc).zip(read_u32(image, pc + 4)) else {
+            continue;
+        };
+        if let (
+            Ins::Mov { rd: r0, imm: 0xdc21 },
+            Ins::Movk {
+                rd: r1,
+                imm: 0x0029,
+                shift: 16,
+            },
+        ) = (arm64::decode(w0, pc), arm64::decode(w1, pc + 4))
+            && r0 == r1
+            && let Some((fs, fe)) = image.function_bounds(pc)
+            && !vis_fns.iter().any(|&(s, e, _)| (s, e) == (fs, fe))
+            && (image
+                .calls_in(fs, fe)
                 .into_iter()
-                .filter_map(|site| image.function_bounds(site)),
-        );
-    }
-    for (fs, fe) in bodies {
-        // Check for the `0x0029dc21` text/announcement/forum channel-type bitmask
-        // (`movz wR, #0xdc21` + `movk wR, #0x29, lsl #16`).
-        let mut pc = fs;
-        while pc + 8 <= fe {
-            if let (Some(w0), Some(w1)) = (read_u32(image, pc), read_u32(image, pc + 4))
-                && let (
-                    Ins::Mov { rd: r0, imm: 0xdc21 },
-                    Ins::Movk {
-                        rd: r1,
-                        imm: 0x0029,
-                        shift: 16,
-                    },
-                ) = (arm64::decode(w0, pc), arm64::decode(w1, pc + 4))
-                && r0 == r1
-            {
-                vis_fns.push((fs, fe, pc + 4));
-                break;
-            }
-            pc += 4;
+                .any(|(_, c)| direct_callees.binary_search(&c).is_ok())
+                || channel_fns
+                    .get_or_insert_with(|| image.functions_in_file(b"libdiscord/crates/channels/src/lib.rs"))
+                    .contains(&(fs, fe)))
+        {
+            vis_fns.push((fs, fe, pc + 4));
         }
     }
     vis_fns.sort_unstable();

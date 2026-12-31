@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::plugins::natives;
 use crate::utils::image::Image;
@@ -8,6 +9,7 @@ use crate::utils::image::Image;
 mod autocomplete;
 
 pub(super) const ENTRY: usize = 48;
+static EMOJI_START: AtomicUsize = AtomicUsize::new(0);
 static EMOJI: OnceLock<Emoji> = OnceLock::new();
 
 #[derive(Default)]
@@ -61,8 +63,7 @@ pub(super) fn table_start(image: &Image) -> Result<usize, String> {
     Ok(start)
 }
 
-fn locate(image: &Image) -> Result<(usize, Emoji), String> {
-    let start = table_start(image)?;
+fn parse_table(image: &Image, start: usize) -> Result<Emoji, String> {
     let mut table = Emoji::default();
     for at in (start..).step_by(ENTRY).take(8192) {
         let Some(emoji) = text(image, at) else { break };
@@ -89,41 +90,77 @@ fn locate(image: &Image) -> Result<(usize, Emoji), String> {
             && table.by_name.get("skin-tone-5").is_some_and(|tone| tone == emoji)
             && table.by_name.get("smile").is_some_and(|s| s == "😄")
         {
-            return Ok((start, table));
+            return Ok(table);
         }
     }
     Err(format!("incomplete emoji table after {} names", table.by_name.len()))
 }
 
+fn locate(image: &Image) -> Result<(usize, Emoji), String> {
+    let start = table_start(image)?;
+    Ok((start, parse_table(image, start)?))
+}
+
+fn emoji_table() -> Option<&'static Emoji> {
+    if let Some(table) = EMOJI.get() {
+        return Some(table);
+    }
+    let start = EMOJI_START.load(Ordering::Acquire);
+    if start == 0 {
+        return None;
+    }
+    Some(EMOJI.get_or_init(|| {
+        Image::host()
+            .and_then(|image| parse_table(&image, start).ok())
+            .unwrap_or_default()
+    }))
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) fn unicode(entry: usize) -> Option<(&'static str, &'static str)> {
-    let table = EMOJI.get()?;
+    let table = emoji_table()?;
     let emoji = table.entries.get(&entry)?;
     Some((emoji, table.by_char.get(emoji)?))
 }
 
 pub fn install(image: &Image) -> String {
-    let (start, table) = match locate(image) {
+    let mut built = None;
+    let (start, count) = match image.cached_locate(
+        "better_plus_reacts::table",
+        |&(start, count), w| {
+            w.addr(start);
+            w.usize(count);
+        },
+        |r| Some((r.addr()?, r.usize()?)),
+        || {
+            let (start, table) = locate(image)?;
+            let count = table.by_name.len();
+            built = Some(table);
+            Ok::<_, String>((start, count))
+        },
+    ) {
         Ok(found) => found,
         Err(err) => return format!("BetterPlusReacts: {err}"),
     };
-    let count = table.by_name.len();
-    let _ = EMOJI.set(table);
+    EMOJI_START.store(start, Ordering::Release);
+    if let Some(table) = built {
+        let _ = EMOJI.set(table);
+    }
     #[cfg(all(windows, target_arch = "x86_64"))]
     if let Err(err) = autocomplete::install(image) {
         crate::log(&format!("BetterPlusReacts: {err}"));
     }
     natives::register("emojiForShortcode", |args| {
-        let emoji = args[0].as_str().and_then(|name| EMOJI.get()?.by_name.get(name));
+        let emoji = args[0].as_str().and_then(|name| emoji_table()?.by_name.get(name));
         Ok(serde_json::json!(emoji))
     });
     natives::register("shortcodeForEmoji", |args| {
-        let name = args[0].as_str().and_then(|emoji| EMOJI.get()?.by_char.get(emoji));
+        let name = args[0].as_str().and_then(|emoji| emoji_table()?.by_char.get(emoji));
         Ok(serde_json::json!(name))
     });
     natives::register("searchEmoji", |args| {
         let query = args[0].as_str().unwrap_or_default();
-        Ok(serde_json::json!(EMOJI.get().map(|table| table.search(query))))
+        Ok(serde_json::json!(emoji_table().map(|table| table.search(query))))
     });
     format!("BetterPlusReacts: {count} emoji names at {:#x}", start - image.base)
 }

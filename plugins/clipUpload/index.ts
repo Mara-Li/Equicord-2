@@ -34,111 +34,133 @@ definePlugin({
             children.push([{
                 id: "upload-clip",
                 label: "Upload Clip File",
-                async onClick() {
+                onClick() {
                     const token = ++generation;
                     const current = () => token === generation && channelId === SelectedChannelStore.getChannelId()
                         && userId === UserStore.getCurrentUser()?.id;
-                    let file;
-                    try {
-                        file = (await pickFiles({ accept: ".mp4,.m4v" }))?.[0];
-                    } catch {
-                        showToast?.("Choose an MP4 file up to 32 MiB.", "danger");
-                        return;
-                    }
-                    if (!current() || !file) return;
-                    const { name, bytes } = file;
-                    if (!/\.(mp4|m4v)$/i.test(name) || !bytes.length) {
-                        showToast?.("Choose a non-empty MP4 or M4V file.", "danger");
-                        return;
-                    }
-                    let metadata: { applicationName?: string; applicationId?: string; createdAt?: string | number; users?: (string | { id?: string; })[]; } | undefined;
-                    for (let i = bytes.lastIndexOf(CLIP_FOOTER[0]); i > 0; i = bytes.lastIndexOf(CLIP_FOOTER[0], i - 1)) {
-                        if (!CLIP_FOOTER.every((byte, j) => bytes[i + j] === byte)) continue;
-                        const payload = bytes.subarray(i + CLIP_FOOTER.length);
-                        try {
-                            const parsed = JSON.parse(new TextDecoder().decode(payload));
-                            const item = Array.isArray(parsed) ? parsed[0] : parsed;
-                            if (payload.length < 2) throw new Error();
-                            if (item && typeof item === "object" && (item.applicationName || item.applicationId || item.users || item.createdAt != null)) metadata = item;
-                        } catch {
-                            showToast?.("Could not read clip metadata.", "danger");
-                            return;
-                        }
-                        payload.fill(" ".charCodeAt(0));
-                        payload.set(new TextEncoder().encode("{}"));
-                        break;
-                    }
-                    const originalTitle = name.replace(/\.[^.]+$/, "");
-                    const pickedAt = new Date().toISOString();
+                    const now = new Date();
                     const fields: Record<string, string> = {
-                        Title: originalTitle,
-                        Filename: name,
+                        "File name": "clip.mp4",
+                        Title: "",
+                        "Participant IDs": "",
+                        "Created at": new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 16),
                         Message: "",
                         "Application ID": "",
-                        "Participant IDs": "",
-                        "Created at": pickedAt,
                     };
                     const flags: Record<string, boolean> = { Spoiler: false, Remix: false, Thumbnail: false };
+                    let file: { name: string; bytes: Uint8Array; } | undefined;
+                    let parseMetadata = false;
+                    let picking = false;
                     let uploading = false;
                     const body = (): Equicord.UiNode => ({
                         type: "scroll", gap: 6, maxHeight: 430,
                         children: [
-                            ...(metadata ? [{ type: "button" as const, id: "metadata", label: "Use Clip Metadata", action: "metadata" }] : []),
+                            { type: "text", text: "File" },
+                            { type: "row", align: "center", gap: 8, children: [
+                                { type: "button", id: "select", label: "Select File", action: "select", disabled: uploading },
+                                { type: "text", text: file?.name ?? "No file selected" },
+                            ] },
+                            { type: "checkbox", label: "Parse clip metadata from file", value: parseMetadata, action: "metadata" },
                             ...Object.entries(fields).flatMap(([label, value]): Equicord.UiNode[] => [
                                 { type: "text", text: label },
-                                { type: "input", id: label, value, action: label },
+                                { type: "input", id: label, value, action: label, multiline: label === "Message" },
                             ]),
                             ...Object.entries(flags).map(([label, value]): Equicord.UiNode => (
                                 { type: "checkbox", label, value, action: label }
                             )),
                         ],
                     });
+                    const canUpload = () => !!file && !!fields["File name"].trim() && !!fields.Title.trim()
+                        && Number.isFinite(new Date(fields["Created at"]).getTime());
+                    const footer = (): Equicord.CustomModalFooterButton[] => [
+                        { label: "Cancel", action: "cancel", variant: "secondary", disabled: uploading },
+                        { label: uploading ? "Uploading" : "Upload", action: "upload", variant: "primary", disabled: uploading || !canUpload() },
+                    ];
                     const modal = openModal({
-                        title: "Upload clip to " + (channel?.name || channelId),
+                        title: "Upload Clip File",
                         body: body(),
-                        footer: [{ label: "Upload", action: "upload", variant: "primary" }],
+                        footer: footer(),
                         onClose() {
                             if (generation === token) generation++;
                         },
                         async onAction(action, value) {
                             if (uploading) return;
-                            if (action === "metadata" && metadata) {
-                                if ((!fields.Title.trim() || fields.Title === originalTitle) && typeof metadata.applicationName === "string" && metadata.applicationName.trim()) {
-                                    fields.Title = metadata.applicationName.trim();
+                            if (action === "cancel" || !current()) {
+                                if (generation === token) generation++;
+                                modal.close();
+                                return;
+                            }
+                            if (picking) return;
+                            if (action === "select") {
+                                picking = true;
+                                let picked;
+                                try {
+                                    picked = (await pickFiles({ accept: ".mp4,.m4v" }))?.[0];
+                                } catch {
+                                    if (current()) showToast?.("Choose an MP4 file up to 32 MiB.", "danger");
+                                    return;
+                                } finally {
+                                    picking = false;
                                 }
-                                if ((!fields["Created at"].trim() || fields["Created at"] === pickedAt)
-                                    && (typeof metadata.createdAt === "string" || typeof metadata.createdAt === "number")) {
-                                    const created = new Date(metadata.createdAt);
-                                    if (Number.isFinite(created.getTime())) fields["Created at"] = created.toISOString();
+                                if (!current() || !picked) return;
+                                const { name, bytes } = picked;
+                                if (!/\.(mp4|m4v)$/i.test(name) || !bytes.length) {
+                                    showToast?.("Choose a non-empty MP4 or M4V file.", "danger");
+                                    return;
                                 }
-                                if (!fields["Application ID"].trim() && typeof metadata.applicationId === "string" && /^\d{17,20}$/.test(metadata.applicationId)) {
+                                let metadata: { applicationName?: string; applicationId?: string; users?: (string | { id?: string; })[]; } | undefined;
+                                for (let i = bytes.indexOf(CLIP_FOOTER[0]); i >= 0; i = bytes.indexOf(CLIP_FOOTER[0], i + 1)) {
+                                    if (!CLIP_FOOTER.every((byte, j) => bytes[i + j] === byte)) continue;
+                                    const payload = bytes.subarray(i + CLIP_FOOTER.length);
+                                    if (parseMetadata) {
+                                        try {
+                                            const parsed = JSON.parse(new TextDecoder().decode(payload));
+                                            metadata = Array.isArray(parsed) ? parsed[0] : parsed;
+                                        } catch {
+                                            metadata = undefined;
+                                        }
+                                    }
+                                    payload.fill(32);
+                                    if (payload.length >= 2) payload.set(new TextEncoder().encode("{}"));
+                                    break;
+                                }
+                                file = picked;
+                                if (fields["File name"] === "clip.mp4") fields["File name"] = name;
+                                const app = metadata?.applicationName;
+                                const extension = name.lastIndexOf(".");
+                                fields.Title = (typeof app === "string" && app) || fields.Title || (extension > 0 ? name.slice(0, extension) : name);
+                                if (!fields["Application ID"] && typeof metadata?.applicationId === "string" && /^\d{17,20}$/.test(metadata.applicationId)) {
                                     fields["Application ID"] = metadata.applicationId;
                                 }
-                                if (!fields["Participant IDs"].trim() && Array.isArray(metadata.users)) {
+                                if (!fields["Participant IDs"] && Array.isArray(metadata?.users)) {
                                     const ids = metadata.users.map(user => typeof user === "string" ? user : user?.id)
                                         .filter(id => typeof id === "string" && /^\d{17,20}$/.test(id));
                                     fields["Participant IDs"] = [...new Set(ids)].join(", ");
                                 }
+                                modal.update({ body: body(), footer: footer() });
+                                return;
+                            }
+                            if (Object.hasOwn(fields, action)) {
+                                const enabled = canUpload();
+                                fields[action] = value ?? "";
+                                if (enabled !== canUpload()) modal.update({ footer: footer() });
+                                return;
+                            }
+                            if (action === "metadata" || Object.hasOwn(flags, action)) {
+                                if (action === "metadata") parseMetadata = !parseMetadata;
+                                else flags[action] = !flags[action];
                                 modal.update({ body: body() });
                                 return;
                             }
-                            if (Object.hasOwn(fields, action)) fields[action] = value ?? "";
-                            if (Object.hasOwn(flags, action)) {
-                                flags[action] = !flags[action];
-                                modal.update({ body: body() });
-                            }
-                            if (action !== "upload") return;
-                            if (!current()) {
-                                modal.close();
-                                return;
-                            }
+                            if (action !== "upload" || !file) return;
 
+                            const { bytes } = file;
                             const title = fields.Title.trim();
-                            const filename = fields.Filename.trim();
+                            const filename = fields["File name"].trim();
                             const created = new Date(fields["Created at"]);
                             const ids = [...new Set(fields["Participant IDs"].split(/[,\s]+/).filter(Boolean))];
                             const game = fields["Application ID"].trim();
-                            if (!title || !/^[^\\/]+\.(mp4|m4v)$/i.test(filename) || !Number.isFinite(created.getTime())) {
+                            if (!title || !filename || /[\\/]/.test(filename) || !Number.isFinite(created.getTime())) {
                                 showToast?.("Check the title, filename and date.", "danger");
                                 return;
                             }
@@ -159,7 +181,7 @@ definePlugin({
                             const url = `/channels/${channelId}`;
                             const content = fields.Message;
                             uploading = true;
-                            modal.update({ footer: [{ label: "Uploading", action, disabled: true }] });
+                            modal.update({ body: body(), footer: footer() });
                             try {
                                 const reservation = await RestAPI.post({
                                     url: url + "/attachments",
@@ -202,7 +224,7 @@ definePlugin({
                                 } else showToast?.("Failed to upload clip.", "danger");
                             } finally {
                                 uploading = false;
-                                if (current()) modal.update({ footer: [{ label: "Upload", action, variant: "primary" }] });
+                                if (current()) modal.update({ body: body(), footer: footer() });
                             }
                         },
                     });

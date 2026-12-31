@@ -1,7 +1,11 @@
 import { addChannelToolbarButton, updateHeaderBarButton } from "@api/HeaderBar";
+import { mutedUntil } from "@api/Notifications";
+import { isPluginEnabled } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { avatarUrlFor } from "@utils/mentionAccessory";
+import { setChannelTyping } from "@utils/native";
 import { trackTyping } from "@utils/typing";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -54,24 +58,44 @@ function refresh() {
     const current = typing.current;
     const guild = current && ChannelStore.getChannel(current)?.guild_id;
     const children: Equicord.UiNode[] = [];
-    if (guild && typing.channels.size) {
+    const rows: Record<string, Equicord.ChannelTypingIndicator> = {};
+    if ((setChannelTyping || guild) && typing.channels.size) {
         const { indicatorMode, includeCurrentChannel, includeMutedChannels, includeIgnoredUsers, includeBlockedUsers } = settings.store;
         const self = UserStore.getCurrentUser()?.id;
-        const overrides = includeMutedChannels ? [] : GuildStore.getGuildSettings().find(g => g.guild_id === guild)?.channel_overrides ?? [];
+        const guilds = includeMutedChannels ? [] : GuildStore.getGuildSettings();
+        const now = Date.now();
         for (const [id, users] of typing.channels) {
             if (!includeCurrentChannel && id === current) continue;
             const channel = ChannelStore.getChannel(id);
-            if (!channel || channel.guild_id !== guild || !channel.name) continue;
-            if (overrides.some((entry: any) => entry.muted && (entry.channel_id === id || entry.channel_id === channel.parent_id))) continue;
+            if (!channel?.guild_id || (!setChannelTyping && (channel.guild_id !== guild || !channel.name))) continue;
+            const overrides = guilds.find(g => g.guild_id === channel.guild_id)?.channel_overrides;
+            const override = Array.isArray(overrides) ? overrides.find(entry => entry.channel_id === id) : overrides?.[id];
+            if (override && mutedUntil(override) > now) continue;
             const visible = [...users.values()].filter(user => {
                 if (user.id === self) return false;
                 const rel = RelationshipStore.getRelationship(user.id);
                 return (includeBlockedUsers || rel?.type !== 2) && (includeIgnoredUsers || !rel?.user_ignored);
             });
             if (!visible.length) continue;
-            const names = visible.slice(0, 3).map(user => user.name).join(", ");
-            const extra = visible.length > 3 ? ` and ${visible.length - 3} others` : "";
-            const tooltip = names + extra + (visible.length === 1 ? " is typing..." : " are typing...");
+            const [a, b, c] = visible;
+            let tooltip: string;
+            if (visible.length === 1) tooltip = `${a.name} is typing...`;
+            else if (visible.length === 2) tooltip = `${a.name} and ${b.name} are typing...`;
+            else if (visible.length === 3) tooltip = `${a.name}, ${b.name}, and ${c.name} are typing...`;
+            else if (isPluginEnabled("TypingTweaks")) tooltip = `${a.name}, ${b.name}, and ${visible.length - 2} others are typing...`;
+            else tooltip = "Several people are typing...";
+            if (setChannelTyping) {
+                rows[id] = {
+                    tooltip,
+                    dots: Boolean(indicatorMode & IndicatorMode.Dots),
+                    avatars: indicatorMode & IndicatorMode.Avatars ? visible.slice(0, 3).map(user => ({
+                        id: user.id,
+                        name: user.name,
+                        url: avatarUrlFor(user.id, { avatar: user.avatar, member: { avatar: user.memberAvatar } }, channel.guild_id).url,
+                    })) : [],
+                };
+                continue;
+            }
             children.push({ type: "text", text: "#" + channel.name, tooltip, size: 12 });
             if (indicatorMode & IndicatorMode.Avatars) {
                 for (const user of visible.slice(0, 3)) {
@@ -82,6 +106,7 @@ function refresh() {
             if (children.length >= 8) break;
         }
     }
+    if (setChannelTyping) return setChannelTyping(rows);
     if (!children.length) {
         remove?.();
         remove = undefined;
@@ -101,5 +126,9 @@ definePlugin({
     isModified: true,
     settings,
     gateway: typing.gateway,
-    stop: typing.clear,
+    start: refresh,
+    stop() {
+        typing.clear();
+        setChannelTyping?.(null);
+    },
 });
