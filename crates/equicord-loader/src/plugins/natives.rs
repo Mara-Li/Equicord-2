@@ -137,9 +137,11 @@ fn speak(args: &Value) -> Result<Value, String> {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             let sapi_rate = ((rate - 1.0) * 5.0).round().clamp(-10.0, 10.0) as i32;
             let sapi_vol = (volume * 100.0).round().clamp(0.0, 100.0) as u32;
             let _ = clean_cmd("powershell.exe")
+                .creation_flags(0x08000000)
                 .args([
                     "-NoProfile",
                     "-WindowStyle",
