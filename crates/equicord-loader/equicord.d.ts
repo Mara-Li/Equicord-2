@@ -839,17 +839,6 @@ declare namespace Equicord {
         detail: number;
     }
 
-    /** A reply that is about to open in the chat input. */
-    interface PendingReply {
-        channel_id: string;
-        message_id: string;
-        author_id: string;
-        /** Whether the reply opens with the mention on. Phoenix turns it off for shift and for your own messages. */
-        mention: boolean;
-        /** Whether the reply bar has the mention toggle. */
-        show_toggle: boolean;
-    }
-
     interface ChannelTypingIndicator {
         tooltip: string;
         dots: boolean;
@@ -861,9 +850,6 @@ declare namespace Equicord {
         replaceLastInDraft?(replacement: string, channelId: string, draft: string, match: string): void;
         setDraft?(text: string): void;
         setSilentTyping?(enabled: boolean, checkChannel?: boolean): void;
-        /** Runs the "equicord:reply-before" before handlers when a reply opens. They get a PendingReply and can answer with
-         * another mention and show_toggle. */
-        askBeforeReply?(enabled: boolean): void;
         /** Opens a channel in Phoenix's window, at a message when one is given. Leave guildId out for DMs. */
         openChannel?(channelId: string, guildId?: string | null, messageId?: string | null): boolean;
         openUserProfile?(userId: string): boolean;

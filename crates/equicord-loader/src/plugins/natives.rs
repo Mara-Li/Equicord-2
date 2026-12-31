@@ -76,13 +76,6 @@ pub fn register(name: &'static str, native: Native) {
     }
 }
 
-#[cfg(test)]
-pub fn unregister(name: &str) {
-    if let Ok(mut natives) = NATIVES.write() {
-        natives.remove(name);
-    }
-}
-
 pub fn names() -> Vec<&'static str> {
     NATIVES
         .read()

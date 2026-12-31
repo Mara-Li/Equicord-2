@@ -355,7 +355,6 @@ fn on_attach() {
         status.push(patches::open_channel::install(host));
         #[cfg(target_arch = "x86_64")]
         status.push(patches::thread_names::install(host));
-        status.push(patches::reply_mention::install(host));
         status.push(patches::authorize_page::install(host));
         status.push(patches::account_panel_server_profile::install(host));
         status.push(crate::plugin_api::streamer_mode::install(host));

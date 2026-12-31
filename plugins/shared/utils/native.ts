@@ -1,6 +1,5 @@
 export const setDraft = equicord.native.setDraft?.bind(equicord.native);
 export const setSilentTyping = equicord.native.setSilentTyping?.bind(equicord.native);
-export const askBeforeReply = equicord.native.askBeforeReply?.bind(equicord.native);
 export const openChannel = equicord.native.openChannel?.bind(equicord.native);
 export const openUserProfile = equicord.native.openUserProfile?.bind(equicord.native);
 export const openAccountPanelProfile = equicord.native.openAccountPanelProfile?.bind(equicord.native);

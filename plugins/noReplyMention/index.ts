@@ -1,7 +1,6 @@
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { askBeforeReply } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -109,10 +108,6 @@ function shouldMention(authorId: string, guildId?: string, cachedRoles?: unknown
     return settings.store.shouldPingListed ? isListed : !isListed;
 }
 
-function applyShift(isExempt: boolean, isHoldingShift: boolean): boolean {
-    return settings.store.inverseShiftReply ? isHoldingShift !== isExempt : !isHoldingShift && isExempt;
-}
-
 definePlugin({
     name: "NoReplyMention",
     description: "Disables reply pings by default",
@@ -125,27 +120,11 @@ definePlugin({
         for (const g of GuildStore.getGuilds()) {
             recordGuildMembers(g?.id, g?.members);
         }
-        askBeforeReply?.(true);
     },
 
     stop() {
-        askBeforeReply?.(false);
         msgAuthors.clear();
         memberRoles.clear();
-    },
-
-    gatewayBefore: {
-        "equicord:reply-before"(reply: Equicord.PendingReply) {
-            if (reply.author_id === UserStore.getCurrentUser()?.id) return;
-            const channel = ChannelStore.getChannel(reply.channel_id);
-            const guildId = typeof channel?.guild_id === "string" ? channel.guild_id : undefined;
-            const roles = MessageStore.getMessage(reply.channel_id, reply.message_id)?.member?.roles;
-            return {
-                ...reply,
-                mention: applyShift(shouldMention(reply.author_id, guildId, roles), !reply.mention),
-                show_toggle: reply.show_toggle || Boolean(channel && !guildId && settings.store.dmMentionToggle),
-            };
-        },
     },
 
     gateway: {
@@ -208,37 +187,25 @@ definePlugin({
         MESSAGE_UPDATE: recordMessage,
     },
 
-    onBeforeRestRequest(req) {
-        // The reply already carries what the toggle showed.
-        if (askBeforeReply) return;
-        if (req.method !== "POST" || !req.body || typeof req.body !== "object") return;
-        const urlMatch = /^\/channels\/(\d+)\/messages(?:\?|$)/.exec(req.url);
-        if (!urlMatch) return;
-        const ref = req.body.message_reference;
-        if (!ref || typeof ref !== "object") return;
-        // Ignore forwarded messages (type === 1); only handle replies (type undefined or 0).
-        if (ref.type !== undefined && ref.type !== 0) return;
-        const refId: unknown = ref.message_id;
-        if (typeof refId !== "string" || !refId) return;
-
-        const channelId = urlMatch[1];
-        const refChannelId = typeof ref.channel_id === "string" && ref.channel_id ? ref.channel_id : channelId;
-        const refGuildId = typeof ref.guild_id === "string" && ref.guild_id ? ref.guild_id : undefined;
-        const target = msgAuthors.get(refId);
-        const cached = !target || !memberRoles.has(`${target.guildId}:${target.authorId}`)
-            ? MessageStore.getMessage(refChannelId, refId) ?? (refChannelId !== channelId ? MessageStore.getMessage(channelId, refId) : undefined)
-            : undefined;
-        const authorId = target?.authorId ?? cached?.author?.id;
-        const guildId = target?.guildId ?? cached?.guild_id ?? refGuildId ?? ChannelStore.getChannel(refChannelId)?.guild_id;
-        const isExempt = typeof authorId === "string"
-            ? shouldMention(authorId, guildId, cached?.member?.roles)
-            : !settings.store.shouldPingListed;
-        const wasSuppressed = req.body.allowed_mentions?.replied_user === false;
-        const ping = applyShift(isExempt, wasSuppressed);
-
-        if (!req.body.allowed_mentions || typeof req.body.allowed_mentions !== "object") {
-            req.body.allowed_mentions = { parse: ["users", "roles", "everyone"] };
-        }
-        req.body.allowed_mentions.replied_user = ping;
+    gatewayBefore: {
+        "equicord:pending-reply"({ channelId, messageId, authorId, shiftKey, showMentionToggle }: {
+            channelId: string;
+            messageId: string;
+            authorId: string;
+            shiftKey: boolean;
+            showMentionToggle: boolean;
+        }) {
+            const channel = ChannelStore.getChannel(channelId);
+            const guildId = channel?.guild_id ?? msgAuthors.get(messageId)?.guildId;
+            const cached = !guildId || !memberRoles.has(`${guildId}:${authorId}`)
+                ? MessageStore.getMessage(channelId, messageId)
+                : undefined;
+            const ping = shouldMention(authorId, guildId ?? cached?.guild_id, cached?.member?.roles);
+            const isPrivate = channel?.type === 1 || channel?.type === 3;
+            return {
+                shouldMention: settings.store.inverseShiftReply ? shiftKey !== ping : !shiftKey && ping,
+                showMentionToggle: showMentionToggle || (settings.store.dmMentionToggle && isPrivate && authorId !== UserStore.getCurrentUser()?.id),
+            };
+        },
     },
 });

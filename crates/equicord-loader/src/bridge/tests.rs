@@ -7,8 +7,6 @@ use super::*;
 use crate::api::settings_model::tests::{LOCK, swap_store};
 use twox_hash::XxHash64;
 
-mod reply_mention;
-
 struct Rig {
     engine: Engine,
     tasks: Receiver<Task>,
