@@ -542,12 +542,19 @@ mod runtime {
                     return None;
                 }
                 super::super::surface_identity::with_id(id, IMAGE.get(), |id, key| {
-                    if matches!(id, "badge-directory-content" | "badge-detail-scroller")
+                    if layout_app.is_some() {
+                        super::super::widgets::attach_welcome_menu(inter.cast_mut(), id);
+                    }
+                    if matches!(id, "dm-header" | "badge-directory-content" | "badge-detail-scroller")
                         && let Some(app) = layout_app
                         && super::super::is_ready()
                     {
                         let div = drawable.add(ancestry.interactivity - sites.div_interactivity);
-                        crate::plugin_api::badges::row::append_directory(div.cast(), app, id, key);
+                        if id == "dm-header" {
+                            crate::plugin_api::header_bar::append_dm_header(div.cast(), app);
+                        } else {
+                            crate::plugin_api::badges::row::append_directory(div.cast(), app, id, key);
+                        }
                     }
                     let scope = track.then(|| {
                         surface_css::enter(inter as usize, id, drawable as usize, &[], || {

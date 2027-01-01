@@ -8,6 +8,8 @@ use crate::utils::flow::{self, Value};
 use crate::utils::hook::replace_direct_call;
 use crate::utils::image::{Callees, Image};
 
+mod defaults;
+
 const EXPERIMENT: &[u8] = b"2026-10-video-player-playback-speed";
 const STOCK: [f32; 7] = [0.5, 0.75, 1.0, 1.2, 1.5, 2.0, 3.0];
 static SPEEDS: [f32; 14] = [
@@ -168,7 +170,10 @@ pub fn install(image: &Image) -> String {
         }
     }
     READY.store(true, Ordering::Release);
-    "MediaPlaybackSpeed: native video speed menu ready".into()
+    match defaults::install(image) {
+        Ok(()) => "MediaPlaybackSpeed: video speed menu and default ready".into(),
+        Err(err) => format!("MediaPlaybackSpeed: video speed menu ready, default unavailable: {err}"),
+    }
 }
 
 #[test]

@@ -81,9 +81,12 @@ function findFolder({ guildId, folderId }: { guildId?: string; folderId?: string
     return null;
 }
 
-async function patchGuilds(session: number, guildIds: string[], patch: Partial<GuildNotifState>, folderName: string): Promise<void> {
+async function patchGuilds(session: number, folderId: string, event: Equicord.UiClickEvent, patch: Partial<GuildNotifState>): Promise<void> {
+    if (session !== generation || (event.target === "folder-context" && event.folderId !== folderId)) return;
+    const folder = findFolder({ folderId });
+    if (!folder || (event.target === "guild-context" && event.guildId && !folder.guildIds.includes(event.guildId))) return;
     let changed = 0;
-    for (const guildId of new Set(guildIds)) {
+    for (const guildId of new Set(folder.guildIds)) {
         if (session !== generation) return;
         const current = getState(guildId);
         if (Object.entries(patch).every(([key, value]) => current[key as keyof GuildNotifState] === value)) continue;
@@ -96,8 +99,9 @@ async function patchGuilds(session: number, guildIds: string[], patch: Partial<G
             if (session !== generation) return;
         }
     }
-    const label = patch.muted == null ? "Updated notification settings for" : patch.muted ? "Muted" : "Unmuted";
-    showToast?.(`${label} ${changed} servers in ${folderName}`, changed > 0 ? "success" : "info");
+    const label = patch.muted != null ? patch.muted ? "Muted" : "Unmuted"
+        : patch.message_notifications != null ? "Updated notification settings for" : "Updated suppression settings for";
+    showToast?.(`${label} ${changed} servers in ${folder.name}`, changed > 0 ? "success" : "info");
 }
 
 function muteRow(folder: ReturnType<typeof findFolder>, muted: boolean) {
@@ -106,95 +110,61 @@ function muteRow(folder: ReturnType<typeof findFolder>, muted: boolean) {
     const folderId = folder.id;
     return {
         onClick(event: Equicord.UiClickEvent) {
-            if (session !== generation || (event.target === "folder-context" && event.folderId !== folderId)) return;
-            const current = findFolder({ folderId });
-            if (current) void patchGuilds(session, current.guildIds, { muted }, current.name);
+            void patchGuilds(session, folderId, event, { muted });
         },
     };
 }
 
+function notificationRow(folder: ReturnType<typeof findFolder>, title = "Notification Settings"): Equicord.ContextMenuPatch | null {
+    if (!folder?.guildIds.length) return null;
+    const session = generation;
+    const states = folder.guildIds.map(getState);
+    const level = states[0].message_notifications;
+    const common = states.every(state => state.message_notifications === level) ? level : undefined;
+    const everyone = states.every(state => state.suppress_everyone);
+    const roles = states.every(state => state.suppress_roles);
+    const folderId = folder.id;
+
+    return {
+        label: `${title} (${common === undefined ? "Mixed" : NOTIFICATION_LABELS[common] ?? "Mixed"})`,
+        children: [
+            ...["allMessages", "onlyMentions", "nothing"].map((id, value) => ({
+                id: `vc-folderNotifications-${id}`,
+                label: NOTIFICATION_LABELS[value],
+                radio: true,
+                checked: common === value,
+                onClick: (event: Equicord.UiClickEvent) => void patchGuilds(session, folderId, event, { message_notifications: value }),
+            })),
+            { type: "separator" },
+            {
+                id: "vc-folderNotifications-suppressEveryone",
+                label: "Suppress @everyone and @here",
+                checked: everyone,
+                onClick: event => void patchGuilds(session, folderId, event, { suppress_everyone: !everyone }),
+            },
+            {
+                id: "vc-folderNotifications-suppressRoleMentions",
+                label: "Suppress @role mentions",
+                checked: roles,
+                onClick: event => void patchGuilds(session, folderId, event, { suppress_roles: !roles }),
+            },
+        ],
+    };
+}
+
+const settingsId = "vc-folderNotifications-notificationSettings";
+
 const notificationSettingsContext: NavContextMenuPatchCallback = (children, { guildId }) => {
     if (!guildId) return;
     const folder = findFolder({ guildId });
-    if (!folder || folder.guildIds.length === 0) return;
-
-    const session = generation;
-    const states = folder.guildIds.map(id => ({ id, state: getState(id) }));
-
-    const first = states[0].state;
-    const notifSetting = states.every(s => s.state.message_notifications === first.message_notifications)
-        ? first.message_notifications
-        : undefined;
-    const suppressEveryone = states.every(s => s.state.suppress_everyone === first.suppress_everyone)
-        ? first.suppress_everyone
-        : false;
-    const suppressRoles = states.every(s => s.state.suppress_roles === first.suppress_roles)
-        ? first.suppress_roles
-        : false;
-
+    const settings = notificationRow(folder, "Folder Notifications");
+    if (!settings) return;
     const group: Equicord.ContextMenuRow[] = [];
     for (const { id, label, muted } of muteActions) {
         const row = muteRow(folder, muted);
         if (row) group.push({ id, label, ...row });
     }
-
-    const changeNotif = (target: UserNotificationSetting) => {
-        const targets = states.filter(s => s.state.message_notifications !== target).map(s => s.id);
-        void patchGuilds(session, targets, { message_notifications: target }, folder.name);
-    };
-
-    const toggleSuppression = (kind: "everyone" | "role") => {
-        const current = kind === "everyone" ? suppressEveryone : suppressRoles;
-        const targets = states
-            .filter(s => (kind === "everyone" ? s.state.suppress_everyone : s.state.suppress_roles) === current)
-            .map(s => s.id);
-        const body = kind === "everyone"
-            ? { suppress_everyone: !current }
-            : { suppress_roles: !current };
-        void patchGuilds(session, targets, body, folder.name);
-    };
-
-    group.push({
-        id: "vc-folderNotifications-notificationSettings",
-        label: `Folder Notifications (${notifSetting === undefined ? "Mixed" : NOTIFICATION_LABELS[notifSetting] ?? "Mixed"})`,
-        children: [
-            {
-                id: "vc-folderNotifications-allMessages",
-                label: NOTIFICATION_LABELS[UserNotificationSetting.ALL_MESSAGES],
-                radio: true,
-                checked: notifSetting === UserNotificationSetting.ALL_MESSAGES,
-                onClick: () => changeNotif(UserNotificationSetting.ALL_MESSAGES),
-            },
-            {
-                id: "vc-folderNotifications-onlyMentions",
-                label: NOTIFICATION_LABELS[UserNotificationSetting.ONLY_MENTIONS],
-                radio: true,
-                checked: notifSetting === UserNotificationSetting.ONLY_MENTIONS,
-                onClick: () => changeNotif(UserNotificationSetting.ONLY_MENTIONS),
-            },
-            {
-                id: "vc-folderNotifications-nothing",
-                label: NOTIFICATION_LABELS[UserNotificationSetting.NO_MESSAGES],
-                radio: true,
-                checked: notifSetting === UserNotificationSetting.NO_MESSAGES,
-                onClick: () => changeNotif(UserNotificationSetting.NO_MESSAGES),
-            },
-            { type: "separator" },
-            {
-                id: "vc-folderNotifications-suppressEveryone",
-                label: "Suppress @everyone and @here",
-                checked: suppressEveryone,
-                onClick: () => toggleSuppression("everyone"),
-            },
-            {
-                id: "vc-folderNotifications-suppressRoleMentions",
-                label: "Suppress @role mentions",
-                checked: suppressRoles,
-                onClick: () => toggleSuppression("role"),
-            },
-        ],
-    });
-
+    group.push({ id: settingsId, ...settings });
     children.push(group);
 };
 
@@ -217,6 +187,11 @@ definePlugin({
                 render: ({ folderId }) => folderId ? muteRow(findFolder({ folderId }), muted) : null,
             }));
         }
+        removeItems.push(addContextMenuItem("folder-context", {
+            id: settingsId,
+            label: "Notification Settings",
+            render: ({ folderId }) => folderId ? notificationRow(findFolder({ folderId })) : null,
+        }));
     },
 
     gateway: {

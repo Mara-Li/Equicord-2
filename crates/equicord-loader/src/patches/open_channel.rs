@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use iced_x86::Mnemonic;
 use serde_json::{Value, json};
@@ -23,6 +24,8 @@ const WORKSPACE: &str = "discord_desktop_workspace::workspace::Workspace";
 const LINK: &[u8] = b"discord_desktop_workspace::nav::channel_links::<impl discord_desktop_workspace::workspace::Workspace>::open_channel_link::{{closure}}";
 
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+static FAVORITES: AtomicUsize = AtomicUsize::new(0);
+static PENDING_FAVORITES: Mutex<Option<Instant>> = Mutex::new(None);
 static SELECT: AtomicUsize = AtomicUsize::new(0);
 static PREVIOUS: AtomicU64 = AtomicU64::new(0);
 static UPDATE: AtomicUsize = AtomicUsize::new(0);
@@ -30,15 +33,12 @@ static OPEN: AtomicUsize = AtomicUsize::new(0);
 static HANDLE: Mutex<[u64; 4]> = Mutex::new([0; 4]);
 
 #[repr(C)]
-pub(crate) struct Vtable {
-    pub(crate) drop: usize,
-    pub(crate) size: usize,
-    pub(crate) align: usize,
-    pub(crate) call: [*const c_void; 3],
+struct Vtable {
+    drop: usize,
+    size: usize,
+    align: usize,
+    call: [*const c_void; 3],
 }
-
-// SAFETY: the vtable contains only immutable function pointers and layout data.
-unsafe impl Sync for Vtable {}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Target {
@@ -131,7 +131,74 @@ fn locate(image: &Image) -> Result<Found, String> {
     })
 }
 
-fn locate_update(image: &Image) -> Result<usize, String> {
+fn locate_favorites(image: &Image) -> Result<usize, String> {
+    use flow::Value::{Argument, Constant};
+
+    let mut targets = Vec::new();
+    for route in functions_referencing(image, b"discord_desktop_workspace::models::RouteModel") {
+        for target in super::locate::caller_functions(image, route) {
+            let calls = image.branches_of(target, Callees::CALLS);
+            if calls.iter().filter(|(_, to)| *to == route).count() != 2 {
+                continue;
+            }
+            let Some((_, end)) = image.function_bounds(target) else {
+                continue;
+            };
+            let mut favorites = 0;
+            let mut show = false;
+            flow::walk::<()>(image, target, end, |ins, state| {
+                if matches!(ins.op, Op::Call(_)) && state.argument(0) == Argument(0) {
+                    if calls.contains(&(ins.at, route))
+                        && state.argument(1) == Constant(1)
+                        && state.argument(2) == Argument(3)
+                    {
+                        favorites += 1;
+                    } else if favorites == 1 && state.argument(2) == Argument(2) && state.argument(3) == Argument(3) {
+                        show = true;
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+            if favorites != 2 || !show {
+                continue;
+            }
+            let mut direct = false;
+            let mut swapped = false;
+            for caller in super::locate::caller_functions(image, target) {
+                let Some((_, end)) = image.function_bounds(caller) else {
+                    continue;
+                };
+                flow::walk::<()>(image, caller, end, |ins, state| {
+                    if matches!(ins.op, Op::Call(_))
+                        && state.argument(0) == Argument(0)
+                        && state.argument(1) == Constant(0)
+                        && image
+                            .branches(ins.at, ins.next(), Callees::CALLS)
+                            .contains(&(ins.at, target))
+                    {
+                        match (state.argument(2), state.argument(3)) {
+                            (Argument(2), Argument(3)) => direct = true,
+                            (Argument(3), Argument(1)) => swapped = true,
+                            _ => {}
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+                if direct && swapped {
+                    targets.push(target);
+                    break;
+                }
+            }
+        }
+    }
+    let [target] = targets[..] else {
+        return Err(format!("Favorites navigation not unique ({} matches)", targets.len()));
+    };
+    crate::utils::arguments::forwards(image, target, 4).map_err(|e| e.describe("Favorites navigation"))?;
+    Ok(target)
+}
+
+pub(crate) fn locate_update(image: &Image) -> Result<usize, String> {
     let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
     for site in image
         .find(WORKSPACE.as_bytes())
@@ -188,12 +255,48 @@ pub(crate) fn workspace_accessory_id() -> u64 {
     HANDLE.lock().unwrap_or_else(|error| error.into_inner())[0]
 }
 
+fn selected([_, handle @ ..]: [u64; 5]) {
+    *HANDLE.lock().unwrap_or_else(|err| err.into_inner()) = handle;
+    PENDING_FAVORITES.lock().unwrap_or_else(|err| err.into_inner()).take();
+}
+
+type Favorites = extern "C-unwind" fn(*mut c_void, u8, *mut c_void, *const [u64; 5]);
+
+extern "C-unwind" fn favorites_detour(workspace: *mut c_void, mode: u8, window: *mut c_void, cx: *const [u64; 5]) {
+    // SAFETY: Phoenix passes the workspace context last and the hook sets the trampoline before entry.
+    let original: Favorites = unsafe {
+        selected(cx.read());
+        std::mem::transmute(FAVORITES.load(Ordering::Acquire))
+    };
+    extensions::clear_active_channel();
+    crate::bridge::dispatch_event("equicord:favorites-select", json!({}));
+    original(workspace, mode, window, cx);
+}
+
+fn take_favorites() -> bool {
+    let Some(queued) = PENDING_FAVORITES.try_lock().ok().and_then(|mut request| request.take()) else {
+        return false;
+    };
+    queued.elapsed() <= Duration::from_secs(5) && settings_model::get_or("plugins.KeepCurrentChannel.enabled", false)
+}
+
+pub(super) unsafe fn dispatch_favorites(window: *mut c_void, app: *mut c_void) {
+    if window.is_null()
+        || app.is_null()
+        || window as usize != crate::components::gpui::Gpui::main_window()
+        || workspace_accessory_id() == 0
+        || !take_favorites()
+    {
+        return;
+    }
+    update_workspace(app, |workspace, cx| favorites_detour(workspace, 0, window, cx.cast()));
+}
+
 type Show = extern "C-unwind" fn(*mut c_void, u64, u64, u64, *const [u64; 5]);
 
 extern "C-unwind" fn show_detour(workspace: *mut c_void, channel: u64, tag: u64, message: u64, cx: *const [u64; 5]) {
     // SAFETY: Phoenix passes its &mut Context<Workspace>, the app and then the WeakEntity.
-    let [_, handle @ ..] = unsafe { cx.read() };
-    *HANDLE.lock().unwrap_or_else(|err| err.into_inner()) = handle;
+    selected(unsafe { cx.read() });
     extensions::record_active_channel(channel);
     // SAFETY: set before the entry is patched.
     let original: Show = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
@@ -398,6 +501,17 @@ pub fn install(image: &Image) -> String {
                 let target = parse(args)?;
                 Ok(Value::Bool(notifications::run_on_app(move |app| open(app, target))))
             });
+            match locate_favorites(image).and_then(|target| {
+                // SAFETY: both workspace callers pass the checked mode, window and context in this order.
+                unsafe { Hook::install(target, favorites_detour as *const () as usize, &FAVORITES) }
+            }) {
+                Ok(_) => natives::register("openFavorites", |_| {
+                    *PENDING_FAVORITES.lock().unwrap_or_else(|err| err.into_inner()) = Some(Instant::now());
+                    notifications::wake();
+                    Ok(Value::Bool(true))
+                }),
+                Err(err) => crate::log(&format!("open_channel: {err}")),
+            }
             format!("open_channel: hooked at {:#x}", found.show - image.base)
         }
         Err(err) => format!("open_channel: hook failed: {err}"),
@@ -409,6 +523,29 @@ mod tests {
     use serde_json::json;
 
     use super::{Target, history::Position, opening_message, selection_target};
+
+    #[test]
+    fn favorites_restore_expires_and_yields_to_new_selections() {
+        use super::{Duration, HANDLE, Instant, PENDING_FAVORITES, selected, settings_model, take_favorites};
+
+        let _lock = settings_model::tests::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = "plugins.KeepCurrentChannel.enabled";
+        settings_model::set(enabled, true);
+        *PENDING_FAVORITES.lock().unwrap() = Some(Instant::now());
+        assert!(take_favorites());
+        assert!(!take_favorites());
+        *PENDING_FAVORITES.lock().unwrap() = Some(Instant::now() - Duration::from_secs(6));
+        assert!(!take_favorites());
+        *PENDING_FAVORITES.lock().unwrap() = Some(Instant::now());
+        let handle = *HANDLE.lock().unwrap();
+        selected([0; 5]);
+        *HANDLE.lock().unwrap() = handle;
+        assert!(!take_favorites());
+        settings_model::set(enabled, false);
+        *PENDING_FAVORITES.lock().unwrap() = Some(Instant::now());
+        assert!(!take_favorites());
+        settings_model::remove(enabled);
+    }
 
     #[test]
     fn locates_the_navigation() {
@@ -424,6 +561,7 @@ mod tests {
             );
             let mut pins = crate::utils::pins::Pins::open(&image, "open_channel");
             pins.address("show_channel", found.show);
+            pins.address("show_favorites", super::locate_favorites(&image).expect(variable));
             pins.address(
                 "select_channel",
                 selection_target(&image, found.select).expect(variable),

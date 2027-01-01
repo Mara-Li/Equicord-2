@@ -88,7 +88,7 @@ function handleShortcut(event: KeyboardEvent) {
 
 definePlugin({
     name: "InstantScreenshare",
-    description: "Open the Phoenix screen picker on voice join or by shortcut on Windows.",
+    description: "Open the Phoenix screen picker on voice join or by shortcut.",
     tags: ["Media", "Voice"],
     authors: [Devs.HAHALOSAH, Devs.thororen, EquicordDevs.mart],
     settings,

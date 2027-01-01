@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::natives;
 use crate::patches::auto_zipper::{ZipDirectory, crc32};
+use crate::utils::process::temporary_file;
 
 const LIMIT: u64 = 1 << 30;
 
@@ -133,25 +134,6 @@ fn write_files(mut output: impl Write, downloads: Vec<Download>) -> io::Result<(
         output.write_all(&directory.finish(offset))?;
     }
     Ok(())
-}
-
-pub(super) fn temporary_file() -> io::Result<File> {
-    let mut random = [0; 16];
-    getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
-    let path = std::env::temp_dir().join(format!("equicord-{:032x}", u128::from_le_bytes(random)));
-    let mut options = File::options();
-    options.create_new(true).read(true).write(true);
-    #[cfg(windows)]
-    {
-        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, FILE_FLAG_DELETE_ON_CLOSE);
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let spool = options.open(&path)?;
-    #[cfg(unix)]
-    std::fs::remove_file(path)?;
-    Ok(spool)
 }
 
 fn attachment_agent() -> ureq::Agent {

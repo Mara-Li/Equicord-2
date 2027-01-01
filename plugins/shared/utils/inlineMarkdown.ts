@@ -1,0 +1,115 @@
+import { ChannelStore, GuildStore, PermissionStore } from "@api/Stores";
+import { PermissionsBits } from "@utils/constants";
+import { avatarUrlFor } from "@utils/mentionAccessory";
+
+interface InlineContext {
+    guildId?: string;
+    roles?: { id: string; name?: string }[];
+    mentions: Record<string, any>[];
+    size: number;
+    header?: boolean;
+    color?: string;
+}
+
+export function inlineMarkdown(content: string, { guildId, roles, mentions, size, header, color }: InlineContext) {
+    const nodes: Equicord.UiNode[] = [];
+    let width = 0;
+    const tokens = [...content.matchAll(/\\.|``([^\n]*?)``|`([^`\n]*)`|\*\*|<@!?(\d{1,20})>|<(a?):(\w+):(\d{1,20})>|<(#|@&)(\d{1,20})>|$/g)];
+    if (tokens.length > 128) return { nodes: [{ type: "text" as const, text: content, size }], width: content.length * 8 };
+    const lastBold = tokens.findLastIndex(token => token[0] === "**");
+    let bold = false;
+    let cursor = 0;
+    for (const [i, token] of tokens.entries()) {
+        const [match, double, single, userId, animated, name, emojiId, kind, id] = token;
+        if (match.startsWith("\\") || (i === lastBold && !bold)) continue;
+        const plain = content.slice(cursor, token.index);
+        if (plain || !content) {
+            const weight = bold || header ? 600 : 400;
+            nodes.push({ type: plain.includes("<t:") ? "markdown" : "text", text: plain, size, weight, color });
+            width += plain.length * 8;
+        }
+        if (!match) break;
+        cursor = token.index + match.length;
+        if (match === "**") {
+            bold = !bold;
+        } else if (userId) {
+            const user = mentions.find(mention => mention?.id === userId);
+            const display = avatarUrlFor(userId, user).name;
+            nodes.push({ type: "user_mention", userId, name: display });
+            width += (display.length + 2) * 8;
+        } else if (kind) {
+            let text = match;
+            if (kind === "@&") {
+                const role = Array.isArray(roles) ? roles.find(r => r?.id === id) : undefined;
+                if (role?.name) text = `@${role.name}`;
+            } else {
+                const target = ChannelStore.getChannel(id);
+                if (target?.name && guildId && target.guild_id === guildId && PermissionStore.can(PermissionsBits.VIEW_CHANNEL, target)) {
+                    text = `#${target.name}`;
+                }
+            }
+            nodes.push({ type: "text", text, size, color: text === match ? "text" : "link" });
+            width += text.length * 8;
+        } else if (emojiId) {
+            nodes.push({
+                type: "image", size: 18, radius: 0, tooltip: `:${name}:`, animated: !!animated,
+                src: `https://cdn.discordapp.com/emojis/${emojiId}.${animated ? "gif" : "png"}?size=32`,
+            });
+            width += 18;
+        } else {
+            const text = double ?? single;
+            nodes.push({ type: "code", inline: true, text, size });
+            width += text.length * 8 + 4;
+        }
+    }
+    return { nodes, width };
+}
+
+export function messageMarkdown(text: string, guildId: string | undefined, mentions: unknown, size: number, color?: string): Equicord.UiNode {
+    const roles = guildId && text.includes("<@&") ? GuildStore.getGuild(guildId)?.roles : undefined;
+    const context = { guildId, roles, mentions: Array.isArray(mentions) ? mentions : [] };
+    const blocks: Equicord.UiNode[] = [];
+    let remaining = 128;
+    const lines = text.replace(/\r\n/g, "\n").matchAll(/\x60{3}(?:([\w+-]*)\n)?([\s\S]*?)(?:\n?\x60{3}|$)\n?|([^\n]*)\n?/g);
+    for (const [match, language, code, line] of lines) {
+        if (!match) break;
+        if (remaining <= 0) return { type: "text", text, size, color };
+        if (code != null) {
+            blocks.push({ type: "code", text: code, size, language: language === "json" ? "json" : undefined });
+            remaining--;
+            continue;
+        }
+        const heading = /^(#{1,3}) +(.+)$/.exec(line);
+        const { nodes } = inlineMarkdown(heading?.[2] ?? (line || " "), {
+            ...context, color, size: heading ? size + 8 - heading[1].length * 2 : size, header: !!heading,
+        });
+        remaining -= nodes.length;
+        if (remaining < 0) return { type: "text", text, size, color };
+        blocks.push(nodes.length === 1 ? nodes[0] : { type: "row", gap: 0, wrap: true, children: nodes });
+    }
+    if (!blocks.length) return { type: "text", text, size, color };
+    return blocks.length === 1 ? blocks[0] : { type: "stack", gap: 2, children: blocks };
+}
+
+export function inlineReply(message: Record<string, any>, parts?: Equicord.MemberListDecoration["inline"]) {
+    const text = String(message.content ?? "").replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]").trim();
+    if (!text || !/[<*`#]/.test(text)) return text;
+    const guildId = message.channel_id ? ChannelStore.getChannel(message.channel_id)?.guild_id : message.guild_id;
+    function plainText(node: Equicord.UiNode): string {
+        if (node.type === "stack") return node.children.map((line, index) => {
+            if (index) parts?.push({ text: " " });
+            return plainText(line);
+        }).join("\n");
+        if (node.type === "row") return node.children.map(plainText).join("");
+        if (node.type === "image") {
+            const text = node.tooltip ?? "";
+            parts?.push({ text, emoji: node.src });
+            return text;
+        }
+        const text = node.type === "user_mention" ? "@" + (node.name || node.userId)
+            : node.type === "text" || node.type === "markdown" || node.type === "code" ? node.text : "";
+        parts?.push({ text, bold: "weight" in node && node.weight === 600 });
+        return text;
+    }
+    return plainText(messageMarkdown(text, guildId, message.mentions, 13));
+}

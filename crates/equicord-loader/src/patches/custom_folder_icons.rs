@@ -54,10 +54,21 @@ unsafe extern "C-unwind" fn render_detour(
     };
     let _restore = Restore(FOLDER.replace(id));
     // SAFETY: the trampoline takes the same seven arguments and returns the renderer's AnyElement.
-    unsafe {
+    let mut tile = unsafe {
         let original: Render = std::mem::transmute(RENDER.load(Ordering::Acquire));
         original(rail, index, item, a, b, c, cx)
+    };
+    if id != 0 && tile.0[0] != 0 && gpui::is_ready() {
+        let [hidden] = crate::plugin_api::extensions::visible_matching(["server_list"], |entry| {
+            entry.meta["position"] == "folder"
+                && entry.meta["hideFolder"] == true
+                && entry.target.parse::<u64>() == Ok(id)
+        });
+        if !hidden.is_empty() {
+            crate::plugin_api::server_list::hide_tile(&mut tile.0);
+        }
     }
+    tile
 }
 
 fn folder_background(id: u64, solid: bool) -> Option<[f32; 4]> {

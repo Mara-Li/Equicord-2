@@ -7,7 +7,7 @@ use serde_json::{Value as Json, json};
 use crate::api::gateway::{self, Verdict};
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::image::Image;
-use crate::utils::ops::{Op, Target};
+use crate::utils::ops::{Cond, Op};
 
 const EVENT: &str = "equicord:pending-reply";
 const MESSAGE: usize = 32;
@@ -31,11 +31,11 @@ fn locate(image: &Image) -> Option<(usize, usize)> {
         .filter_map(|site| image.function_start(site))
     {
         let mut found = BTreeSet::new();
-        flow::walk_with_output::<()>(image, serializer, image.function_bounds(serializer)?.1, |i, state| {
+        flow::walk::<()>(image, serializer, image.function_bounds(serializer)?.1, |i, state| {
             if let Op::Call(_) = i.op
                 && let Value::Address(name) = state.argument(1)
                 && let Value::Offset {
-                    from: Holder::Output,
+                    from: Holder::Argument(0),
                     offset,
                 } = state.argument(3)
             {
@@ -53,7 +53,7 @@ fn locate(image: &Image) -> Option<(usize, usize)> {
         if found.len() == fields.len() {
             setters.extend(
                 image
-                    .call_refs(serializer)
+                    .callers(serializer)
                     .into_iter()
                     .filter_map(|site| image.function_start(site)),
             );
@@ -61,9 +61,10 @@ fn locate(image: &Image) -> Option<(usize, usize)> {
     }
     let mut matches = BTreeSet::new();
     for setter in setters {
-        let callers: BTreeSet<_> = image
-            .call_refs(setter)
-            .into_iter()
+        let sites = image.callers(setter);
+        let callers: BTreeSet<_> = sites
+            .iter()
+            .copied()
             .filter_map(|site| image.function_start(site))
             .collect();
         for caller in callers {
@@ -71,30 +72,35 @@ fn locate(image: &Image) -> Option<(usize, usize)> {
             let mut saves = 0;
             let mut pane_tag = false;
             let mut clear = false;
-            flow::walk_with_output::<()>(image, caller, image.function_bounds(caller)?.1, |i, state| {
+            flow::walk::<()>(image, caller, image.function_bounds(caller)?.1, |i, state| {
                 if let Some(flow::Test {
                     lhs: Value::Loaded { from, offset: 0, size },
                     rhs: Value::Constant(tag),
+                    cond,
                     ..
                 }) = state.test(i)
                 {
-                    pane_tag |= (from, size, tag) == (Holder::Output, 4, 1);
-                    clear |= (from, size, tag) == (Holder::Argument(0), 8, u64::MAX);
+                    pane_tag |= from == Holder::Argument(0)
+                        && if image.arm64 {
+                            (size, tag, cond) == (8, 0, Cond::Equal)
+                        } else {
+                            (size, tag, cond) == (4, 1, Cond::NotEqual)
+                        };
+                    clear |= (from, size, tag) == (Holder::Argument(1), 8, u64::MAX);
                 }
                 if let Op::Load { mem, size, .. } = i.op
                     && let Value::Offset {
-                        from: Holder::Argument(0),
+                        from: Holder::Argument(1),
                         offset,
                     } = state.address(mem, 0)
                 {
                     loads.insert((offset as usize, size));
                 }
-                if let Op::Call(Target::Direct(target)) = i.op
-                    && target == setter
+                if sites.contains(&i.at)
                     && matches!(
                         state.argument(1),
                         Value::Loaded {
-                            from: Holder::Output,
+                            from: Holder::Argument(0),
                             offset: 8,
                             size: 8
                         }
@@ -114,19 +120,22 @@ fn locate(image: &Image) -> Option<(usize, usize)> {
             {
                 continue;
             }
-            let [site] = image.call_refs(caller)[..] else { continue };
+            let [site] = image.callers(caller)[..] else { continue };
             let (start, end) = image.function_bounds(site)?;
             let mut copied = BTreeSet::new();
-            flow::walk_with_output::<()>(image, start, end, |i, state| {
-                if let Op::Store { mem, size, .. } = i.op
+            flow::walk::<()>(image, start, end, |i, state| {
+                if let Op::Store { mem, size, pair, .. } = i.op
                     && let Value::Stack(slot) = state.address(mem, 0)
                 {
                     copied.insert((slot, size));
+                    if pair.is_some() {
+                        copied.insert((slot + i64::from(size), size));
+                    }
                 }
                 if i.at == site
-                    && state.argument(0) == Value::Output
+                    && state.argument(0) == Value::Argument(0)
                     && let Value::Stack(out) = state.argument(1)
-                    && state.argument(2) == Value::Argument(1)
+                    && state.argument(2) == Value::Argument(2)
                     && [(0, 16), (16, 16), (32, 16), (48, 8)]
                         .iter()
                         .all(|&(at, size)| copied.contains(&(out + at, size)))
@@ -155,7 +164,12 @@ extern "C-unwind" fn begin(pane: *const u8, reply: *mut u8, cx: usize) {
         }
         // SAFETY: The setter reads the pane tag before its channel and skips cleared replies.
         let (channel, message, author, show) = unsafe {
-            if pane.cast::<u32>().read_unaligned() != 1 || reply.cast::<u64>().read_unaligned() == u64::MAX {
+            let valid_pane = if cfg!(target_arch = "aarch64") {
+                pane.cast::<u64>().read_unaligned() != 0
+            } else {
+                pane.cast::<u32>().read_unaligned() == 1
+            };
+            if !valid_pane || reply.cast::<u64>().read_unaligned() == u64::MAX {
                 return;
             }
             (
@@ -207,6 +221,8 @@ pub fn install(image: &Image) -> String {
 
 #[test]
 fn pending_reply_changes_only_the_two_initial_flags() {
+    use crate::patches::middle_click_tweaks::{MOUSE_RELEASE, MouseRelease};
+
     extern "C-unwind" fn original(_: *const u8, _: *mut u8, _: usize) {}
     ORIGINAL.store(original as *const () as usize, Ordering::Release);
     let handler = gateway::before(gateway::Owner::new(), EVENT, |_, raw| {
@@ -215,6 +231,7 @@ fn pending_reply_changes_only_the_two_initial_flags() {
             || data["messageId"] != "20"
             || data["authorId"] != "30"
             || data["showMentionToggle"] != false
+            || data["shiftKey"] != true
         {
             return Verdict::Pass;
         }
@@ -222,11 +239,16 @@ fn pending_reply_changes_only_the_two_initial_flags() {
     });
     let pane = [1u64, 10];
     let mut reply = [2u64, 0, 0, 0, 20, 30, 1];
+    let previous = MOUSE_RELEASE.replace(Some(MouseRelease {
+        position: [0.0, 0.0],
+        modifiers: [0, 0, 1, 0],
+    }));
     begin(pane.as_ptr().cast(), reply.as_mut_ptr().cast(), 0);
     assert_eq!(reply, [2, 0, 0, 0, 20, 30, 256]);
     reply[0] = u64::MAX;
     reply[6] = 1;
     begin(pane.as_ptr().cast(), reply.as_mut_ptr().cast(), 0);
+    MOUSE_RELEASE.set(previous);
     assert_eq!(reply[6], 1);
     gateway::remove(handler);
     ORIGINAL.store(0, Ordering::Release);
@@ -234,11 +256,13 @@ fn pending_reply_changes_only_the_two_initial_flags() {
 
 #[test]
 fn locates_pending_reply_before_the_manual_toggle() {
-    let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-        return;
-    };
-    let (site, target) = locate(&image).unwrap();
-    let mut pins = crate::utils::pins::Pins::open(&image, "no_reply_mention");
-    pins.address("site", site);
-    pins.address("begin", target);
+    for env in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        let Some((_mem, image)) = crate::utils::image::testing::load(env) else {
+            continue;
+        };
+        let (site, target) = locate(&image).unwrap_or_else(|| panic!("{env}"));
+        let mut pins = crate::utils::pins::Pins::open(&image, "no_reply_mention");
+        pins.address("site", site);
+        pins.address("begin", target);
+    }
 }

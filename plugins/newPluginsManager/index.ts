@@ -35,10 +35,23 @@ function showChanges(changes: PluginChange[], known: PluginSettings): void {
         group.push({ type: "plugin_card", name, isNew });
     }
     cards.push(...required);
+    const rows: Equicord.UiNode[] = [];
+    for (let i = 0; i < cards.length; i += 2) {
+        const children: Equicord.UiNode[] = [];
+        for (const card of [cards[i], cards[i + 1]]) {
+            children.push({
+                type: "stack", width: 250, flexGrow: 1, flexShrink: 1,
+                children: card ? [card] : [],
+            });
+        }
+        rows.push({ type: "row", gap: 16, wrap: true, align: "stretch", children });
+    }
 
     const body = (): Equicord.UiNode => ({
         type: "stack",
         minWidth: 0,
+        width: cards.length > 1 ? 640 : undefined,
+        flexShrink: 1,
         gap: 16,
         children: [
             {
@@ -61,8 +74,9 @@ function showChanges(changes: PluginChange[], known: PluginSettings): void {
                 type: "scroll",
                 id: "new-plugins",
                 maxHeight: 408,
-                gap: 8,
-                children: cards,
+                reservedHeight: 260,
+                gap: 16,
+                children: cards.length > 1 ? rows : cards,
             },
             {
                 type: "row",

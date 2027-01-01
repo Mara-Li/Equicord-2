@@ -1,5 +1,6 @@
+import { findGroupChildrenByChildId } from "@api/ContextMenu";
 import { migratePluginSettings } from "@api/Settings";
-import { ChannelStore } from "@api/Stores";
+import { ChannelStore, VoiceStateStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import { openChannel, openUserProfile, showToast } from "@utils/native";
@@ -15,6 +16,25 @@ definePlugin({
     authors: [Devs.Ven, Devs.Aria],
     isVencord: true,
     contextMenus: {
+        "user-context"(children, { userId, channelId }) {
+            if (!userId) return;
+            const group = findGroupChildrenByChildId("user-profile", children);
+            if (!group || children.flat().some(item =>
+                item?.id === "mention" || item?.id === "row-mention" || item?.label?.trim().toLowerCase() === "mention"
+            )) return;
+            const media = findGroupChildrenByChildId([
+                "user-volume", "voice-move", "voice-and-video-settings", "call-tile-popout", "no-video-hide",
+            ], children);
+            if (!media && (!channelId || VoiceStateStore.getVoiceStateForUser(userId)?.channel_id !== channelId)) return;
+            const composer = equicord.composer.getChannelId();
+            if (!composer) return;
+            group.splice(group.findIndex(item => item?.id === "user-profile") + 1, 0, {
+                id: "mention",
+                label: "Mention",
+                icon: "icons/At.svg",
+                onClick: () => equicord.composer.insertText(`<@${userId}> `, composer),
+            });
+        },
         "message-actions": (children, { channelId, messageId, guildId, userId, isSearchResult }) => {
             if (!isSearchResult || !channelId || !messageId) return;
             const items = children.flat();

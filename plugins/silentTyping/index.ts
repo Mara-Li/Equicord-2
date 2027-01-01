@@ -117,7 +117,7 @@ const settings = definePluginSettings({
 let lastChannelId: string | undefined;
 let removeButton: (() => void) | undefined;
 let refreshTimer: number | undefined;
-const lastSentByChannel = new Map<string, number>();
+const lastSentByChannel = new Map<string, { id?: string; timestamp: number }>();
 const typing = new Map<string, { channel: string; name: string; expires: number }>();
 let expiry: number | undefined;
 let removeIndicator: (() => void) | undefined;
@@ -157,6 +157,19 @@ function isGloballyEnabled(): boolean {
     return settings.store.enabledGlobally;
 }
 
+function forgetDeleted(channel: string, ids: string[]) {
+    const id = lastSentByChannel.get(channel)?.id;
+    if (!id || !ids?.includes(id)) return;
+    lastSentByChannel.delete(channel);
+    refresh();
+}
+
+function editable(message: Record<string, any>, me: string) {
+    return message.author?.id === me && !message.webhook_id
+        && (message.type === undefined || message.type === 0 || message.type === 19)
+        && !(message.flags & (64 | 8192 | 16384));
+}
+
 function isImplicitlyAllowed(channelId?: string): 0 | 1 | 2 {
     if (!channelId) return 0;
     const channel = ChannelStore.getChannel(channelId);
@@ -171,17 +184,11 @@ function isImplicitlyAllowed(channelId?: string): 0 | 1 | 2 {
         : settings.store.temporaryEnableThresholdDirectMessages;
     if (threshold <= 0 || !me) return 0;
 
-    const trackedTs = lastSentByChannel.get(channelId);
-    if (trackedTs !== undefined && Date.now() < trackedTs + threshold * 1000) {
-        return 2;
-    }
-
-    const recent = MessageStore.getMessages(channelId, 50).some(message => {
-        if (message.author?.id !== me) return false;
-        const ts = typeof message.timestamp === "number" ? message.timestamp : Date.parse(message.timestamp);
-        return Number.isFinite(ts) && Date.now() < ts + threshold * 1000;
-    });
-    return recent ? 2 : 0;
+    const last = lastSentByChannel.get(channelId)
+        ?? MessageStore.getMessages(channelId, 100).findLast(message => editable(message, me));
+    if (!last) return 0;
+    const ts = typeof last.timestamp === "number" ? last.timestamp : Date.parse(last.timestamp);
+    return Number.isFinite(ts) && Date.now() < ts + threshold * 1000 ? 2 : 0;
 }
 
 function isExplicitlyDisallowed(channelId?: string): boolean {
@@ -460,7 +467,7 @@ definePlugin({
             if (typeof data?.channel_id !== "string" || blockTyping(data.channel_id)) return false;
             return { allow: true };
         },
-        TYPING_START(data) {
+        "equicord:typing-display"(data) {
             const { hideChatBoxTypingIndicators, hideMembersListTypingIndicators, hideDmListTypingIndicators } = settings.store;
             if (!hideChatBoxTypingIndicators && !hideMembersListTypingIndicators && !hideDmListTypingIndicators) return;
             const channel = data?.channel_id;
@@ -494,16 +501,24 @@ definePlugin({
             if (!settings.store.alwaysEnableInActiveVoiceChat) return;
             if (state?.user_id === UserStore.getCurrentUser()?.id) refresh();
         },
+        MESSAGE_DELETE({ channel_id, id }) {
+            forgetDeleted(channel_id, [id]);
+        },
+        MESSAGE_DELETE_BULK({ channel_id, ids }) {
+            forgetDeleted(channel_id, ids);
+        },
         MESSAGE_CREATE(message) {
             if (typing.delete(`${message.channel_id}:${message.author?.id}`)) refreshIndicators();
-            if (message.author?.id !== UserStore.getCurrentUser()?.id) return;
+            const me = UserStore.getCurrentUser()?.id;
+            if (!me || !editable(message, me)) return;
             if (typeof message.channel_id === "string") {
                 const ts = typeof message.timestamp === "number"
                     ? message.timestamp
                     : message.timestamp
                         ? Date.parse(message.timestamp)
                         : Date.now();
-                lastSentByChannel.set(message.channel_id, Number.isFinite(ts) ? ts : Date.now());
+                if (!Number.isFinite(ts)) return;
+                lastSentByChannel.set(message.channel_id, { id: message.id, timestamp: ts });
             }
             const threshold = message.guild_id
                 ? settings.store.temporaryEnableThresholdServers

@@ -275,9 +275,12 @@ fn usrbg_banner(user: u64) -> Option<String> {
     Some(format!("{}{user}?{etag}", usrbg.base))
 }
 
-fn edit_banner(user: u64) -> Option<String> {
+pub(super) fn edit_banner(user: u64) -> Option<String> {
     if !settings_model::get_or("plugins.EditUsers.enabled", false) {
         return None;
+    }
+    if let Some(path) = super::decor::edited_images(user).and_then(|images| images.banner) {
+        return Some(path);
     }
     let banners = EDIT_BANNERS.read().unwrap_or_else(|err| err.into_inner());
     banners.as_ref()?.get(&user).cloned()

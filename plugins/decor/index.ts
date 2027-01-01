@@ -36,7 +36,7 @@ interface DecorPreset {
     authorIds?: string[];
 }
 
-const nextFetch = new Map<string, number>();
+const nextFetch = new Map<string, { after: number; batch?: string[] }>();
 const fetchQueue = new Set<string>();
 let fetchTimer: number | undefined;
 let cdnUrl = DEFAULT_CDN_URL;
@@ -112,22 +112,23 @@ async function loadConfig(): Promise<void> {
 }
 
 async function fetchDecorUsers(ids: string[]): Promise<void> {
-    if (!ids.length) return;
+    for (const id of ids) nextFetch.set(id, { after: Date.now() + 60_000, batch: ids });
     const revision = ownRevision;
     try {
         const res = await fetch(`${baseUrl()}/api/users?ids=${encodeURIComponent(JSON.stringify(ids))}`);
         if (!res.ok || !active) return;
         const map = await res.json<Record<string, string | null>>();
-        if (map && typeof map === "object") {
+        if (active && map && typeof map === "object") {
             const now = Date.now();
             const images: Record<string, string | null> = {};
             for (const uid of ids) {
+                if (nextFetch.get(uid)?.batch !== ids) continue;
                 if (uid === UserStore.getCurrentUser()?.id && revision !== ownRevision) continue;
-                nextFetch.set(uid, now + DECORATION_FETCH_COOLDOWN);
+                nextFetch.set(uid, { after: now + DECORATION_FETCH_COOLDOWN });
                 const asset = map[uid];
                 images[uid] = typeof asset === "string" && asset ? decorateUrl(asset) : null;
             }
-            equicord.native.setMemberDecorations?.(images);
+            if (Object.keys(images).length) equicord.native.setMemberDecorations?.(images);
         }
     } catch (e) {
         log.error("Failed to fetch Decor users", e);
@@ -157,8 +158,8 @@ async function fetchOwnDecorations(): Promise<void> {
 function queueUserFetch(userId: string, force = false): void {
     if (!userId || !active) return;
     const now = Date.now();
-    if (!force && (nextFetch.get(userId) ?? 0) > now) return;
-    nextFetch.set(userId, now + 60_000);
+    if (!force && (nextFetch.get(userId)?.after ?? 0) > now) return;
+    nextFetch.delete(userId);
     fetchQueue.add(userId);
     if (fetchTimer === undefined) {
         fetchTimer = setTimeout(() => {
@@ -217,7 +218,7 @@ async function selectDecoration(decoration: Decoration | null): Promise<void> {
         if (!active || meId !== UserStore.getCurrentUser()?.id) return;
         ownRevision++;
         selectedDecoration = decoration;
-        nextFetch.set(meId, Date.now() + DECORATION_FETCH_COOLDOWN);
+        nextFetch.set(meId, { after: Date.now() + DECORATION_FETCH_COOLDOWN });
         equicord.native.setMemberDecorations?.({ [meId]: decoration ? decorateUrl(decorationToAsset(decoration)) : null });
     } catch (e) {
         showToast?.("Could not update decoration", "danger");
@@ -673,7 +674,11 @@ definePlugin({
     },
 
     gateway: {
+        "equicord:profile-modal-open"({ userId }: { userId: string }) {
+            queueUserFetch(userId, true);
+        },
         READY() {
+            ownRevision++;
             const meId = UserStore.getCurrentUser()?.id;
             if (meId) {
                 ownDecorations = [];

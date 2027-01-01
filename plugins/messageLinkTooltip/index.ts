@@ -2,6 +2,7 @@ import { definePluginSettings } from "@api/Settings";
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
 import { MessageStore, RelationshipStore } from "@api/Stores";
+import { inlineReply } from "@utils/inlineMarkdown";
 import { linkedChannel, messageLinks } from "@utils/messageLinks";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
@@ -57,7 +58,7 @@ const settings = definePluginSettings({
 function previewText(msg: Record<string, any>, compact: boolean, fallback?: string) {
     if (msg.deleted || (msg.author?.id && RelationshipStore.getRelationship(msg.author.id)?.type === 2)) return;
     const author = msg.author?.global_name || msg.author?.username || fallback;
-    const text = String(msg.content || "").replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]").trim()
+    const text = inlineReply(msg)
         || (msg.attachments?.length ? "Attachment" : msg.embeds?.length ? "Embed" : "No text");
     const body = compact ? text.replace(/\s+/g, " ") : text;
     const tooltip = author ? author + (compact ? ": " : "\n") + body : body;

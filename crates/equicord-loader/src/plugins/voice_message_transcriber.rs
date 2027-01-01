@@ -1,14 +1,14 @@
 use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::download_all_attachments::temporary_file;
+use crate::utils::process::{run, temporary_file};
 
 const MAX_AUDIO: u64 = 24 << 20;
 
@@ -153,39 +153,6 @@ impl Model {
             let _ = std::fs::remove_file(staged);
         }
         result
-    }
-}
-
-pub(super) fn run(command: &mut Command, mut input: File, seconds: u64) -> std::io::Result<File> {
-    input.rewind()?;
-    let mut output = temporary_file()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command
-        .env_remove("LD_PRELOAD")
-        .env_remove("DYLD_INSERT_LIBRARIES")
-        .stdin(input)
-        .stdout(output.try_clone()?)
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(std::io::Error::other(status.to_string()));
-            }
-            output.rewind()?;
-            return Ok(output);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

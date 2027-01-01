@@ -939,18 +939,16 @@ pub(crate) fn resolve_css_vars(vars: &BTreeMap<String, String>, raw: &str, depth
     out
 }
 
+fn finite_number(raw: &str) -> Option<f32> {
+    raw.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
 fn parse_css_alpha(raw: &str) -> Option<f32> {
-    if let Some(pct) = raw.strip_suffix('%') {
-        pct.parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(|v| (v / 100.0).clamp(0.0, 1.0))
-    } else {
-        raw.parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(|v| v.clamp(0.0, 1.0))
-    }
+    let alpha = match raw.strip_suffix('%') {
+        Some(pct) => finite_number(pct)? / 100.0,
+        None => finite_number(raw)?,
+    };
+    Some(alpha.clamp(0.0, 1.0))
 }
 
 /// Parse `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)` into `(HSLA, RGB)`.
@@ -1114,74 +1112,24 @@ fn parse_color(s: &str, depth: u8) -> Option<([f32; 4], [f32; 3])> {
             _ => return None,
         }
     }
-    if let Some(inner) = lower
-        .strip_prefix("rgba(")
-        .or_else(|| lower.strip_prefix("rgb("))
-        .and_then(|t| t.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split([',', '/', ' ']).filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 3 {
-            let r = parts[0]
-                .parse::<f32>()
-                .ok()
-                .filter(|v| v.is_finite())?
-                .clamp(0.0, 255.0)
-                / 255.0;
-            let g = parts[1]
-                .parse::<f32>()
-                .ok()
-                .filter(|v| v.is_finite())?
-                .clamp(0.0, 255.0)
-                / 255.0;
-            let b = parts[2]
-                .parse::<f32>()
-                .ok()
-                .filter(|v| v.is_finite())?
-                .clamp(0.0, 255.0)
-                / 255.0;
-            let a = match parts.get(3) {
-                Some(v) => parse_css_alpha(v)?,
-                None => 1.0,
-            };
-            return Some((rgb_to_hsla(r, g, b, a), [r, g, b]));
+    let (name, inner) = lower.strip_suffix(')')?.split_once('(')?;
+    let mut parts = inner.split([',', '/', ' ']).filter(|p| !p.is_empty());
+    let (first, second, third) = (parts.next()?, parts.next()?, parts.next()?);
+    let alpha = parts.next().map_or(Some(1.0), parse_css_alpha)?;
+    match name {
+        "rgb" | "rgba" => {
+            let channel = |v| finite_number(v).map(|v| v.clamp(0.0, 255.0) / 255.0);
+            let (r, g, b) = (channel(first)?, channel(second)?, channel(third)?);
+            Some((rgb_to_hsla(r, g, b, alpha), [r, g, b]))
         }
-    }
-    if let Some(inner) = lower
-        .strip_prefix("hsla(")
-        .or_else(|| lower.strip_prefix("hsl("))
-        .and_then(|t| t.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split([',', '/', ' ']).filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 3 {
-            let h = parts[0]
-                .trim_end_matches("deg")
-                .parse::<f32>()
-                .ok()
-                .filter(|v| v.is_finite())?
-                .rem_euclid(360.0)
-                / 360.0;
-            let sat = parts[1]
-                .trim_end_matches('%')
-                .parse::<f32>()
-                .ok()
-                .filter(|v| v.is_finite())?
-                .clamp(0.0, 100.0)
-                / 100.0;
-            let lig = parts[2]
-                .trim_end_matches('%')
-                .parse::<f32>()
-                .ok()
-                .filter(|v| v.is_finite())?
-                .clamp(0.0, 100.0)
-                / 100.0;
-            let a = match parts.get(3) {
-                Some(v) => parse_css_alpha(v)?,
-                None => 1.0,
-            };
-            return Some(([h, sat, lig, a], hsl_to_rgb(h, sat, lig)));
+        "hsl" | "hsla" => {
+            let percent = |v: &str| finite_number(v.trim_end_matches('%')).map(|v| v.clamp(0.0, 100.0) / 100.0);
+            let h = finite_number(first.trim_end_matches("deg"))?.rem_euclid(360.0) / 360.0;
+            let (s, l) = (percent(second)?, percent(third)?);
+            Some(([h, s, l, alpha], hsl_to_rgb(h, s, l)))
         }
+        _ => None,
     }
-    None
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -1790,10 +1738,21 @@ fn theme_colors_mix_nested_colors_and_preserve_alpha() {
     let (_, red) = parse_css_color("oklch(62.7955% 0.257683 29.2339)").unwrap();
     assert!(red[0] > 0.999 && red[1] < 0.001 && red[2] < 0.001);
     assert_eq!(parse_css_color("rebeccapurple"), parse_css_color("#663399"));
+    assert_eq!(
+        parse_css_color("rgba(300 -1 0 / 50%)"),
+        parse_css_color("rgb(255, 0, 0, 0.5)")
+    );
+    assert_eq!(
+        parse_css_color("hsla(480deg 150% 50% / 25%)"),
+        parse_css_color("hsl(120, 100%, 50%, 0.25)")
+    );
     let (hsla, rgb) = parse_css_color("color-mix(in srgb, color-mix(in hsl, red, blue), transparent 25%)").unwrap();
     assert_eq!(hsla[3], 0.75);
     assert!(rgb[0] > 0.999 && rgb[1] < 0.001 && rgb[2] > 0.999);
     for bad in [
+        "rgb(255 0)",
+        "rgba(0 0 0 / NaN)",
+        "hsl(0 inf 50%)",
         "color-mix(in hsl, red 0%, blue 0%)",
         "oklch(1 NaN 0)",
         "color-mix(in xyz, red, blue)",

@@ -70,12 +70,9 @@ pub fn pop() -> Option<Value> {
     let popped = q.pop_front();
     QUEUE_LEN.store(q.len(), Ordering::Release);
     drop(q);
-    if let Some(notice) = popped {
-        emit_dismiss(&notice);
-        Some(to_json(notice))
-    } else {
-        None
-    }
+    let notice = popped?;
+    emit_dismiss(&notice);
+    Some(to_json(notice))
 }
 
 pub fn dismiss(id: &str) -> bool {

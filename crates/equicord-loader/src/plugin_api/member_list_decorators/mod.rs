@@ -73,7 +73,15 @@ pub enum Icon {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct InlinePart {
+    pub text: String,
+    pub bold: bool,
+    pub emoji: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Decoration {
+    pub inline: Vec<InlinePart>,
     pub below_name: bool,
     pub activity_user: Option<u64>,
     pub color_dm_name: bool,
@@ -81,6 +89,7 @@ pub struct Decoration {
     pub text: Option<String>,
     pub tooltip: Option<String>,
     pub color: [f32; 4],
+    pub theme_color: Option<String>,
     pub background: Option<[f32; 4]>,
     pub size: f32,
     // The payload of the click event, None when the plugin does not listen.
@@ -104,7 +113,26 @@ impl Decoration {
             }
             Gpui.has_icon(icon).then(|| Icon::Native(icon.to_owned()))
         });
+        let inline = value["inline"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(32)
+            .filter_map(|part| {
+                let text = part["text"].as_str()?.chars().take(MOST_TEXT).collect();
+                let emoji = part["emoji"]
+                    .as_str()
+                    .filter(|url| url.starts_with("https://cdn.discordapp.com/emojis/") && url.len() <= MOST_URL)
+                    .map(str::to_owned);
+                Some(InlinePart {
+                    text,
+                    emoji,
+                    bold: part["bold"] == true,
+                })
+            })
+            .collect();
         let decoration = Decoration {
+            inline,
             below_name: value["belowName"] == true,
             activity_user: value["activityUserId"].as_str().and_then(|id| id.parse().ok()),
             color_dm_name: value["colorDmName"] == true && value["color"].is_string(),
@@ -112,6 +140,7 @@ impl Decoration {
             text: text("text"),
             tooltip: text("tooltip"),
             color: color("color", MUTED),
+            theme_color: text("color").filter(|color| color.starts_with("theme:")),
             background: value["background"].is_string().then(|| color("background", MUTED)),
             size: value["size"]
                 .as_f64()
@@ -300,7 +329,7 @@ pub fn answer(owner: &str, payload: &Value) {
 }
 
 pub fn for_row(row: Row) -> Vec<Decoration> {
-    let (shown, asks) = {
+    let (mut shown, asks) = {
         let mut registry = registry();
         let Registry { registrations, answers } = &mut *registry;
         if !registrations.iter().any(|known| known.shows_in(row)) {
@@ -325,11 +354,16 @@ pub fn for_row(row: Row) -> Vec<Decoration> {
             .filter_map(|known| answers.shown.get(&(known.owner.clone(), known.identifier.clone())))
             .flatten()
             .cloned()
-            .collect();
+            .collect::<Vec<_>>();
         (shown, asks)
     };
     if asks {
         ask(&[row]);
+    }
+    for item in &mut shown {
+        if let Some(color) = item.theme_color.as_deref() {
+            item.color = crate::components::plugin_modal::node_text_color(&Gpui, Some(color), item.color);
+        }
     }
     shown
 }

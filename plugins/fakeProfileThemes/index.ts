@@ -39,6 +39,11 @@ function toHex(color: number): string {
     return `#${(color & 0xffffff).toString(16).padStart(6, "0")}`;
 }
 
+function foreground(rgb: number): string {
+    const brightness = 299 * (rgb >> 16) + 587 * (rgb >> 8 & 255) + 114 * (rgb & 255);
+    return brightness >= 127500 ? "#000000" : "#ffffff";
+}
+
 function parseHex(value: string): number | null {
     const hex = value.trim().replace(/^#/, "");
     if (!/^[0-9a-f]{6}$/i.test(hex)) return null;
@@ -83,6 +88,7 @@ const settings = definePluginSettings({
 let primaryColor = 0;
 let accentColor = 0;
 let loadedSelf = false;
+let previewBio: string | undefined;
 let pickerRevision = 0;
 
 async function loadSelfColors(refresh: boolean): Promise<void> {
@@ -90,24 +96,26 @@ async function loadSelfColors(refresh: boolean): Promise<void> {
     const me = UserStore.getCurrentUser();
     if (!me?.id) return;
     loadedSelf = true;
-    const cached = refresh ? null : resolveCachedProfile(me.id);
+    const cached = refresh ? null : equicord.stores.profile(me.id);
     if (cached) {
-        if (cached.themeColors) [primaryColor, accentColor] = cached.themeColors;
+        previewBio = cached.user_profile?.bio;
+        const { themeColors } = profileTheme(cached);
+        if (themeColors) [primaryColor, accentColor] = themeColors;
         return;
     }
     const revision = ++pickerRevision;
     try {
         const res = await RestAPI.get<Record<string, any>>({ url: `/users/${me.id}/profile` });
         if (revision !== pickerRevision || UserStore.getCurrentUser()?.id !== me.id) return;
+        previewBio = res.body.user_profile?.bio;
         const entry = profileTheme(res.body);
         profileCache.set(me.id, entry);
-        if (!entry.themeColors) {
-            if (refresh) showToast?.("No 3y3 theme colors found in your bio.", "info");
-            return;
-        }
-        [primaryColor, accentColor] = entry.themeColors;
+        if (entry.themeColors) [primaryColor, accentColor] = entry.themeColors;
         equicord.refreshSettingsTab();
-        if (refresh) showToast?.("Loaded 3y3 colors from your bio.", "success");
+        if (refresh) {
+            if (entry.themeColors) showToast?.("Loaded 3y3 colors from your bio.", "success");
+            else showToast?.("No 3y3 theme colors found in your bio.", "info");
+        }
     } catch {
         if (refresh && revision === pickerRevision) showToast?.("Could not load your profile.", "critical");
     }
@@ -123,6 +131,10 @@ definePlugin({
 
     settingsAboutComponent() {
         void loadSelfColors(false);
+        const me = UserStore.getCurrentUser();
+        const name = me?.global_name || me?.username || "";
+        const bio = String(previewBio ?? me?.bio ?? "").replace(/[\u{e0020}-\u{e007e}]+/gu, "").trim();
+        const avatar = me?.avatar && `https://cdn.discordapp.com/avatars/${me.id}/${me.avatar}.${me.avatar.startsWith("a_") ? "gif" : "png"}?size=128`;
         return {
             type: "stack",
             gap: 8,
@@ -149,8 +161,8 @@ definePlugin({
                     gap: 8,
                     align: "center",
                     children: [
-                        { type: "badge", text: `Primary ${toHex(primaryColor)}`, bg: toHex(primaryColor), color: "#ffffff" },
-                        { type: "badge", text: `Accent ${toHex(accentColor)}`, bg: toHex(accentColor), color: "#ffffff" },
+                        { type: "badge", text: `Primary ${toHex(primaryColor)}`, bg: toHex(primaryColor), color: foreground(primaryColor) },
+                        { type: "badge", text: `Accent ${toHex(accentColor)}`, bg: toHex(accentColor), color: foreground(accentColor) },
                     ],
                 },
                 {
@@ -159,6 +171,36 @@ definePlugin({
                     children: [
                         { type: "button", id: "fpt-copy", label: "Copy 3y3", icon: "icons/Copy.svg", variant: "primary", action: "copy" },
                         { type: "button", id: "fpt-load", label: "Load From My Bio", icon: "icons/Refresh.svg", variant: "secondary", action: "load" },
+                    ],
+                },
+                { type: "heading", title: "Preview" },
+                {
+                    type: "card",
+                    background: toHex(primaryColor),
+                    bordered: false,
+                    gap: 12,
+                    children: [
+                        {
+                            type: "row",
+                            gap: 12,
+                            children: [
+                                { type: "avatar", userId: me?.id, name, src: avatar, size: 64 },
+                                {
+                                    type: "stack",
+                                    gap: 2,
+                                    children: [
+                                        { type: "text", text: name, size: 18, weight: 600, color: foreground(primaryColor) },
+                                        { type: "text", text: me?.username ?? "", color: foreground(primaryColor) },
+                                    ],
+                                },
+                            ],
+                        },
+                        {
+                            type: "card",
+                            bordered: false,
+                            background: toHex(accentColor),
+                            children: bio ? [{ type: "text", text: bio, color: foreground(accentColor) }] : [],
+                        },
                     ],
                 },
             ],
@@ -253,6 +295,7 @@ definePlugin({
             pickerRevision++;
             profileCache.clear();
             loadedSelf = false;
+            previewBio = undefined;
             primaryColor = 0;
             accentColor = 0;
             let changed = applyDecodedToUser(data?.user);
@@ -272,6 +315,7 @@ definePlugin({
         pickerRevision++;
         profileCache.clear();
         loadedSelf = false;
+        previewBio = undefined;
         primaryColor = 0;
         accentColor = 0;
     },

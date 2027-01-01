@@ -16,26 +16,24 @@ let showHidden = false;
 let active = false;
 
 function refreshDms() {
-    if (!hiddenChannels.size) {
-        showHidden = false;
-        removeToggle?.();
-        removeToggle = undefined;
-        unregisterStyle(dmToggle);
-        return;
-    }
-    if (showHidden) unregisterStyle(dmToggle);
+    const disabled = !hiddenChannels.size;
+    if (disabled) showHidden = false;
+    if (disabled || showHidden) unregisterStyle(dmToggle);
     else registerStyle(dmToggle, [...hiddenChannels].map(id =>
         `#dm-wrap[data-native-key="${id}"], #dm-row-frame[data-native-key="${id}"] { display: none !important; }`,
     ).join("\n"));
     const button = {
-        icon: showHidden ? "icons/EyeSlash.svg" : "icons/Eye.svg",
-        tooltip: showHidden ? "Hide Hidden DMs" : "Show Hidden DMs",
+        location: "dmheader" as const,
+        icon: "icons/Eye.svg",
+        tooltip: disabled ? "No Hidden DMs" : showHidden ? "Hide Hidden DMs" : "Show Hidden DMs",
+        disabled,
         active: showHidden,
     };
     if (removeToggle) updateHeaderBarButton(dmToggle, button);
     else removeToggle = addHeaderBarButton(dmToggle, {
         ...button,
         onClick() {
+            if (!hiddenChannels.size) return;
             showHidden = !showHidden;
             refreshDms();
         },
@@ -131,6 +129,7 @@ definePlugin({
 
     start() {
         active = true;
+        refreshDms();
     },
 
     stop() {
@@ -140,7 +139,10 @@ definePlugin({
         }
         hiddenMessages.clear();
         hiddenChannels.clear();
-        refreshDms();
+        showHidden = false;
+        removeToggle?.();
+        removeToggle = undefined;
+        unregisterStyle(dmToggle);
     },
 
     renderMessageAccessory({ message }) {

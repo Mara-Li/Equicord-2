@@ -194,6 +194,11 @@ fn on_attach() {
         || "expression_picker: host image not found".to_owned(),
         components::expression_picker::install,
     ));
+    if let Some(image) = host.as_ref() {
+        status.push(crate::plugin_api::inbox::install(image));
+        status.push(crate::plugin_api::incoming_call::install(image));
+        status.push(crate::plugin_api::media_tooltips::install(image));
+    }
     status.push(host.as_ref().map_or_else(
         || "header_bar: host image not found".to_owned(),
         crate::plugin_api::header_bar::install,
@@ -251,10 +256,14 @@ fn on_attach() {
         status.push(patches::unlimited_accounts::install(host));
         status.push(patches::bypass_pin_prompt::install(host));
         status.push(patches::limitless_screenshare::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(
+            all(target_arch = "x86_64", any(windows, target_os = "linux")),
+            all(target_arch = "aarch64", target_os = "macos")
+        ))]
         status.push(patches::limitless_screenshare::presets::install(host));
         status.push(patches::loading_quotes::install(host));
         status.push(patches::media_playback_speed::install(host));
+        status.push(patches::more_user_tags::install(host));
         status.push(patches::streaming_codec_disabler::install(host));
         status.push(patches::no_rpc::install(host));
         #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -273,13 +282,12 @@ fn on_attach() {
         status.push(patches::better_folders::install(host));
         status.push(patches::custom_folder_icons::install(host));
         status.push(patches::middle_click_tweaks::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::instant_screenshare::install(host));
+        status.push(patches::invite_defaults::install(host));
         #[cfg(any(target_os = "macos", target_arch = "aarch64"))]
         status.push(patches::middle_click_tweaks::install_keyboard(host));
         status.push(patches::better_gif_picker::install(host));
         status.push(patches::better_plus_reacts::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::whitelisted_emojis::install(host));
         status.push(patches::better_poll_details::install(host));
         status.push(patches::better_search::install(host));
@@ -323,7 +331,6 @@ fn on_attach() {
         status.push(patches::better_activities::install(host));
         status.push(patches::banners_everywhere::install(host));
         status.push(patches::decor::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::no_reply_mention::install(host));
         status.push(patches::no_role_headers::install(host));
         status.push(patches::force_owner_crown::install(host));
@@ -348,9 +355,7 @@ fn on_attach() {
         status.push(patches::voice_messages_in_background::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::whos_watching::install(host));
-        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
         status.push(patches::notification_title::install(host));
-        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
         status.push(patches::one_ping_per_dm::install(host));
         status.push(patches::open_channel::install(host));
         #[cfg(target_arch = "x86_64")]

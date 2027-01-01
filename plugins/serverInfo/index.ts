@@ -172,6 +172,11 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
 
     type TabId = "info" | "friends" | "mutual" | "blocked" | "ignored";
     let currentTab: TabId = "info";
+    let image: { title: string; src: string; width: number; height: number; } | undefined;
+    let zoom = 1;
+    let left = 0;
+    let top = 0;
+    let drag: { x: number; y: number; } | undefined;
 
     const statField = (label: string, value: string): Equicord.UiNode => ({
         type: "stack",
@@ -375,7 +380,7 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
             if (member.user) users.set(id, member.user);
             changed = true;
         }
-        if (changed) modal.update({ body: buildBody() });
+        if (changed && !image) modal.update({ body: buildBody() });
     });
     const modal = openModal({
         size: "lg",
@@ -384,18 +389,69 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
             unsubscribe();
             clearTimeout(timer);
         },
-        onAction(action) {
-            if (action.startsWith("user:")) {
-                openUserProfile?.(action.slice(5));
+        onAction(action, value) {
+            const src = action === "icon" ? iconUrl : action === "banner" ? bannerUrl : action === "owner-avatar" ? ownerAvatar : undefined;
+            if (src && !image) {
+                image = {
+                    title: action === "owner-avatar" ? ownerName : name,
+                    src: src.replace(/size=\d+$/, "size=2048"),
+                    width: action === "banner" ? 544 : 512,
+                    height: action === "banner" ? 306 : 512,
+                };
+                zoom = 1;
+                left = top = 0;
+                drag = undefined;
+            } else if (image) {
+                if (action === "back") {
+                    image = undefined;
+                    modal.update({ title: "", body: buildBody(), footer: [] });
+                    return;
+                }
+                if (action === "grid-pointer") {
+                    const [kind, sx, sy] = (value ?? "").split(",");
+                    const x = Number(sx) * image.width;
+                    const y = Number(sy) * image.height;
+                    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+                    if (kind === "down") {
+                        drag = { x: x - left, y: y - top };
+                        return;
+                    }
+                    if (!drag || (kind !== "drag" && kind !== "up")) return;
+                    left = x - drag.x;
+                    top = y - drag.y;
+                    if (kind === "up") drag = undefined;
+                } else if (action === "zoom-in" || action === "zoom-out") {
+                    const next = Math.max(1, Math.min(4, zoom * (action === "zoom-in" ? 2 : 0.5)));
+                    left = (left - image.width / 2) * next / zoom + image.width / 2;
+                    top = (top - image.height / 2) * next / zoom + image.height / 2;
+                    zoom = next;
+                    drag = undefined;
+                } else return;
+            }
+            if (image) {
+                const { width, height, title, src } = image;
+                left = Math.max(width * (1 - zoom), Math.min(0, left));
+                top = Math.max(height * (1 - zoom), Math.min(0, top));
+                modal.update({
+                    title,
+                    body: {
+                        type: "stack", width, height, dragGrid: true, overflowHidden: true,
+                        children: [{
+                            type: "stack", width: width * zoom, height: height * zoom, flexShrink: 0,
+                            marginLeft: left, marginTop: top,
+                            children: [{ type: "image", animated: true, radius: 0, src, width: width * zoom, height: height * zoom }],
+                        }],
+                    },
+                    footer: [
+                        { label: "Back", action: "back", variant: "secondary" },
+                        { label: "Zoom out", action: "zoom-out", disabled: zoom === 1, variant: "secondary" },
+                        { label: "Zoom in", action: "zoom-in", disabled: zoom === 4 },
+                    ],
+                });
                 return;
             }
-            const src = action === "icon" ? iconUrl : action === "banner" ? bannerUrl : action === "owner-avatar" ? ownerAvatar : undefined;
-            if (src) {
-                openModal({
-                    title: action === "owner-avatar" ? ownerName : name,
-                    size: "lg",
-                    body: { type: "image", src: src.replace(/size=\d+$/, "size=2048"), height: action === "banner" ? 384 : 512 },
-                });
+            if (action.startsWith("user:")) {
+                openUserProfile?.(action.slice(5));
                 return;
             }
             if (action.startsWith("tab:")) {

@@ -9,6 +9,7 @@ pub mod leaked_text;
 pub mod ops;
 #[cfg(test)]
 pub mod pins;
+pub(crate) mod process;
 pub mod sys;
 
 pub(crate) fn find_ffmpeg() -> Option<std::path::PathBuf> {

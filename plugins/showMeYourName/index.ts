@@ -2,16 +2,13 @@ import { findGroupChildrenByChildId } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings, migratePluginSetting } from "@api/Settings";
-import { MessageStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
-import { getLegacyUserSetting } from "@api/UserSettings";
+import { MessageStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
+import { CUSTOM_NICKNAMES_KEY, isValidTemplate, resolveAuthorNameParts } from "@utils/nameFormat";
 import definePlugin, { OptionType } from "@utils/types";
 
-const CUSTOM_NICKNAMES_KEY = "SMYNCustomNicknames";
-const DEFAULT_TEMPLATE = "{custom, friend, nick} [{display}] (@{user})";
 const ROLE_COLOR_PATTERN = /^role((?:\+|-)\d{0,4})?$/iu;
-const SYMBOL_PATTERN = /^[^\w\s]{1,3}$/u;
 let running = false;
 let customNicknames: Record<string, string> = {};
 
@@ -26,23 +23,6 @@ function isValidColor(color: string): boolean {
         return !isNaN(pct) && pct <= 100 && pct >= -100;
     }
     return /^(#[0-9a-f]{3,8}|(?:rgb|hsl)a?\([^)]+\)|var\(--[^)]+\)|[a-z]{3,20})$/i.test(trimmed);
-}
-
-function isValidTemplate(value: string): boolean {
-    const items = splitTemplate(value);
-    if (!items.length || items.length > 4) return false;
-    return !items.some(item => {
-        const { prefix, suffix, keys } = parseTemplateItem(item);
-        return (
-            prefix.length > 3
-            || suffix.length > 3
-            || (Boolean(prefix) && !SYMBOL_PATTERN.test(prefix))
-            || (Boolean(suffix) && !SYMBOL_PATTERN.test(suffix))
-            || !keys.length
-            || keys.length > 5
-            || keys.some(k => !["custom", "friend", "nick", "display", "user"].includes(k))
-        );
-    });
 }
 
 const settings = definePluginSettings({
@@ -216,133 +196,8 @@ const settings = definePluginSettings({
     },
 });
 
-const TEMPLATE_PATTERN = /(?:\{(?:custom|friend|nick|display|user)(?:,\s*(?:custom|friend|nick|display|user))*\})/iu;
-
-interface RenderedPart {
-    prefix: string;
-    name: string;
-    type: string;
-    suffix: string;
-}
-
-function splitTemplate(template: string): string[] {
-    return template.trim().split(/(?<!,\s*)\s+/).filter(Boolean);
-}
-
-function parseTemplateItem(entry: string) {
-    const [prefix, suffix] = entry.split(TEMPLATE_PATTERN);
-    const body = entry.slice(prefix?.length ?? 0, suffix ? entry.length - suffix.length : entry.length);
-    const keys = body.trim().replace(/[{}]/g, "").split(/,\s*/).map(s => s.trim().toLowerCase()).filter(Boolean);
-    return {
-        prefix: prefix ? prefix.trim() : "",
-        suffix: suffix ? suffix.trim() : "",
-        keys,
-    };
-}
-
-function maybeTruncate(name: string | null, rawUsername: string, streamerMode: boolean): string | null {
-    if (!name) return null;
-    if (streamerMode && (settings.store.truncateAllNamesWithStreamerMode || name.toLowerCase() === rawUsername.toLowerCase())) {
-        return name[0] + "...";
-    }
-    return name;
-}
-
-function resolveAuthorNameParts(
-    author: Record<string, any>,
-    nick: string | null,
-    inGuild: boolean,
-    isWebhook = false,
-): RenderedPart[] | null {
-    if (!author || typeof author.username !== "string") return null;
-    const streamerMode = equicord.native.streamerMode?.() ?? Boolean(getLegacyUserSetting("streamer_mode", false));
-    const userId = String(author.id ?? "");
-    const isBot = Boolean(author.bot);
-    const hasBotDisc = isBot && author.discriminator && !isNaN(Number(author.discriminator)) && Number(author.discriminator) !== 0;
-
-    const rawUser = settings.store.discriminators && hasBotDisc ? `${author.username}#${author.discriminator}` : author.username;
-    const userVal = streamerMode ? author.username[0] + "..." : rawUser;
-
-    const rawDisplay = settings.store.discriminators && hasBotDisc
-        ? author.username
-        : (typeof author.global_name === "string" && author.global_name ? author.global_name : null);
-    const displayVal = maybeTruncate(rawDisplay, author.username, streamerMode);
-
-    const rawNick = !isWebhook && typeof nick === "string" && nick ? nick : null;
-    const nickVal = maybeTruncate(rawNick, author.username, streamerMode);
-
-    const rel = !isWebhook && userId ? RelationshipStore.getRelationship(userId) : undefined;
-    const rawFriend = typeof rel?.nickname === "string" && rel.nickname ? rel.nickname : null;
-    const friendVal = (inGuild && settings.store.friendNameOnlyInDirectMessages)
-        ? null
-        : maybeTruncate(rawFriend, author.username, streamerMode);
-
-    const rawCustom = !isWebhook && userId && customNicknames[userId] ? customNicknames[userId] : null;
-    const customVal = (inGuild && settings.store.customNameOnlyInDirectMessages)
-        ? null
-        : maybeTruncate(rawCustom, author.username, streamerMode);
-
-    const values: Record<string, string | null> = {
-        custom: customVal,
-        friend: friendVal,
-        nick: nickVal,
-        display: displayVal,
-        user: userVal,
-    };
-
-    const rawTemplate = settings.store.includedNames || DEFAULT_TEMPLATE;
-    const template = isValidTemplate(rawTemplate) ? rawTemplate : DEFAULT_TEMPLATE;
-    const items = splitTemplate(template);
-    const outputs: (RenderedPart | null)[] = [];
-
-    for (const item of items) {
-        const { prefix, suffix, keys } = parseTemplateItem(item);
-        let chosenName: string | null = null;
-        let chosenType = "";
-        for (const k of keys) {
-            if (!(k in values)) continue;
-            if (values[k]) {
-                chosenName = values[k];
-                chosenType = k;
-                break;
-            }
-        }
-        if (chosenName) {
-            outputs.push({ prefix, name: chosenName, type: chosenType, suffix });
-        }
-    }
-
-    if (!outputs.length) {
-        outputs.push({ prefix: "", name: userVal || "Unknown", type: "user", suffix: "" });
-    }
-
-    if (settings.store.removeDuplicates) {
-        const uniqueCount = new Set(outputs.filter(Boolean).map(p => p!.name.toLowerCase())).size;
-        const prioritizeUsername = uniqueCount > 1;
-        for (let i = outputs.length - 1; i > 0; i--) {
-            const later = outputs[i];
-            if (!later) continue;
-            for (let j = i - 1; j >= 0; j--) {
-                const earlier = outputs[j];
-                if (!earlier) continue;
-                if (later.name.toLowerCase() === earlier.name.toLowerCase()) {
-                    if (later.type === "user" && prioritizeUsername) {
-                        outputs[j] = null;
-                    } else {
-                        outputs[i] = null;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    const remaining = outputs.filter((p): p is RenderedPart => p !== null);
-    return remaining.length ? remaining : null;
-}
-
 function formatAuthorName(author: Record<string, any>, nick: string | null, inGuild: boolean, isWebhook = false): string | null {
-    const remaining = resolveAuthorNameParts(author, nick, inGuild, isWebhook);
+    const remaining = resolveAuthorNameParts(settings.store, customNicknames, author, nick, inGuild, isWebhook);
     if (!remaining) return null;
     const sep = settings.store.nameSeparator ?? " ";
     const [first, ...rest] = remaining;
@@ -350,7 +205,7 @@ function formatAuthorName(author: Record<string, any>, nick: string | null, inGu
 }
 
 function formatPrimaryName(author: Record<string, any>, nick: string | null, inGuild: boolean): string | null {
-    const remaining = resolveAuthorNameParts(author, nick, inGuild, false);
+    const remaining = resolveAuthorNameParts(settings.store, customNicknames, author, nick, inGuild);
     return remaining?.[0]?.name ?? null;
 }
 

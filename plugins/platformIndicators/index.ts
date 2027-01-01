@@ -56,10 +56,11 @@ const platforms = new Map<string, Record<string, string>>(); // userId -> { desk
 
 function statusColor(status: string | undefined): string {
     switch (status) {
-        case "online": return "positive";
-        case "dnd": return "danger";
-        case "idle": return "#f0b232";
-        default: return "default";
+        case "online":
+        case "dnd":
+        case "idle":
+            return "theme:icon-status-" + status;
+        default: return "theme:icon-status-offline";
     }
 }
 

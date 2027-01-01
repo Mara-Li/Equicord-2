@@ -142,6 +142,18 @@ fn locate(image: &Image) -> Result<(usize, usize), String> {
     Ok(target)
 }
 
+fn reply_site(image: &Image, setter: usize) -> Result<usize, String> {
+    let sites: Vec<_> = super::locate::functions_referencing(image, b"reply-styled-name")
+        .into_iter()
+        .flat_map(|start| image.branches_of(start, Callees::DIRECT_AND_SLOT_CALLS))
+        .filter_map(|(site, target)| (target == setter).then_some(site))
+        .collect();
+    let [site] = sites[..] else {
+        return Err(format!("expected one reply name color call, found {}", sites.len()));
+    };
+    Ok(site)
+}
+
 pub(crate) fn member_color(user: u64, plain: bool) -> Option<[f32; 4]> {
     if user == 0 {
         return None;
@@ -162,12 +174,16 @@ pub(crate) fn member_color(user: u64, plain: bool) -> Option<[f32; 4]> {
     crate::api::settings_model::get_or("plugins.CustomUserColors.colorInServers", true).then_some(color)
 }
 
-fn resolve_color(author: &str, in_guild: bool, plain: bool) -> Option<[f32; 4]> {
-    if let Some(value) = COLORS
+fn custom_color(author: &str) -> Option<[f32; 4]> {
+    COLORS
         .read()
         .unwrap_or_else(|err| err.into_inner())
         .get(author)
         .copied()
+}
+
+fn resolve_color(author: &str, in_guild: bool, plain: bool) -> Option<[f32; 4]> {
+    if let Some(value) = custom_color(author)
         && (!in_guild || crate::api::settings_model::get_or("plugins.CustomUserColors.colorInServers", true))
     {
         return Some(value);
@@ -194,8 +210,7 @@ fn edit_color(author: &str, has_role_color: bool) -> Option<[f32; 4]> {
 
 fn mention_color(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     let user = args[0].as_str().ok_or("getMentionColor expects a user ID")?;
-    let custom = COLORS.read().unwrap_or_else(|err| err.into_inner()).get(user).copied();
-    let color = custom.or_else(|| {
+    let color = custom_color(user).or_else(|| {
         if args[1] != true {
             return None;
         }
@@ -208,13 +223,18 @@ fn mention_color(args: &serde_json::Value) -> Result<serde_json::Value, String> 
     Ok(serde_json::Value::String(format!("#{rgb:06x}")))
 }
 
-extern "C-unwind" fn set_color(node: usize, color: *const [f32; 4]) -> usize {
+extern "C-unwind" fn set_color<const REPLY: bool>(node: usize, color: *const [f32; 4]) -> usize {
     let (channel, message) = RENDERING_ROW.get();
-    let custom = if channel != 0
-        && message != 0
-        && (!COLORS.read().unwrap_or_else(|err| err.into_inner()).is_empty()
-            || !EDIT_COLORS.read().unwrap_or_else(|err| err.into_inner()).is_empty()
-            || IRC.read().unwrap_or_else(|err| err.into_inner()).is_some())
+    let has_colors = !COLORS.read().unwrap_or_else(|err| err.into_inner()).is_empty();
+    let custom = if channel == 0 || message == 0 || (REPLY && !has_colors) {
+        None
+    } else if REPLY {
+        state::reply_author(&channel.to_string(), &message.to_string())
+            .as_deref()
+            .and_then(custom_color)
+    } else if (has_colors
+        || !EDIT_COLORS.read().unwrap_or_else(|err| err.into_inner()).is_empty()
+        || IRC.read().unwrap_or_else(|err| err.into_inner()).is_some())
         && let Some(author) = state::message_author(&channel.to_string(), &message.to_string())
     {
         let in_guild = state::channel_guild_id(channel).is_some();
@@ -239,12 +259,16 @@ pub fn install(image: &Image) -> String {
         Ok(found) => found,
         Err(err) => return format!("CustomUserColors: {err}"),
     };
-    if let Err(err) = replace_direct_call(image, site, setter, set_color as *const () as usize, || {
+    if let Err(err) = replace_direct_call(image, site, setter, set_color::<false> as *const () as usize, || {
         SET_COLOR.store(setter, Ordering::Release);
         Ok(())
     }) {
         return format!("CustomUserColors: {err}");
     }
+    let reply = reply_site(image, setter).and_then(|site| {
+        replace_direct_call(image, site, setter, set_color::<true> as *const () as usize, || Ok(()))?;
+        Ok(site - image.base)
+    });
     natives::register("setIrcColors", |args| {
         let config = args[0].as_object().map(|config| {
             let percent = |key: &str, default| {
@@ -323,10 +347,11 @@ pub fn install(image: &Image) -> String {
         gpui::redraw_workspace();
         Ok(serde_json::Value::Bool(true))
     });
-    format!(
-        "CustomUserColors: hooked message author color at {:#x}",
-        site - image.base
-    )
+    let site = site - image.base;
+    match reply {
+        Ok(reply) => format!("CustomUserColors: hooked author color at {site:#x} and reply color at {reply:#x}"),
+        Err(err) => format!("CustomUserColors: hooked author color at {site:#x}, skipped replies: {err}"),
+    }
 }
 
 #[test]
@@ -437,6 +462,7 @@ fn edit_user_color_respects_override_role_color_and_does_not_overwrite_custom_us
     assert_eq!(member_color(848339671629299742, false), Some(cuc_blue));
     crate::api::settings_model::set("plugins.CustomUserColors.colorInServers", false);
     assert_eq!(member_color(848339671629299742, false), None);
+    assert_eq!(custom_color("848339671629299742"), Some(cuc_blue));
     crate::api::settings_model::set("plugins.CustomUserColors.colorInServers", true);
 
     COLORS.write().unwrap_or_else(|e| e.into_inner()).clear();
@@ -457,5 +483,6 @@ fn locates_the_message_author_color() {
         let mut pins = Pins::open(&image, "custom_user_colors");
         pins.address("site", site);
         pins.address("setter", setter);
+        pins.address("reply_site", reply_site(&image, setter).unwrap());
     }
 }

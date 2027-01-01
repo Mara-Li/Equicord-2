@@ -9,7 +9,9 @@ use crate::utils::image::Image;
 use crate::utils::{hook, ops::Op};
 
 type AddScript = extern "C-unwind" fn(usize, usize, *const u8, usize) -> usize;
-static PLAYER: OnceLock<(AddScript, [String; 3])> = OnceLock::new();
+static PLAYER: OnceLock<(AddScript, [String; 4])> = OnceLock::new();
+#[cfg(any(test, not(all(windows, target_arch = "x86_64"))))]
+static WITH_SPOTIFY: [[OnceLock<String>; 101]; 4] = [const { [const { OnceLock::new() }; 101] }; 4];
 const FILTER: &str = include_str!("../../../../plugins/betterYoutubeEmbeds/player.js");
 
 fn locate(image: &Image) -> Result<(usize, usize, &str), String> {
@@ -91,20 +93,42 @@ extern "C-unwind" fn script_entry() {
     );
 }
 
+pub(super) fn spotify_script(volume_percent: f64) -> String {
+    let player = include_str!("../../../../plugins/fixSpotifyEmbeds/player.js");
+    let volume = volume_percent.clamp(0.0, 100.0) / 100.0;
+    format!(";{player}({volume:.4});")
+}
+
 extern "C-unwind" fn add_script(out: usize, builder: usize, data: *const u8, len: usize) -> usize {
     let (original, scripts) = PLAYER.get().expect("installed media player");
-    if settings_model::get_or("plugins.BetterYouTubeEmbeds.enabled", false) {
+    let index = if settings_model::get_or("plugins.BetterYouTubeEmbeds.enabled", false) {
         let ads = settings_model::get_or("plugins.BetterYouTubeEmbeds.blockAds", true);
         let recovery = settings_model::get_or("plugins.BetterYouTubeEmbeds.fixBlockedEmbeds", true);
-        let script = match (ads, recovery) {
-            (true, true) => &scripts[0],
-            (true, false) => &scripts[1],
-            (false, true) => &scripts[2],
-            (false, false) => return original(out, builder, data, len),
-        };
-        return original(out, builder, script.as_ptr(), script.len());
+        match (ads, recovery) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
+    } else {
+        3
+    };
+    let script = &scripts[index];
+    #[cfg(any(test, not(all(windows, target_arch = "x86_64"))))]
+    if settings_model::get_or("plugins.FixSpotifyEmbeds.enabled", false) {
+        let volume = settings_model::value("plugins.FixSpotifyEmbeds.volume")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(10.0)
+            .clamp(0.0, 100.0)
+            .round() as usize;
+        let combined =
+            WITH_SPOTIFY[index][volume].get_or_init(|| format!("{script}\n{}", spotify_script(volume as f64)));
+        return original(out, builder, combined.as_ptr(), combined.len());
     }
-    original(out, builder, data, len)
+    if index == 3 {
+        return original(out, builder, data, len);
+    }
+    original(out, builder, script.as_ptr(), script.len())
 }
 
 pub fn install(image: &Image) -> String {
@@ -112,8 +136,13 @@ pub fn install(image: &Image) -> String {
         Ok(found) => found,
         Err(err) => return format!("BetterYouTubeEmbeds: {err}"),
     };
-    let scripts = [(true, true), (true, false), (false, true)]
-        .map(|(ads, recovery)| format!("{script}\n;{FILTER}({ads},{recovery});"));
+    let scripts = [(true, true), (true, false), (false, true), (false, false)].map(|(ads, recovery)| {
+        if ads || recovery {
+            format!("{script}\n;{FILTER}({ads},{recovery});")
+        } else {
+            script.to_owned()
+        }
+    });
     #[cfg(target_arch = "aarch64")]
     let entry = script_entry as *const () as usize;
     #[cfg(target_arch = "x86_64")]
@@ -159,6 +188,15 @@ fn player_script_forwards_the_builder_and_respects_independent_switches() {
                 return len;
             }
         }
+        for (index, variants) in WITH_SPOTIFY.iter().enumerate() {
+            if let Some(script) = variants[37].get().filter(|s| data == s.as_ptr()) {
+                assert_eq!(len, script.len());
+                assert!(script.starts_with(&PLAYER.get().unwrap().1[index]));
+                assert!(script.contains("open.spotify.com/embed/"));
+                assert!(script.ends_with("(0.3700);"));
+                return 10 + index;
+            }
+        }
         assert_eq!((data, len), (std::ptr::null(), 0));
         0
     }
@@ -166,13 +204,20 @@ fn player_script_forwards_the_builder_and_respects_independent_switches() {
     let _lock = settings_model::tests::LOCK
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    PLAYER.set((capture, ["abc".into(), "ab".into(), "a".into()])).unwrap();
+    PLAYER
+        .set((capture, ["abc".into(), "ab".into(), "a".into(), "host".into()]))
+        .unwrap();
     let keys = [
         "plugins.BetterYouTubeEmbeds.enabled",
         "plugins.BetterYouTubeEmbeds.blockAds",
         "plugins.BetterYouTubeEmbeds.fixBlockedEmbeds",
     ];
     let saved = keys.map(settings_model::value);
+    let enabled = "plugins.FixSpotifyEmbeds.enabled";
+    let volume = "plugins.FixSpotifyEmbeds.volume";
+    let old_enabled = settings_model::value(enabled);
+    let old_volume = settings_model::value(volume);
+    settings_model::write_quiet(enabled, Some(false.into()));
     for (flags, expected) in [
         ([false, true, true], 0),
         ([true, false, false], 0),
@@ -185,6 +230,13 @@ fn player_script_forwards_the_builder_and_respects_independent_switches() {
         }
         assert_eq!(add_script(5, 9, std::ptr::null(), 0), expected);
     }
+    settings_model::write_quiet(enabled, Some(true.into()));
+    settings_model::write_quiet(volume, Some(37.into()));
+    assert_eq!(add_script(5, 9, std::ptr::null(), 0), 10);
+    settings_model::write_quiet(keys[0], Some(false.into()));
+    assert_eq!(add_script(5, 9, std::ptr::null(), 0), 13);
+    settings_model::write_quiet(enabled, old_enabled);
+    settings_model::write_quiet(volume, old_volume);
     for (key, value) in keys.into_iter().zip(saved) {
         settings_model::write_quiet(key, value);
     }

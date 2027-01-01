@@ -138,6 +138,18 @@ pub(crate) fn custom_timestamp(channel: u64, message: u64) -> Option<CustomTimes
     })
 }
 
+pub(crate) fn media_tooltip(channel: u64, message: u64, media: u64) -> Option<String> {
+    let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let row = cache.as_ref()?.rows.get(&(ACCESSORY, channel, message))?;
+    let (_, node) = row.nodes.iter().find(|((owner, _), _)| owner == "ImageFilename")?;
+    let titles = &node["mediaTooltips"];
+    titles
+        .get(media.to_string())
+        .or_else(|| titles.get("embed"))?
+        .as_str()
+        .map(str::to_owned)
+}
+
 pub(crate) fn hides_message(channel: u64, message: u64) -> bool {
     let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
     cache

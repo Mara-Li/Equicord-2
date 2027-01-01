@@ -206,9 +206,8 @@ fn store_at_arm64(image: &Image, site: usize) -> Result<Store, String> {
         .position(|&(at, _, _)| at == site)
         .ok_or("location site missing")?;
     // The Location goes into x1 (when sret is x8) or x2 (when sret is x0).
-    let mut loc_reg = match insns[site_idx].2 {
-        Ins::Adrp { rd, .. } | Ins::Adr { rd, .. } => rd,
-        _ => return Err("location is not an address load".to_owned()),
+    let (Ins::Adrp { rd: mut loc_reg, .. } | Ins::Adr { rd: mut loc_reg, .. }) = insns[site_idx].2 else {
+        return Err("location is not an address load".to_owned());
     };
     let calls: Vec<(usize, usize)> = insns
         .iter()

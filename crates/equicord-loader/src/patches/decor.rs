@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::{LazyLock, RwLock};
 
@@ -7,6 +8,7 @@ use serde_json::Value;
 
 use super::{better_activities, force_owner_crown};
 use crate::api::{SharedString, settings_model};
+use crate::components::artwork;
 use crate::plugins::natives;
 use crate::utils::flow::{self, Value as Source};
 use crate::utils::hook::replace_direct_call;
@@ -16,13 +18,14 @@ static IMAGES: LazyLock<RwLock<HashMap<u64, String>>> = LazyLock::new(RwLock::de
 static EDITED: LazyLock<RwLock<HashMap<u64, MemberImages>>> = LazyLock::new(RwLock::default);
 
 #[derive(Clone, Default)]
-struct MemberImages {
-    avatar: Option<String>,
+pub(crate) struct MemberImages {
+    pub(crate) avatar: Option<String>,
+    pub(super) banner: Option<String>,
     decoration: Option<String>,
-    prefer_server: bool,
+    pub(crate) prefer_server: bool,
 }
 
-fn set_edited_images(args: &Value) -> Result<Value, String> {
+pub(crate) fn set_edited_images(args: &Value) -> Result<Value, String> {
     let mut images = HashMap::new();
     if !args[0].is_null() {
         for (id, entry) in args[0].as_object().ok_or("expected a member image map")? {
@@ -33,14 +36,31 @@ fn set_edited_images(args: &Value) -> Result<Value, String> {
                     .filter(|s| s.starts_with("https://") && s.len() <= 2048)
                     .map(str::to_owned)
             };
-            let avatar = url("avatar");
+            let local = |key: &str| {
+                let data = entry[key].as_str()?.strip_prefix("data:image/webp;base64,")?;
+                if data.len() > 2 * 1024 * 1024 {
+                    return None;
+                }
+                let bytes = crate::bridge::b64_decode(data);
+                if !artwork::static_webp(&bytes, 512) {
+                    return None;
+                }
+                let mut hash = DefaultHasher::new();
+                bytes.hash(&mut hash);
+                let path = format!("equicord/editusers/{user}-{key}-{}.webp", hash.finish());
+                artwork::add(path.clone(), bytes);
+                Some(path)
+            };
+            let avatar = url("avatar").or_else(|| local("avatar"));
+            let banner = local("banner");
             let decoration = url("decoration");
-            if avatar.is_some() || decoration.is_some() {
+            if avatar.is_some() || banner.is_some() || decoration.is_some() {
                 let prefer_server = entry["preferServer"] == true;
                 images.insert(
                     user,
                     MemberImages {
                         avatar,
+                        banner,
                         decoration,
                         prefer_server,
                     },
@@ -48,26 +68,35 @@ fn set_edited_images(args: &Value) -> Result<Value, String> {
             }
         }
     }
-    *EDITED.write().unwrap_or_else(|e| e.into_inner()) = images;
+    let mut edited = EDITED.write().unwrap_or_else(|e| e.into_inner());
+    for (id, old) in edited.iter() {
+        let next = images.get(id);
+        for path in old.avatar.iter().chain(&old.banner) {
+            if path.starts_with("equicord/editusers/")
+                && !next.is_some_and(|image| image.avatar.as_ref() == Some(path) || image.banner.as_ref() == Some(path))
+            {
+                artwork::remove(path);
+            }
+        }
+    }
+    *edited = images;
+    drop(edited);
     crate::plugin_api::member_list_decorators::header::redraw();
     Ok(Value::Bool(true))
 }
 
+pub(crate) fn edited_images(user: u64) -> Option<MemberImages> {
+    let images = EDITED.read().unwrap_or_else(|e| e.into_inner()).get(&user).cloned()?;
+    settings_model::get_or("plugins.EditUsers.enabled", false).then_some(images)
+}
+
 fn member_images(guild: u64, user: u64) -> MemberImages {
-    let mut images = MemberImages::default();
     if user == 0 {
-        return images;
+        return MemberImages::default();
     }
-    if settings_model::get_or("plugins.EditUsers.enabled", false) {
-        images = EDITED
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&user)
-            .cloned()
-            .unwrap_or_default();
-        if images.prefer_server && crate::api::state::has_member_avatar(guild, user) {
-            images.avatar = None;
-        }
+    let mut images = edited_images(user).unwrap_or_default();
+    if images.prefer_server && crate::api::state::has_member_avatar(guild, user) {
+        images.avatar = None;
     }
     if images.decoration.is_none() && settings_model::get_or("plugins.Decor.enabled", false) {
         images.decoration = IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&user).cloned();
@@ -148,7 +177,6 @@ pub fn install(image: &Image) -> String {
         Ok(sites) => sites,
         Err(err) => return format!("Decor: {err}"),
     };
-    natives::register("setEditUserImages", set_edited_images);
     natives::register("setMemberDecorations", |args| {
         let mut images = IMAGES.write().unwrap_or_else(|e| e.into_inner());
         if args[0].is_null() {
@@ -222,6 +250,44 @@ mod tests {
     }
 
     #[test]
+    fn edit_users_local_images_expire_when_replaced_or_cleared() {
+        use super::{member_images, set_edited_images, settings_model};
+        use crate::components::artwork;
+        use crate::plugin_api::user_avatars;
+        use serde_json::json;
+
+        let _guard = settings_model::tests::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        settings_model::set("plugins.EditUsers.enabled", true);
+        let webp = |width| {
+            let mut output = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(width, 20)
+                .write_to(&mut output, image::ImageFormat::WebP)
+                .unwrap();
+            format!("data:image/webp;base64,{}", crate::bridge::b64_encode(output.get_ref()))
+        };
+        let images = json!([{
+            "42": {"avatar":webp(256),"banner":webp(512)},
+            "43": {"avatar":"data:image/webp;base64,AAAA", "banner": webp(513)}
+        }]);
+        set_edited_images(&images).unwrap();
+        let avatar = member_images(0, 42).avatar.unwrap();
+        let banner = crate::patches::banners_everywhere::edit_banner(42).unwrap();
+        assert!(user_avatars::source(43, None).is_none());
+        assert!(crate::patches::banners_everywhere::edit_banner(43).is_none());
+        assert_eq!(user_avatars::asset(&avatar), Some(avatar.as_str()));
+        assert_ne!(avatar, banner);
+        set_edited_images(&images).unwrap();
+        assert!(artwork::has_runtime(&avatar) && artwork::has_runtime(&banner));
+        set_edited_images(&json!([{"42":{"avatar":webp(120)}}])).unwrap();
+        assert!(!artwork::has_runtime(&avatar) && !artwork::has_runtime(&banner));
+        let replacement = user_avatars::source(42, None).unwrap();
+        assert!(artwork::has_runtime(&replacement));
+        set_edited_images(&json!([null])).unwrap();
+        assert!(!artwork::has_runtime(&replacement));
+        settings_model::set("plugins.EditUsers.enabled", false);
+    }
+
+    #[test]
     fn edit_users_prefers_only_the_current_guilds_avatar() {
         use super::{member_images, set_edited_images, settings_model};
         use crate::api::state;
@@ -239,6 +305,11 @@ mod tests {
             "READY",
             r#"{"guilds":[{"id":"1"},{"id":"2"}],"merged_members":[[{"user_id":"42","avatar":"a"}],[]]}"#,
         );
+        use crate::plugin_api::user_avatars::source;
+        let server = Some("https://cdn.discordapp.com/guilds/1/users/42/avatars/a.png");
+        assert_eq!(source(42, None).as_deref(), Some("https://example.test/face"));
+        assert!(source(42, server).is_none());
+        assert_eq!(source(43, server).as_deref(), Some("https://example.test/other"));
         assert!(member_images(1, 42).avatar.is_none());
         assert_eq!(
             member_images(1, 42).decoration.as_deref(),

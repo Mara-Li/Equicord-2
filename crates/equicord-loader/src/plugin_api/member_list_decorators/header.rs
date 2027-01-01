@@ -158,6 +158,9 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4], cx: *const u64) {
             continue;
         };
 
+        if let Some(event) = crate::plugin_api::extensions::take_show_action(entry) {
+            crate::bridge::dispatch_event("equicord:extension-action", event);
+        }
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
             let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
             let rendered = crate::components::settings::tabs::plugins::render_extension_node(

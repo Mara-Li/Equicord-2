@@ -157,8 +157,8 @@ async function resolveExternalAsset(appId: string, rawKey: string): Promise<void
     const cacheKey = `${appId}:${rawKey}`;
     if (resolvedAssetCache.has(cacheKey)) return;
     resolvedAssetCache.set(cacheKey, rawKey);
+    let id: string | undefined;
     try {
-        let id: string | undefined;
         if (/^https?:\/\//.test(rawKey)) {
             const res = await RestAPI.post<Array<{ external_asset_path?: string }>>({
                 url: `/applications/${encodeURIComponent(appId)}/external-assets`,
@@ -172,14 +172,17 @@ async function resolveExternalAsset(appId: string, rawKey: string): Promise<void
             });
             id = Array.isArray(res.body) ? res.body.find(a => a.name === rawKey)?.id : undefined;
         }
-        if (!active || !id) return;
-        resolvedAssetCache.set(cacheKey, id);
-        const profile = getActiveProfile();
-        if (profile?.appID === appId && (profile.imageBig === rawKey || profile.imageSmall === rawKey)) {
-            pushPresence();
-        }
     } catch (e) {
         log.error("Failed to resolve asset", e);
+    }
+    if (!id) {
+        resolvedAssetCache.delete(cacheKey);
+        return;
+    }
+    resolvedAssetCache.set(cacheKey, id);
+    const profile = getActiveProfile();
+    if (active && profile?.appID === appId && (profile.imageBig === rawKey || profile.imageSmall === rawKey)) {
+        pushPresence();
     }
 }
 

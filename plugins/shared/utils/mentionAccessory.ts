@@ -104,7 +104,13 @@ export function addMentionAccessory(owner: "MentionAvatars" | "RoleColorEverywhe
                     : { type: "icon", icon: "icons/ShieldUser.svg", size: 16 });
             }
             parts.push({ type: "text", text: prefix + name, size: 13, weight: 500, color });
-            children.push({ type: "row", gap: 3, action: !role && openUserProfile ? id : undefined, children: parts });
+            children.push({
+                type: "row",
+                gap: 3,
+                animateAvatarOnHover: avatars && !role && url?.includes(".gif?"),
+                action: !role && openUserProfile ? id : undefined,
+                children: parts,
+            });
             if (children.length === 20) break;
         }
         return children.length ? { type: "row", gap: 8, wrap: true, children } : null;

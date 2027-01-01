@@ -19,6 +19,7 @@ extern "C-unwind" fn modal_key(out: *mut u8, user: u64, has_guild: u64, guild: u
     let original: extern "C-unwind" fn(*mut u8, u64, u64, u64) -> *mut u8 =
         unsafe { core::mem::transmute(MODAL_KEY.load(Ordering::Acquire)) };
     reset_tabs(user);
+    crate::bridge::dispatch_event("equicord:profile-modal-open", json!({ "userId": user.to_string() }));
     original(out, user, has_guild, guild)
 }
 

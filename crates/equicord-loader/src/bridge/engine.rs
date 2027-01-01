@@ -482,9 +482,9 @@ fn host_object<'js>(ctx: &Ctx<'js>, shared: &Arc<Shared>, name: &str) -> rquickj
         let owner = name.to_owned();
         host.set(
             "modalPreview",
-            Function::new(ctx.clone(), move |id: u64, png: TypedArray<'js, u8>| {
+            Function::new(ctx.clone(), move |id: u64, data: TypedArray<'js, u8>| {
                 // SAFETY: set_preview copies the buffer without re-entering QuickJS.
-                let bytes = unsafe { png.as_bytes() }?;
+                let bytes = unsafe { data.as_bytes() }?;
                 crate::components::plugin_modal::set_preview(id, &owner, bytes)
             })?,
         )?;
@@ -671,6 +671,12 @@ impl Engine {
             return Err("it never called definePlugin".to_owned());
         }
         Ok(LiveContext { bridge, context })
+    }
+
+    fn running_index(&self, name: &str) -> Option<usize> {
+        self.loaded
+            .iter()
+            .position(|loaded| loaded.running && loaded.plugin.name == name)
     }
 
     fn ensure_live(&mut self, index: usize) -> bool {
@@ -1119,10 +1125,7 @@ impl Engine {
             if limit.is_zero() {
                 break;
             }
-            if let Some(index) = self
-                .loaded
-                .iter()
-                .position(|loaded| loaded.running && loaded.plugin.name == owner)
+            if let Some(index) = self.running_index(&owner)
                 && let Some(updated) = self.call(index, limit, |_, bridge| {
                     bridge.get::<_, Function>("surfaceEvent")?.call::<_, u8>((
                         provider,
@@ -1350,11 +1353,7 @@ impl Engine {
                 slot,
             } => {
                 drop(slot);
-                if let Some(index) = self
-                    .loaded
-                    .iter()
-                    .position(|loaded| loaded.running && loaded.plugin.name == plugin)
-                {
+                if let Some(index) = self.running_index(&plugin) {
                     self.call(index, TASK_LIMIT, |ctx, bridge| {
                         let done = bridge.get::<_, Function>("imageDone")?;
                         match result {
@@ -1380,9 +1379,7 @@ impl Engine {
             }
             Task::UserSettingsLoaded(result) => host::finish_user_settings(&self.shared, result),
             Task::Settled { plugin, id, json } => {
-                let is_file = serde_json::from_str::<Value>(&json)
-                    .ok()
-                    .is_some_and(|v| v["file"] == true);
+                let is_file = serde_json::from_str::<Value>(&json).is_ok_and(|v| v["file"] == true);
                 let ready = |loaded: &Loaded| loaded.plugin.name == plugin && (loaded.running || is_file);
                 if let Some(index) = self.loaded.iter().position(ready) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
@@ -1468,11 +1465,7 @@ impl Engine {
                 let _ = reply.try_send(());
             }
             Task::LocalWsEvent { plugin, id, kind, data } => {
-                if let Some(index) = self
-                    .loaded
-                    .iter()
-                    .position(|loaded| loaded.plugin.name == plugin && loaded.running)
-                {
+                if let Some(index) = self.running_index(&plugin) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge.get::<_, Function>("localWsEvent")?.call::<_, ()>((
                             id as f64,
@@ -1483,11 +1476,7 @@ impl Engine {
                 }
             }
             Task::AudioEvent { plugin, id, kind, data } => {
-                if let Some(index) = self
-                    .loaded
-                    .iter()
-                    .position(|loaded| loaded.plugin.name == plugin && loaded.running)
-                {
+                if let Some(index) = self.running_index(&plugin) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge
                             .get::<_, Function>("audioEvent")?
@@ -1545,11 +1534,7 @@ impl Engine {
             .into_iter()
             .collect();
         for ((_, id), name) in pending {
-            if let Some(index) = self
-                .loaded
-                .iter()
-                .position(|loaded| loaded.plugin.name == name && loaded.running)
-            {
+            if let Some(index) = self.running_index(&name) {
                 self.call(index, TASK_LIMIT, |_, bridge| {
                     bridge.get::<_, Function>("timer")?.call::<_, ()>((id,))
                 });
@@ -1595,11 +1580,7 @@ impl Engine {
             };
             for ((_, id), name) in due {
                 self.drain_high(high);
-                if let Some(index) = self
-                    .loaded
-                    .iter()
-                    .position(|loaded| loaded.plugin.name == name && loaded.running)
-                {
+                if let Some(index) = self.running_index(&name) {
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge.get::<_, Function>("timer")?.call::<_, ()>((id,))
                     });

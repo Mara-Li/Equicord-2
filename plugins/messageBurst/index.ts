@@ -5,6 +5,7 @@ import { ChannelStore, MessageStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
+import { timestampFromSnowflake } from "../shared/snowflake";
 
 const settings = definePluginSettings({
     timePeriod: {
@@ -84,7 +85,7 @@ function getLastMessage(channelId: string): LastMessage | undefined {
     for (const item of list) {
         if (!item?.id || !item?.author?.id) continue;
         const ts = typeof item.timestamp === "string" ? Date.parse(item.timestamp) : NaN;
-        const rank = Number.isFinite(ts) ? ts : 0;
+        const rank = Number.isFinite(ts) ? ts : /^\d{1,20}$/.test(item.id) ? timestampFromSnowflake(item.id) : 0;
         if (!latest || rank >= latestTs) {
             latest = item;
             latestTs = rank;
@@ -96,7 +97,7 @@ function getLastMessage(channelId: string): LastMessage | undefined {
         authorId: String(latest.author.id),
         content: typeof latest.content === "string" ? latest.content : "",
         hasAttachments: Array.isArray(latest.attachments) && latest.attachments.length > 0,
-        timestampMs: Number.isFinite(latestTs) ? latestTs : Date.now(),
+        timestampMs: latestTs,
         type: typeof latest.type === "number" ? latest.type : undefined,
     };
     lastByChannel.set(channelId, entry);

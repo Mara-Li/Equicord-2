@@ -1,9 +1,12 @@
+import * as DataStore from "@api/DataStore";
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
-import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, MessageStore, PresenceStore, RelationshipStore, UserStore } from "@api/Stores";
-import { Devs, EquicordDevs } from "@utils/constants";
+import { definePluginSettings, Settings, SettingsStore } from "@api/Settings";
+import { ChannelStore, GuildStore, MessageStore, PermissionStore, PresenceStore, RelationshipStore, UserStore, VoiceStateStore } from "@api/Stores";
+import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
+import { inlineReply } from "@utils/inlineMarkdown";
+import { CUSTOM_NICKNAMES_KEY, resolveAuthorNameParts } from "@utils/nameFormat";
 import definePlugin, { OptionType } from "@utils/types";
 import { timestampFromSnowflake } from "../shared/snowflake";
 
@@ -21,6 +24,15 @@ const previews = new Map<string, Record<string, any>>();
 let timer: number | undefined;
 let batchTimer: number | undefined;
 let session = 0;
+const nameSettings = ["plugins.ShowMeYourName.enabled", "plugins.ShowMeYourName.triggerNameRerender"];
+let customNicknames: Record<string, string> = {};
+
+async function refreshNicknames() {
+    const names = isPluginEnabled("ShowMeYourName") ? await DataStore.get<Record<string, string>>(CUSTOM_NICKNAMES_KEY) : undefined;
+    if (timer === undefined) return;
+    customNicknames = names ?? {};
+    refreshMemberListDecorators();
+}
 
 function loadPreviews() {
     const started = ++session;
@@ -63,6 +75,11 @@ function ingestGuildSettings(entry: Record<string, any>): void {
     }
 }
 
+function truncate(text: string) {
+    const chars = Array.from(text);
+    return chars.length > 32 ? chars.slice(0, 31).join("") + "…" : text;
+}
+
 function formatRelativeTime(timestamp: number): string {
     const diff = Date.now() - timestamp;
     const minutes = Math.floor(diff / 60000);
@@ -87,6 +104,8 @@ definePlugin({
         GuildStore.getGuildSettings().forEach(ingestGuildSettings);
         loadPreviews();
         timer = setInterval(() => refreshMemberListDecorators(), 60000);
+        for (const key of nameSettings) SettingsStore.addChangeListener(key, refreshNicknames);
+        void refreshNicknames();
     },
 
     renderMemberListDecorator({ channel, type, user }) {
@@ -101,10 +120,26 @@ definePlugin({
         if (timestamp) items.push({ text: formatRelativeTime(timestamp) });
         if (user?.id && Date.now() - timestamp > 3600000) {
             const presence = PresenceStore.getPresence(user.id);
-            const activity = presence?.activities?.find((a: any) => a.type === 4 ? a.state : a.name);
-            if (activity && presence?.status !== "offline" && presence?.status !== "invisible") {
-                const text = activity.type === 4 ? activity.state : activity.name;
-                return [...items, { belowName: true, text: String(text).slice(0, 32) }];
+            if (presence && presence.status !== "offline" && presence.status !== "invisible") {
+                const voice = VoiceStateStore.getVoiceStateForUser(user.id);
+                const target = voice?.channel_id && ChannelStore.getChannel(voice.channel_id);
+                const activity = presence.activities?.find((a: any) => a.type === 4 ? a.state || a.emoji?.name : a.name);
+                let text: string | undefined;
+                let icon: string | undefined;
+                if (target && (target.id === channelId || (target.guild_id && PermissionStore.can(PermissionsBits.VIEW_CHANNEL, target)))) {
+                    const name = target.guild_id && target.name;
+                    text = voice?.self_stream ? (name ? `Streaming in ${name}` : "Streaming") : (name ? `In ${name}` : "In voice");
+                    icon = voice?.self_stream ? "icons/ScreenStream.svg" : "icons/VoiceNormal.svg";
+                } else if (activity?.type === 4) {
+                    text = [activity.emoji?.name, activity.state].filter(Boolean).join(" ");
+                } else if (activity) {
+                    const verb = ["Playing", "Streaming", "Listening to", "Watching", "", "Competing in"][activity.type];
+                    text = verb ? `${verb} ${activity.name}` : activity.name;
+                }
+                if (text) {
+                    items.push({ belowName: true, icon, size: 12, tooltip: text, text: truncate(text) });
+                    return items;
+                }
             }
         }
         if (muted) return null;
@@ -123,9 +158,14 @@ definePlugin({
         }
 
         const author = message.author;
-        const name = author?.id && author.id === UserStore.getCurrentUser()?.id ? "You"
-            : (author?.id && RelationshipStore.getRelationship(author.id)?.nickname) || author?.global_name || author?.username;
-        let text = String(message.content ?? "").replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]").replace(/\s+/g, " ").trim();
+        const own = author?.id && author.id === UserStore.getCurrentUser()?.id;
+        const names = Settings.plugins.ShowMeYourName;
+        const preferred = !own && author?.id && names?.enabled && names.memberList !== false && names.styleDirectMessagesList !== false
+            ? resolveAuthorNameParts(names, customNicknames, user?.username ? user : author, null, false)?.[0].name
+            : undefined;
+        const name = own ? "You" : preferred || (author?.id && RelationshipStore.getRelationship(author.id)?.nickname) || author?.global_name || author?.username;
+        const parts: Equicord.MemberListDecoration["inline"] = [];
+        let text = inlineReply(message, parts).replace(/\s+/g, " ");
         let icon: string | undefined;
         if (/https?:\/\/(?:\S+\.gif|(?:www\.)?(?:tenor|giphy|klipy)\.com\/)/i.test(text)) {
             text = "sent a GIF";
@@ -150,11 +190,25 @@ definePlugin({
         }
         if (!text) return items;
         const preview = name ? name + ": " + text : text;
-        const chars = Array.from(preview);
+        const inline = !icon && parts.some(part => part.emoji || part.bold) ? parts : undefined;
+        if (inline) {
+            if (name) inline.unshift({ text: name + ": " });
+            let left = 32;
+            for (const [index, part] of inline.entries()) {
+                const chars = Array.from(part.text.replace(/\s+/g, " "));
+                const length = part.emoji ? 1 : chars.length;
+                if (length >= left && (length > left || index < inline.length - 1)) {
+                    inline.splice(index, inline.length, { text: chars.slice(0, left - 1).join("") + "…" });
+                    break;
+                }
+                part.text = chars.join("");
+                left -= length;
+            }
+        }
         items.push({
-            belowName: true, icon, size: 12,
+            belowName: true, inline, icon, size: 12,
             showActivityIcons: !!user?.id && isPluginEnabled("BetterActivities"),
-            text: chars.length > 32 ? chars.slice(0, 31).join("") + "…" : preview,
+            text: truncate(preview),
         });
         return items;
     },
@@ -165,6 +219,8 @@ definePlugin({
         previews.clear();
         if (timer !== undefined) clearInterval(timer);
         timer = undefined;
+        for (const key of nameSettings) SettingsStore.removeChangeListener(key, refreshNicknames);
+        customNicknames = {};
         mutedChannels.clear();
     },
 

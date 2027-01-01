@@ -10,8 +10,8 @@ use crate::plugin_api::{extensions, frecency};
 use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::Hook;
-use crate::utils::image::{Callees, Image};
-use crate::utils::ops::{Op, Operand};
+use crate::utils::image::{Branch, Callees, Image};
+use crate::utils::ops::{Mem, Op, Operand};
 
 const STRIDE: usize = 80;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -279,53 +279,62 @@ fn locate(image: &Image) -> Result<Targets, String> {
         return Err("emoji result builder not unique".into());
     };
     let (_, end) = image.function_bounds(extend).ok_or("missing emoji mapper")?;
-    let mut fields = BTreeSet::new();
+    let format_arg = usize::from(!image.arm64);
+    let mut fields = Vec::new();
     let mut tag = None;
     let mut unicode = false;
     let mut tone = false;
     let mut custom = false;
-    let mut stride = false;
     flow::walk::<()>(image, extend, end, |ins, state| {
         match ins.op {
-            Op::Address { target, .. } => {
-                tone |= image.read(target + 2, 12) == Some(b"::skin-tone-");
-            }
             Op::Call(_) => {
-                if let Value::Address(format) = state.argument(1)
-                    && image.read(format, 12) == Some(b"\x01<\xc0\x01:\xc0\x01:\xc0\x01>\0")
-                    && let Value::Stack(args) = state.argument(2)
+                let Value::Address(format) = state.argument(format_arg) else {
+                    return ControlFlow::Continue(());
+                };
+                tone |= image.read(format + 2, 12) == Some(b"::skin-tone-");
+                if image.read(format, 12) == Some(b"\x01<\xc0\x01:\xc0\x01:\xc0\x01>\0")
+                    && let Value::Stack(args) = state.argument(format_arg + 1)
                     && let Value::Stack(name) = state.pointee(Value::Stack(args + 16))
                     && let Value::Stack(id) = state.pointee(Value::Stack(args + 32))
-                    && let Value::Address(display) = state.pointee(Value::Stack(args + 8))
-                    && state.pointee(Value::Stack(args + 24)) == Value::Address(display)
+                    && let display @ (Value::Address(_) | Value::Static(_)) = state.pointee(Value::Stack(args + 8))
+                    && state.pointee(Value::Stack(args + 24)) == display
                     && let Value::Loaded {
                         from,
                         offset: 64,
                         size: 8,
                     } = state.pointee(Value::Stack(id))
+                    && tag
+                        == Some(Value::Loaded {
+                            from,
+                            offset: 32,
+                            size: 8,
+                        })
                 {
                     custom |= [(name, 48), (name + 8, 56)].into_iter().all(|(slot, offset)| {
                         state.pointee(Value::Stack(slot)) == Value::Loaded { from, offset, size: 8 }
                     });
                 }
             }
-            Op::Load { dst, mem, size, .. } => {
-                fields.insert((mem.base, mem.accessed(), size));
-                if mem.accessed() == 32 && size == 8 {
-                    tag = Some((dst, mem.base));
+            Op::Load { mem, pair, size: 8, .. } => {
+                fields.push(state.load(mem, 0, 8));
+                if pair.is_some() {
+                    fields.push(state.load(mem, 8, 8));
                 }
             }
             Op::Add { src, imm, .. } if imm == STRIDE as i64 => {
-                stride |= tag.is_some_and(|(_, base)| base == Some(src))
-                    && [32, 40, 48, 56, 64]
-                        .iter()
-                        .all(|&at| fields.contains(&(Some(src), at, 8)));
+                let entry = [32, 40, 48, 56, 64].map(|at| state.load(Mem::at(src, at), 0, 8));
+                if entry
+                    .iter()
+                    .all(|field| matches!(field, Value::Loaded { .. }) && fields.contains(field))
+                {
+                    tag = Some(entry[0]);
+                }
             }
             Op::Compare {
                 lhs: Operand::Reg(reg),
                 rhs: Operand::Imm(2),
-            } if stride => {
-                unicode |= tag.is_some_and(|(dst, _)| dst == reg);
+            } => {
+                unicode |= tag == Some(state.value(reg));
             }
             _ => {}
         }
@@ -387,12 +396,20 @@ fn locate(image: &Image) -> Result<Targets, String> {
             }
             ControlFlow::Continue(())
         });
-        if !reads
-            || !writes
-            || caller_functions(image, sort) != BTreeSet::from([root])
-            || !image.pointer_refs(sort).is_empty()
-        {
+        if !reads || !writes || caller_functions(image, sort) != BTreeSet::from([root]) {
             continue;
+        }
+        let slots = image.pointer_refs(sort);
+        if !slots.is_empty() {
+            let ([slot], Some(site)) = (slots.as_slice(), image.only_caller(sort)) else {
+                continue;
+            };
+            if !matches!(arguments::abi(image), Ok(arguments::Abi::SysV))
+                || !image.lea_refs(*slot).is_empty()
+                || image.through_slots(sort, Branch::CallOrJump) != [site]
+            {
+                continue;
+            }
         }
         let Some((a, b)) = image.function_bounds(drop_slice) else {
             continue;
@@ -424,8 +441,11 @@ fn locate(image: &Image) -> Result<Targets, String> {
 
 #[test]
 fn whitelisted_emojis_locates_the_emoji_sort_and_release() {
-    if let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") {
-        let target = locate(&image).unwrap();
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        let Some((_mem, image)) = crate::utils::image::testing::load(variable) else {
+            continue;
+        };
+        let target = locate(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
         let mut pins = crate::utils::pins::Pins::open(&image, "whitelisted_emojis");
         pins.address("sort", target.sort);
         pins.address("drop_slice", target.drop_slice);

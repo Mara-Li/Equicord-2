@@ -1,5 +1,4 @@
 use super::*;
-use crate::utils::arguments;
 use crate::utils::image::Callees;
 use std::sync::OnceLock;
 
@@ -114,7 +113,6 @@ pub(super) fn body_call(image: &Image) -> Result<(usize, usize, usize), String> 
     if header.next().is_some() || body.next().is_some() {
         return Err("ambiguous profile panel builders".into());
     }
-    arguments::forwards(image, append, 2).map_err(|e| e.describe("profile panel child"))?;
     flow::walk(image, start, end, |insn, state| {
         if insn.at == site
             && state.argument(0) == Value::Returned(Some(append))
@@ -125,51 +123,6 @@ pub(super) fn body_call(image: &Image) -> Result<(usize, usize, usize), String> 
         ControlFlow::Continue(())
     })
     .ok_or("profile body does not join two child trees")?;
-    let (start, end) = image
-        .function_bounds(append)
-        .ok_or("missing profile child builder bounds")?;
-    let [(make, make_mut), (push, _), ..] = image.branches(start, end, Callees::CODE_CALLS)[..] else {
-        return Err("missing profile child append".into());
-    };
-    let entry = match image.calls_in(make_mut, make_mut + 5)[..] {
-        [(at, target)] if at == make_mut => target,
-        _ => make_mut,
-    };
-    if !image
-        .functions_at_column(b"leyline/src/box_pool.rs", 47)
-        .iter()
-        .any(|&(at, _)| at == entry)
-    {
-        return Err("profile child builder does not use the Leyline box pool".into());
-    }
-    let returned = if image.arm64 { entry } else { make_mut };
-    let mut parent = None;
-    let mut appended = false;
-    flow::walk(image, start, end, |insn, state| {
-        if insn.at == make && state.pointee(state.argument(0)) == Value::Argument(0) {
-            parent = Some(state.argument(0));
-        }
-        if insn.at == push
-            && state.argument(0) == Value::Returned(Some(returned))
-            && let Value::Stack(child) = state.argument(1)
-            && state.pointee(Value::Stack(child)) == Value::Constant(0)
-            && state.pointee(Value::Stack(child + 8)) == Value::Argument(1)
-        {
-            appended = true;
-        }
-        if appended
-            && let Op::Load {
-                dst: Reg(0),
-                mem,
-                size: 8,
-                ..
-            } = insn.op
-            && Some(state.address(mem, 0)) == parent
-        {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    })
-    .ok_or("profile builder does not return the parent after appending a box")?;
+    let entry = crate::patches::leyline::verify_append(image, append)?;
     Ok((site, append, crate::patches::leyline::locate_drop_slow(image, entry)?))
 }

@@ -325,6 +325,46 @@ unsafe extern "C-unwind" fn on_release(
     release(app);
 }
 
+const WELCOME_CONTEXT: &str = "equicord:welcome-context";
+
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub(super) unsafe fn attach_welcome_menu(inter: *mut u8, name: &str) {
+    static WELCOME: CallbackVtable = CallbackVtable::new(on_button_event::<3, true> as *const c_void);
+    let Some(message) = name.strip_prefix("welcome-cta-").and_then(|id| id.parse().ok()) else {
+        return;
+    };
+    if !crate::api::gateway::has_after(WELCOME_CONTEXT) {
+        return;
+    }
+    let Some(channel) = crate::plugin_api::message_decorations::rendered_channel(message) else {
+        return;
+    };
+    let Some(controls) = CONTROLS.get() else { return };
+    #[cfg(windows)]
+    let Some(sites) = super::surface_hooks::surface_input::POINTER.get() else {
+        return;
+    };
+    #[cfg(not(windows))]
+    let Some(sites) = super::surface_native_input::sites().map(|sites| &sites.listeners) else {
+        return;
+    };
+    let capture = [0, message as usize, channel as usize];
+    // SAFETY: layout owns the live Div and the pointer locator verified its listener vector.
+    unsafe {
+        super::surface_pointer::append(
+            sites.grow,
+            inter,
+            sites.down,
+            capture,
+            &WELCOME,
+            controls.builders.allocate,
+        )
+    };
+}
+
 unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8, const CONTEXT_MENU: bool>(
     listener: *const [usize; 3],
     event: *const [f32; 2],
@@ -374,6 +414,11 @@ unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8, const CONTEXT_MENU
                 .control
                 .apply(_window as usize, app as usize, PREVENT_DEFAULT | STOP_PROPAGATION)
         };
+    }
+    if CONTEXT_MENU && let [0, message, channel] = unsafe { *listener } {
+        let data = serde_json::json!({"channelId":channel.to_string(),"messageId":message.to_string()});
+        crate::api::gateway::emit(WELCOME_CONTEXT, &data.to_string());
+        return;
     }
     // SAFETY: `listener` holds `[handler_fn, arg_ptr, arg_len]` and the arg lives as long as the listener. A
     // handler that takes a `&'static str` only gets one from `RIGHT_CLICK_CALLBACK` or `MIDDLE_CLICK_CALLBACK`.
@@ -2311,6 +2356,29 @@ mod tests {
         let result = Gpui.attach_mouse_up(Div(bytes), || panic!("unexpected listener"), &OWNED_LEFT_CLICK_CALLBACK);
         assert_eq!(result.0, bytes);
         assert_eq!(Gpui.attach_context_menu_owned(Div(bytes), "role", record).0, bytes);
+    }
+
+    #[test]
+    fn welcome_button_builds_its_id_with_the_wave_label() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let labels: BTreeSet<_> = image
+                .find(b"WELCOME_CTA_LABEL")
+                .into_iter()
+                .flat_map(|name| image.lea_refs(name))
+                .filter_map(|site| image.function_start(site))
+                .collect();
+            let buttons: BTreeSet<_> = image
+                .find(b"welcome-cta-")
+                .into_iter()
+                .flat_map(|name| image.lea_refs(name - 1))
+                .filter_map(|site| image.function_start(site))
+                .filter(|start| labels.contains(start))
+                .collect();
+            assert_eq!(buttons.len(), 1, "{variable}");
+        }
     }
 
     #[test]

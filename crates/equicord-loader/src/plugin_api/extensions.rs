@@ -39,7 +39,6 @@ pub fn record_active_channel(channel_id: u64) {
     }
 }
 
-#[cfg(all(test, feature = "quickjs"))]
 pub fn clear_active_channel() {
     LAST_CHANNEL_ID.store(0, Ordering::Relaxed);
     LAST_GUILD_ID.store(0, Ordering::Relaxed);
@@ -115,14 +114,22 @@ pub(crate) fn key_held(key: i32) -> bool {
 }
 
 pub fn add_click_modifiers(payload: &mut Value) {
-    #[cfg(windows)]
-    let held = key_held;
-    #[cfg(not(windows))]
-    let held = |_: i32| false;
-    payload["shiftKey"] = json!(held(0x10));
-    payload["ctrlKey"] = json!(held(0x11));
-    payload["altKey"] = json!(held(0x12));
-    payload["metaKey"] = json!(held(0x5B) || held(0x5C));
+    let [ctrl, alt, shift, meta] = match crate::patches::middle_click_tweaks::MOUSE_RELEASE.get() {
+        Some(release) => release.modifiers.map(|key| key != 0),
+        #[cfg(windows)]
+        None => [
+            key_held(0x11),
+            key_held(0x12),
+            key_held(0x10),
+            key_held(0x5B) || key_held(0x5C),
+        ],
+        #[cfg(not(windows))]
+        None => [false; 4],
+    };
+    payload["shiftKey"] = json!(shift);
+    payload["ctrlKey"] = json!(ctrl);
+    payload["altKey"] = json!(alt);
+    payload["metaKey"] = json!(meta);
 }
 
 pub const VALID_SLOTS: &[&str] = &[
@@ -131,6 +138,10 @@ pub const VALID_SLOTS: &[&str] = &[
     "message_accessory",
     "message_popover",
     "chat_button",
+    "chat_panel",
+    "add_friend",
+    "incoming_call",
+    "inbox_tab",
     "user_area",
     "header_bar",
     "member_list",
@@ -172,6 +183,10 @@ fn slot_bit(slot: &str) -> u32 {
         "expression_picker" => 1 << 11,
         "gif_picker" => 1 << 12,
         "window_menu" => 1 << 13,
+        "chat_panel" => 1 << 14,
+        "add_friend" => 1 << 15,
+        "incoming_call" => 1 << 16,
+        "inbox_tab" => 1 << 17,
         _ => 0,
     }
 }
@@ -198,7 +213,10 @@ pub fn register(owner: &str, slot: &str, target: &str, id: &str, meta: Value) ->
         return Err("extension id is required".to_owned());
     }
     let hidden = is_hidden(slot, owner, id);
-    let redraw = matches!(slot, "header_bar" | "server_list") || slot == "chat_button" && meta["chat"] == "edit";
+    let redraw = matches!(
+        slot,
+        "header_bar" | "server_list" | "chat_panel" | "add_friend" | "inbox_tab"
+    ) || slot == "chat_button" && meta["chat"] == "edit";
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     if slot == "message_accessory" {
         let scoped = reg
@@ -283,6 +301,25 @@ fn retire_accessory_factory(owner: String, id: String) {
     );
 }
 
+pub(crate) fn take_show_action(entry: &ExtensionEntry) -> Option<Value> {
+    let action = entry.meta.get("showAction")?.as_str()?;
+    let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let live = reg.iter_mut().find(|e| {
+        !e.hidden && e.owner == entry.owner && e.slot == entry.slot && e.target == entry.target && e.id == entry.id
+    })?;
+    if live.meta["showAction"] != action {
+        return None;
+    }
+    live.meta.as_object_mut()?.remove("showAction");
+    Some(json!({
+        "slot": entry.slot,
+        "owner": entry.owner,
+        "target": entry.target,
+        "id": entry.id,
+        "action": action
+    }))
+}
+
 pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     let before = reg.len();
@@ -300,7 +337,10 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
     if changed && slot == "chat_button" {
         crate::plugin_api::chat_buttons::sync_menu();
     }
-    if changed && slot == "server_list" {
+    if changed && slot == "inbox_tab" {
+        super::inbox::removed(owner, Some(id));
+    }
+    if changed && matches!(slot, "server_list" | "chat_panel" | "add_friend" | "inbox_tab") {
         crate::components::gpui::redraw_workspace();
     }
     if changed && (slot == "message_accessory" || factory_removed) {
@@ -313,8 +353,10 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
 /// Enables dynamic inline text, labels, badge counters, and `UiNode` updates without
 /// unregistering or losing click handlers.
 pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> bool {
-    let redraw = slot == "server_list"
+    let redraw = matches!(slot, "server_list" | "chat_panel" | "add_friend" | "inbox_tab")
+        || slot == "header_bar" && patch["location"] == "dmheader"
         || patch.get("menu").is_some()
+        || patch.get("submenu").is_some()
         || slot == "chat_button" && (patch.get("chatBarButtonWrapper").is_some() || patch.get("messageIds").is_some());
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = reg
@@ -352,12 +394,14 @@ pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> 
 pub fn clear_owner(owner: &str) {
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     let before = reg.len();
+    let mut inbox_removed = false;
     let mut accessories_removed = false;
     let mut factory_removed = false;
     reg.retain(|entry| {
         if entry.owner != owner {
             return true;
         }
+        inbox_removed |= entry.slot == "inbox_tab";
         accessories_removed |= entry.slot == "message_accessory";
         factory_removed |= super::message_accessories::is_factory(entry);
         false
@@ -366,6 +410,10 @@ pub fn clear_owner(owner: &str) {
         recompute_active_slots(&reg);
         drop(reg);
         crate::plugin_api::chat_buttons::sync_menu();
+        if inbox_removed {
+            super::inbox::removed(owner, None);
+            crate::components::gpui::redraw_workspace();
+        }
         if accessories_removed || factory_removed {
             redraw_accessories(factory_removed);
         }

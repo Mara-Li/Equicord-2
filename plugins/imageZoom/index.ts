@@ -101,6 +101,10 @@ function showLens(frames: Equicord.ImageFrame[]) {
     let x = 50;
     let y = 50;
     let index = 0;
+    let playing = frames.length > 1;
+    let timer: number | undefined;
+    let redraw: (() => void) | undefined;
+
     function setZoom(value: number) {
         const zoom = Math.min(50, Math.max(1, value));
         if (settings.store.saveZoomValues) settings.store.zoom = zoom;
@@ -117,7 +121,8 @@ function showLens(frames: Equicord.ImageFrame[]) {
         title: "Image Zoom",
         pointer: "hover",
         subscribe(refresh) {
-            return addGatewayListener("equicord:wheel", ({ deltaY, deltaMode, shift }: Equicord.WheelEvent) => {
+            redraw = refresh;
+            const unsubscribe = addGatewayListener("equicord:wheel", ({ deltaY, deltaMode, shift }: Equicord.WheelEvent) => {
                 if (!hovering || !deltaY || !Number.isFinite(deltaY)) return;
                 const ticks = deltaY / (deltaMode === 1 ? 3 : 100);
                 const step = ticks * (settings.store.invertScroll ? -1 : 1) * settings.store.zoomSpeed;
@@ -125,6 +130,11 @@ function showLens(frames: Equicord.ImageFrame[]) {
                 else setZoom(getCurrentZoom() + step);
                 refresh();
             });
+            return () => {
+                clearTimeout(timer);
+                redraw = undefined;
+                unsubscribe();
+            };
         },
         point(kind, left, top) {
             hovering = kind !== "leave";
@@ -163,7 +173,10 @@ function showLens(frames: Equicord.ImageFrame[]) {
                 { type: "switch", id: "nearest", action: "nearest", label: "Nearest neighbour", value: settings.store.nearestNeighbour },
             ];
             if (frames.length > 1) rows.push(
-                { type: "text", text: "Frame " + (index + 1) + " of " + frames.length },
+                { type: "row", gap: 8, children: [
+                    { type: "button", id: "playback", action: "playback", label: playing ? "Pause" : "Play", variant: "secondary" },
+                    { type: "text", text: "Frame " + (index + 1) + " of " + frames.length },
+                ] },
                 slider("frame", index + 1, [1, frames.length]),
             );
             return [{ type: "scroll", id: "lens-controls", maxHeight: 300, gap: 6, children: rows }];
@@ -175,6 +188,11 @@ function showLens(frames: Equicord.ImageFrame[]) {
             if (action === "square") settings.store.square = !settings.store.square;
             if (action === "nearest") settings.store.nearestNeighbour = !settings.store.nearestNeighbour;
             if (action === "in" || action === "out") setZoom(getCurrentZoom() + settings.store.zoomSpeed * (action === "in" ? 1 : -1));
+            if (action === "playback" || action === "frame") {
+                clearTimeout(timer);
+                timer = undefined;
+                playing = action === "playback" && !playing && frames.length > 1;
+            }
             if (!Number.isFinite(value)) return;
             if (action === "zoom") setZoom(value);
             if (action === "x") x = Math.max(0, Math.min(100, value));
@@ -184,6 +202,13 @@ function showLens(frames: Equicord.ImageFrame[]) {
         },
         async render() {
             const source = frames[index];
+            if (playing && timer === undefined && redraw) {
+                timer = setTimeout(() => {
+                    timer = undefined;
+                    index = (index + 1) % frames.length;
+                    redraw?.();
+                }, Math.max(20, source.delay || 100));
+            }
             const fit = Math.min(440 / source.width, 360 / source.height);
             const width = Math.max(1, Math.round(source.width * fit));
             const height = Math.max(1, Math.round(source.height * fit));
@@ -261,7 +286,7 @@ const imageMenu: NavContextMenuPatchCallback = (children, { channelId, messageId
 
 definePlugin({
     name: "ImageZoom",
-    description: "Inspect images and GIF frames with a movable magnifying lens.",
+    description: "Inspect images and animated GIFs with a movable magnifying lens.",
     tags: ["Media", "Utility"],
     authors: [Devs.Aria],
     isVencord: true,

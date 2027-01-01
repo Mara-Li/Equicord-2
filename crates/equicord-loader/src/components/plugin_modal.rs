@@ -137,6 +137,13 @@ fn prepare_previews(node: &mut Value, previews: &mut Vec<Arc<Preview>>, depth: u
         return;
     }
     let preview = match node["type"].as_str() {
+        Some("avatar" | "image")
+            if node["src"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("data:image/webp;base64,")) =>
+        {
+            Some(("src", "data:image/webp;base64,", ".webp", 2 * 1024 * 1024, 8))
+        }
         Some("image") => Some(("src", "data:image/png;base64,", ".png", 512 * 1024, 8)),
         Some("button") => Some(("image", "data:image/webp;base64,", ".webp", 160 * 1024, 100)),
         _ => None,
@@ -149,13 +156,10 @@ fn prepare_previews(node: &mut Value, previews: &mut Vec<Arc<Preview>>, depth: u
     {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let bytes = crate::bridge::b64_decode(data);
-        let input = std::io::Cursor::new(&bytes);
         let valid = if extension == ".webp" {
-            use image::ImageDecoder;
-            image::codecs::webp::WebPDecoder::new(input)
-                .is_ok_and(|decoder| !decoder.has_animation() && matches!(decoder.dimensions(), (1..=160, 1..=160)))
+            super::artwork::static_webp(&bytes, if field == "image" { 160 } else { 512 })
         } else {
-            let reader = image::ImageReader::with_format(input, image::ImageFormat::Png);
+            let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
             matches!(reader.into_dimensions(), Ok((1..=512, 1..=512)))
         };
         if valid {
@@ -245,12 +249,18 @@ pub(crate) fn node_text_color(g: &Gpui, color: Option<&str>, fallback: [f32; 4])
     let Some(token) = color.and_then(|c| c.strip_prefix("theme:")) else {
         return fallback;
     };
-    g.theme_color(token).unwrap_or_else(|| match token {
-        "text-muted" => MUTED,
-        "text-danger" => g.theme_color("status-danger").unwrap_or(RED),
-        "text-positive" => g.theme_color("status-positive").unwrap_or(GREEN),
-        _ => fallback,
-    })
+    g.theme_color(token)
+        .or_else(|| super::theme_engine::status_color(token))
+        .unwrap_or_else(|| match token {
+            "icon-status-online" => GREEN,
+            "icon-status-dnd" => RED,
+            "icon-status-idle" => YELLOW,
+            "icon-status-offline" => MUTED,
+            "text-muted" => MUTED,
+            "text-danger" => g.theme_color("status-danger").unwrap_or(RED),
+            "text-positive" => g.theme_color("status-positive").unwrap_or(GREEN),
+            _ => fallback,
+        })
 }
 
 pub(crate) fn parse_color(raw: Option<&str>, fallback: [f32; 4]) -> [f32; 4] {
@@ -278,8 +288,8 @@ pub(crate) fn parse_color(raw: Option<&str>, fallback: [f32; 4]) -> [f32; 4] {
 fn parse_variant(raw: Option<&str>) -> u8 {
     match raw {
         Some("primary") => PRIMARY,
-        Some("danger") | Some("critical-primary") => DANGER,
-        Some("danger_secondary") | Some("critical-secondary") => DANGER_SECONDARY,
+        Some("danger" | "critical-primary") => DANGER,
+        Some("danger_secondary" | "critical-secondary") => DANGER_SECONDARY,
         Some("positive") => POSITIVE,
         _ => SECONDARY,
     }
@@ -304,7 +314,14 @@ pub(super) fn dispatch_modal_action(action: &str, value: Option<&str>, pointer: 
             if let Some(v) = value {
                 payload["value"] = json!(v);
             }
-            if let Some([x, y]) = pointer {
+            if let Some(release) = crate::patches::middle_click_tweaks::MOUSE_RELEASE.get() {
+                let [x, y] = pointer.unwrap_or(release.position);
+                let [ctrl, alt, shift, meta] = release.modifiers;
+                payload["pointer"] = json!({
+                    "clientX": x, "clientY": y,
+                    "ctrlKey": ctrl != 0, "altKey": alt != 0, "shiftKey": shift != 0, "metaKey": meta != 0,
+                });
+            } else if let Some([x, y]) = pointer {
                 payload["pointer"] = json!({ "clientX": x, "clientY": y });
             }
             crate::bridge::dispatch_event("equicord:modal-action", payload);
@@ -484,6 +501,25 @@ pub fn open_custom(id: u64, owner: String, title: String, size: Option<&str>, bo
 #[cfg(test)]
 pub(crate) static OPENED: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
+fn highlighted_lines<'a>(text: &'a str, highlight: Option<&str>) -> impl Iterator<Item = [&'a str; 3]> {
+    let hit = highlight
+        .filter(|s| !s.is_empty())
+        .and_then(|s| text.find(s).map(|i| i..i + s.len()));
+    let mut offset = 0;
+    text.split_inclusive('\n').map(move |part| {
+        let line = part.lines().next().unwrap_or_default();
+        let start = offset;
+        offset += part.len();
+        let Some(hit) = &hit else { return [line, "", ""] };
+        let from = hit.start.saturating_sub(start).min(line.len());
+        let to = hit.end.saturating_sub(start).min(line.len());
+        if from == to {
+            return [line, "", ""];
+        }
+        [&line[..from], &line[from..to], &line[to..]]
+    })
+}
+
 pub(super) fn timestamp_text(text: &str) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -557,26 +593,48 @@ fn format_timestamp_tags(text: &str, now: u64, local: fn(u64) -> [u16; 5]) -> St
 }
 
 /// Keep the preview alive while a render holds a snapshot of its modal.
-pub(crate) fn set_preview(id: u64, owner: &str, png: &[u8]) -> Option<String> {
+pub(crate) fn set_preview(id: u64, owner: &str, bytes: &[u8]) -> Option<String> {
+    use image::{AnimationDecoder, ImageDecoder, ImageFormat, ImageReader};
+    use std::io::Cursor;
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if png.len() > 4 * 1024 * 1024 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if bytes.len() > 4 * 1024 * 1024 || !current_custom(id, owner) {
         return None;
     }
-    let (width, height) = image::ImageReader::new(std::io::Cursor::new(png))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
-    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
-        return None;
-    }
+    let extension = match image::guess_format(bytes).ok()? {
+        ImageFormat::Png => {
+            let reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+            let (1..=2048, 1..=2048) = reader.into_dimensions().ok()? else {
+                return None;
+            };
+            "png"
+        }
+        ImageFormat::Gif => {
+            let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+            let (w @ 1..=512, h @ 1..=512) = decoder.dimensions() else {
+                return None;
+            };
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(8 << 20);
+            decoder.set_limits(limits).ok()?;
+            let mut frames = decoder.into_frames();
+            frames.next()?.ok()?;
+            let limit = 120.min((8 << 20) / (w * h));
+            for (index, frame) in frames.enumerate() {
+                if index + 1 >= limit as usize || frame.is_err() {
+                    return None;
+                }
+            }
+            "gif"
+        }
+        _ => return None,
+    };
     let mut guard = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
     let active = guard.as_mut()?;
     if !matches!(&active.mode, ModalMode::Custom { id: key, owner: name } if *key == id && name == owner) {
         return None;
     }
-    let path = format!("equicord/preview/{}.png", NEXT.fetch_add(1, Ordering::Relaxed));
-    crate::components::artwork::add(path.clone(), png.to_vec());
+    let path = format!("equicord/preview/{}.{extension}", NEXT.fetch_add(1, Ordering::Relaxed));
+    crate::components::artwork::add(path.clone(), bytes.to_vec());
     active.preview = Some(Arc::new(Preview(path.clone())));
     Some(path)
 }
@@ -961,7 +1019,7 @@ fn json_spans<'a>(mut line: &'a str, remaining: &mut usize) -> impl Iterator<Ite
     })
 }
 
-pub(crate) fn render_avatar(g: &Gpui, node: &Value) -> Div {
+pub(crate) fn render_avatar(g: &Gpui, node: &Value, animation: Option<u64>) -> Div {
     let uid: u64 = node["userId"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let name = node["name"].as_str().unwrap_or("?");
     let px = node["size"].as_f64().unwrap_or(36.0) as f32;
@@ -972,9 +1030,11 @@ pub(crate) fn render_avatar(g: &Gpui, node: &Value) -> Div {
         .or(original)
         .and_then(crate::plugin_api::user_avatars::asset)
     {
-        let avatar = g.style(g.rounded_image_with_radius(asset, px, px * 0.5), |style| {
-            style.flex_shrink(0.0)
-        });
+        let avatar = match animation {
+            Some(key) if asset.ends_with(".gif") => g.animated_cover_image(asset, px, px * 0.5, key),
+            _ => g.rounded_image_with_radius(asset, px, px * 0.5),
+        };
+        let avatar = g.style(avatar, |style| style.flex_shrink(0.0));
         let Some(src) = node["decorationSrc"].as_str() else {
             return avatar;
         };
@@ -1066,6 +1126,59 @@ pub(super) fn render_checkbox(g: &Gpui, node: &Value) -> Div {
     g.child(g.child(row, box_div), label)
 }
 
+pub(crate) fn render_mention(
+    g: &Gpui,
+    node: &Value,
+    color: [f32; 4],
+    place: impl FnOnce(&str) -> Option<&'static str>,
+) -> Div {
+    let id = node["userId"].as_str().unwrap_or_default();
+    let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+    if let Ok(user) = id.parse()
+        && crate::plugin_api::extensions::is_snowflake(user)
+        && let Some(place) = place(id)
+        && let Some(mention) = g.user_mention(place, name, user)
+    {
+        return mention;
+    }
+    g.text(name, 14.0, 600.0, color)
+}
+
+pub(crate) fn render_scroll(g: &Gpui, id: &'static str, node: &Value, mut render: impl FnMut(&Value) -> Div) -> Div {
+    let gap = node["gap"].as_f64().unwrap_or(4.0) as f32;
+    let mut inner = g.stack(gap);
+    inner = g.style(inner, |style| {
+        if let Some(p) = node["padding"].as_f64() {
+            style.px::<4>(style.layout.padding, p as f32);
+        }
+        if let Some(px) = node["paddingX"].as_f64() {
+            style.px::<1>(style.layout.padding + 8, px as f32);
+            style.px::<1>(style.layout.padding + 24, px as f32);
+        }
+        if let Some(py) = node["paddingY"].as_f64() {
+            style.px::<1>(style.layout.padding, py as f32);
+            style.px::<1>(style.layout.padding + 16, py as f32);
+        }
+    });
+    for child in node["children"].as_array().into_iter().flatten() {
+        inner = g.child(inner, render(child));
+    }
+    let mut height = node["height"].as_f64().map(|v| v as f32);
+    let mut max_height = node["maxHeight"].as_f64().map(|v| v as f32);
+    if let Some(reserved) = node["reservedHeight"].as_f64().filter(|&v| v > 0.0) {
+        let available = Gpui::render_viewport().map_or(340.0, |[_, h]| (h - reserved as f32).max(80.0));
+        // A capped scroll area should still shrink to fit short content.
+        if height.is_none() && max_height.is_some() {
+            max_height = max_height.map(|h| h.min(available));
+        } else {
+            height = Some(height.map_or(available, |h| h.min(available)));
+        }
+    }
+    let width = node["width"].as_f64().map(|v| v as f32);
+    let grow = node["flexGrow"].as_f64().is_some_and(|v| v > 0.0);
+    g.scroll_box(id, height, max_height, width, grow, inner)
+}
+
 pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
     if depth >= MAX_NODE_DEPTH {
         return g.div();
@@ -1143,38 +1256,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let Some(id) = place(PlaceKind::Scroll, node["id"].as_str().unwrap_or("main")) else {
                 return g.div();
             };
-            let gap = node["gap"].as_f64().unwrap_or(4.0) as f32;
-            let mut inner = g.stack(gap);
-            inner = g.style(inner, |style| {
-                if let Some(p) = node["padding"].as_f64() {
-                    style.px::<4>(style.layout.padding, p as f32);
-                }
-                if let Some(px) = node["paddingX"].as_f64() {
-                    style.px::<1>(style.layout.padding + 8, px as f32);
-                    style.px::<1>(style.layout.padding + 24, px as f32);
-                }
-                if let Some(py) = node["paddingY"].as_f64() {
-                    style.px::<1>(style.layout.padding, py as f32);
-                    style.px::<1>(style.layout.padding + 16, py as f32);
-                }
-            });
-            for child in node["children"].as_array().into_iter().flatten() {
-                inner = g.child(inner, render_node(g, child, depth + 1));
-            }
-            let mut height = node["height"].as_f64().map(|v| v as f32);
-            let mut max_height = node["maxHeight"].as_f64().map(|v| v as f32);
-            if let Some(reserved) = node["reservedHeight"].as_f64().filter(|&v| v > 0.0) {
-                let available = Gpui::render_viewport().map_or(340.0, |[_, h]| (h - reserved as f32).max(80.0));
-                // A capped scroll area should still shrink to fit short content.
-                if height.is_none() && max_height.is_some() {
-                    max_height = max_height.map(|h| h.min(available));
-                } else {
-                    height = Some(height.map_or(available, |h| h.min(available)));
-                }
-            }
-            let width = node["width"].as_f64().map(|v| v as f32);
-            let grow = node["flexGrow"].as_f64().is_some_and(|v| v > 0.0);
-            g.scroll_box(id, height, max_height, width, grow, inner)
+            render_scroll(g, id, node, |child| render_node(g, child, depth + 1))
         }
         "select" => {
             let id = node["id"].as_str().unwrap_or("select");
@@ -1332,19 +1414,8 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             })
         }
         "badge" => render_badge(g, node),
-        "user_mention" => {
-            let id = node["userId"].as_str().unwrap_or_default();
-            let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
-            if let Ok(user) = id.parse()
-                && crate::plugin_api::extensions::is_snowflake(user)
-                && let Some(place) = place(PlaceKind::Button, id)
-                && let Some(mention) = g.user_mention(place, name, user)
-            {
-                return mention;
-            }
-            g.text(name, 14.0, 600.0, TEXT)
-        }
-        "avatar" => render_avatar(g, node),
+        "user_mention" => render_mention(g, node, TEXT, |id| place(PlaceKind::Button, id)),
+        "avatar" => render_avatar(g, node, None),
         "perm_icon" => {
             let allowed = node["state"].as_str() != Some("denied");
             let (icon_path, color) = if allowed {
@@ -1403,7 +1474,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let height = node["height"].as_f64().filter(|&h| h > 0.0).map(|h| h as f32);
             if node["animated"] == true && src.starts_with("https://") {
                 let Some(asset) = (if node["video"] == true {
-                    super::expression_picker::video_preview(src)
+                    super::expression_picker::video_preview(node)
                 } else {
                     Some(src)
                 }) else {
@@ -1429,6 +1500,11 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             }
             let image = match (src.is_empty(), width, height) {
                 (true, ..) => g.div(),
+                (false, Some(width), Some(height)) if src.starts_with("equicord/preview/") && src.ends_with(".gif") => {
+                    let mut hasher = DefaultHasher::new();
+                    src.hash(&mut hasher);
+                    g.animated_cover(src, width, height, radius, hasher.finish())
+                }
                 (false, Some(width), Some(height)) => g.wide_image(src, width, height),
                 (false, None, Some(height)) => g.animated_cover_fill_width(src, height, radius, 0),
                 (false, ..) => g.rounded_image_with_radius(src, size, radius),
@@ -1443,7 +1519,8 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
         "code" => {
             let size = node["size"].as_f64().unwrap_or(13.0) as f32;
             let mut block = g.style(g.stack(0.0), |style| {
-                style.px::<4>(style.layout.padding, 8.0);
+                let padding = if node["inline"] == true { 2.0 } else { 8.0 };
+                style.px::<4>(style.layout.padding, padding);
                 style.px::<4>(style.layout.corner_radii, 4.0);
                 style.border_with_color(DIVIDER);
                 style.background(CODE_BACKGROUND);
@@ -1479,11 +1556,26 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let raw = node["color"].as_str();
             let color = node_text_color(g, raw, parse_color(raw, TEXT));
             let mut lines = g.stack(0.0);
-            for line in text.lines() {
-                lines = g.child(
-                    lines,
-                    g.text(if line.is_empty() { " " } else { line }, size, weight, color),
-                );
+            for [before, hit, after] in highlighted_lines(&text, node["highlight"].as_str()) {
+                if hit.is_empty() {
+                    lines = g.child(
+                        lines,
+                        g.text(if before.is_empty() { " " } else { before }, size, weight, color),
+                    );
+                    continue;
+                }
+                let mut row = g.style(g.flex(g.div()), |s| s.put(s.layout.flex_wrap, 1u8));
+                if !before.is_empty() {
+                    row = g.child(row, g.text(before, size, weight, color));
+                }
+                let mark = g.style(g.text(hit, size, 600.0, color), |s| {
+                    s.background([0.12, 0.9, 0.5, 0.25]);
+                });
+                row = g.child(row, mark);
+                if !after.is_empty() {
+                    row = g.child(row, g.text(after, size, weight, color));
+                }
+                lines = g.child(lines, row);
             }
             lines
         }
@@ -1742,6 +1834,34 @@ mod tests {
     }
 
     #[test]
+    fn modal_previews_accept_local_avatars_and_banners() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(512, 60)
+            .write_to(&mut bytes, image::ImageFormat::WebP)
+            .unwrap();
+        let src = format!("data:image/webp;base64,{}", crate::bridge::b64_encode(bytes.get_ref()));
+        let mut body = json!({"type":"stack","children":[
+            {"type":"avatar","src":src},
+            {"type":"image","src":src},
+            {"type":"button","image":src},
+            {"type":"avatar","src":"data:image/webp;base64,AAAA"}
+        ]});
+        let mut previews = Vec::new();
+        prepare_previews(&mut body, &mut previews, 0);
+        assert_eq!(previews.len(), 2);
+        let path = body["children"][0]["src"].as_str().unwrap();
+        assert_eq!(crate::plugin_api::user_avatars::asset(path), Some(path));
+        assert!(
+            body["children"][1]["src"]
+                .as_str()
+                .unwrap()
+                .starts_with("equicord/modal/")
+        );
+        drop(previews);
+        assert!(crate::plugin_api::user_avatars::asset(path).is_none());
+    }
+
+    #[test]
     fn modal_previews_only_register_small_pngs() {
         let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR5kAAAAASUVORK5CYII=";
         let mut body = json!({"type":"row","children":[
@@ -1833,6 +1953,20 @@ mod tests {
     }
 
     #[test]
+    fn markdown_highlights_only_the_first_match_across_line_breaks() {
+        assert_eq!(
+            highlighted_lines("前🐈\r\nhello!\nhello!", Some("🐈\r\nhello")).collect::<Vec<_>>(),
+            [["前", "🐈", ""], ["", "hello", "!"], ["hello!", "", ""]]
+        );
+        for keyword in [None, Some(""), Some("missing")] {
+            assert_eq!(
+                highlighted_lines("one\n\ntwo", keyword).collect::<Vec<_>>(),
+                [["one", "", ""], ["", "", ""], ["two", "", ""]]
+            );
+        }
+    }
+
+    #[test]
     fn timestamp_tags_render_in_every_discord_style() {
         fn utc(seconds: u64) -> [u16; 5] {
             assert_eq!(seconds, 1_798_000_000);
@@ -1915,7 +2049,23 @@ mod tests {
         assert!(set_preview(8, "Test", &png).is_none());
         assert!(set_preview(9, "Other", &png).is_none());
         assert!(set_preview(9, "Test", b"invalid").is_none());
+        let mut gif = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for color in [255, 0] {
+            let rgba = image::RgbaImage::from_pixel(12, 12, image::Rgba([color, 0, 0, 255]));
+            encoder.encode_frame(image::Frame::new(rgba)).unwrap();
+        }
+        drop(encoder);
+        assert!(set_preview(9, "Other", &gif).is_none());
+        assert!(set_preview(9, "Test", &gif[..14]).is_none());
+        let animated = set_preview(9, "Test", &gif).unwrap();
+        assert!(animated.ends_with(".gif"));
+        assert!(crate::components::artwork::has_runtime(&animated));
+        let mut oversized = gif.clone();
+        oversized[6..8].copy_from_slice(&513u16.to_le_bytes());
+        assert!(set_preview(9, "Test", &oversized).is_none());
         let first = set_preview(9, "Test", &png).unwrap();
+        assert!(!crate::components::artwork::has_runtime(&animated));
         let snapshot = ACTIVE_MODAL.lock().unwrap().clone().unwrap();
         let second = set_preview(9, "Test", &png).unwrap();
         assert_ne!(first, second);

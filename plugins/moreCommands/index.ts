@@ -6,7 +6,7 @@ import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
 import { commandImageFrames } from "@utils/commandImage";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { getDebugInfo } from "@utils/native";
+import { getDebugInfo, setUwuLabels } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -747,9 +747,11 @@ definePlugin({
 
     start() {
         startedAt = Date.now();
+        if (settings.store.uwuEverything) setUwuLabels?.({ replacements: uwuReplacements, endings });
     },
 
     stop() {
+        setUwuLabels?.(null);
         generation++;
     },
 

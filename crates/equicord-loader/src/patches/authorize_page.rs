@@ -105,8 +105,11 @@ extern "C-unwind" fn open_url_detour<const DOWNLOAD: bool>(url: *const u8, len: 
 }
 
 pub(crate) fn open(query: &str) -> bool {
+    dispatch(format!("discord://-/oauth2/authorize?{query}"))
+}
+
+fn dispatch(link: String) -> bool {
     let open_link = OPEN_LINK.load(Ordering::Acquire);
-    let link = format!("discord://-/oauth2/authorize?{query}");
     open_link != 0
         && notifications::run_on_app(move |app| {
             // SAFETY: install stores the handler Phoenix runs for links the system hands over, which borrows the link.
@@ -116,6 +119,11 @@ pub(crate) fn open(query: &str) -> bool {
 }
 
 pub fn install(image: &Image) -> String {
+    crate::plugins::natives::register("openAccountStanding", |_| {
+        Ok(serde_json::Value::Bool(dispatch(
+            "discord://-/settings/account/account-standing".into(),
+        )))
+    });
     let found = match locate(image) {
         Ok(found) => found,
         Err(err) => return format!("authorize_page: {err}"),
@@ -159,6 +167,9 @@ mod tests {
                 continue;
             };
             let found = super::locate(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            for name in ["account/account-standing", "account_standing_panel"] {
+                assert!(!image.find(name.as_bytes()).is_empty(), "{variable}: missing {name}");
+            }
             let mut pins = crate::utils::pins::Pins::open(&image, "authorize_page");
             pins.address("open_link", found.open_link);
             pins.address("open_url", found.open_url);

@@ -1,7 +1,8 @@
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { definePluginSettings } from "@api/Settings";
+import { ChannelStore, GuildStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
-import { avatarUrlFor } from "@utils/mentionAccessory";
+import { inlineMarkdown } from "@utils/inlineMarkdown";
 import definePlugin, { OptionType } from "@utils/types";
 
 import { parseTables } from "./parser";
@@ -27,12 +28,16 @@ definePlugin({
     authors: [EquicordDevs.yafyx],
     settings,
     start() {
-        addMessageAccessory("MarkdownTables", ({ message, messageId }) => {
+        addMessageAccessory("MarkdownTables", ({ message, messageId, channel, channelId }) => {
             if (typeof message.content !== "string") return null;
+            const tables = parseTables(message.content);
+            if (!tables.length) return null;
+            const guildId = channel?.guild_id ?? ChannelStore.getChannel(channelId)?.guild_id ?? message.guild_id;
+            const roles = guildId && message.content.includes("<@&") ? GuildStore.getGuild(guildId)?.roles : undefined;
             const mentions = Array.isArray(message.mentions) ? message.mentions : [];
             const nodes: Equicord.UiNode[] = [];
             let remaining = 256;
-            for (const { start, header, align, rows } of parseTables(message.content)) {
+            for (const { start, header, align, rows } of tables) {
                 remaining -= align.length * rows.length;
                 if (remaining < 0) break;
                 if (!settings.store.hideToggle) {
@@ -50,40 +55,11 @@ definePlugin({
                 const widths = align.map(() => 48);
                 const cells = rows.map((row, index) => align.map((_, column) => {
                     const cell = row[column] ?? "";
-                    const nodes: Equicord.UiNode[] = [];
-                    let width = 0;
-                    if (/[\n\x60\\]/.test(cell)) {
-                        nodes.push({ type: cell.includes("\n") ? "markdown" : "text", text: cell, size: 13, weight: header && !index ? 600 : 400 });
-                        width = Math.max(...cell.split("\n").map(line => line.length * 8));
-                    } else {
-                        const parts = cell.split(/\*\*([^*]+)\*\*/);
-                        for (const [part, text] of parts.entries()) {
-                            const weight = part % 2 || (header && !index) ? 600 : 400;
-                            let cursor = 0;
-                            for (const token of text.matchAll(/<@!?(\d{1,20})>|<(a?):(\w+):(\d{1,20})>|$/g)) {
-                                const plain = text.slice(cursor, token.index);
-                                if (plain || !cell) {
-                                    nodes.push({ type: plain.includes("<t:") ? "markdown" : "text", text: plain, size: 13, weight });
-                                    width += plain.length * 8;
-                                }
-                                if (!token[0]) break;
-                                const [, userId, animated, name, emojiId] = token;
-                                if (userId) {
-                                    const user = mentions.find(mention => mention?.id === userId);
-                                    const display = avatarUrlFor(userId, user).name;
-                                    nodes.push({ type: "user_mention", userId, name: display });
-                                    width += (display.length + 2) * 8;
-                                } else {
-                                    nodes.push({
-                                        type: "image", size: 18, tooltip: `:${name}:`, animated: !!animated,
-                                        src: `https://cdn.discordapp.com/emojis/${emojiId}.${animated ? "gif" : "png"}?size=32`,
-                                    });
-                                    width += 18;
-                                }
-                                cursor = token.index + token[0].length;
-                            }
-                        }
-                    }
+                    const heading = header && !index;
+                    const { nodes, width } = cell.includes("\n") ? {
+                        nodes: [{ type: "markdown" as const, text: cell, size: 13, weight: heading ? 600 : 400 }],
+                        width: Math.max(...cell.split("\n").map(line => line.length * 8)),
+                    } : inlineMarkdown(cell, { guildId, roles, mentions, size: 13, header: heading });
                     widths[column] = Math.min(240, Math.max(widths[column], width + 8));
                     return nodes;
                 }));

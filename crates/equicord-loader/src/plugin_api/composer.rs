@@ -15,14 +15,14 @@ use serde_json::{Value, json};
 
 use crate::api::{gateway, state};
 use crate::patches::locate::functions_referencing;
-use crate::patches::open_channel::{self, Vtable};
+use crate::patches::open_channel;
 use crate::plugin_api::{extensions, notifications};
 use crate::plugins::natives;
 use crate::utils::flow::{self, Holder};
 use crate::utils::image::{Image, Slots};
 use crate::utils::ops::{self, Mem, Op, Operand, Target};
 
-const EDITOR_TYPE: &[u8] = b"mana_gpui::components::rich_text::state::RichTextState";
+const EDITOR_TYPE: &str = "mana_gpui::components::rich_text::state::RichTextState";
 const PASTE_PLAIN_ID: &[u8] = b"paste-as-plain-text";
 const TEXT_LIMIT: usize = 32 << 10;
 const MOST_CHANNELS: usize = 512;
@@ -52,6 +52,7 @@ struct Draft {
     timestamp: u64,
 }
 
+#[derive(Clone, Copy)]
 struct Pane {
     view: [u64; 4],
     channel: u64,
@@ -61,7 +62,7 @@ struct Pane {
 }
 
 enum Edit {
-    Insert(String),
+    Insert(String, Option<u64>),
     Set(String),
     Replace {
         channel: u64,
@@ -72,23 +73,11 @@ enum Edit {
     },
 }
 
-struct Job {
-    edit: Edit,
-    handle: [u64; 4],
-}
-
 pub(super) static FIELDS: OnceLock<Fields> = OnceLock::new();
 static EDITS: OnceLock<Edits> = OnceLock::new();
 static DRAFTS: LazyLock<Mutex<HashMap<u64, Draft>>> = LazyLock::new(Mutex::default);
 static PANES: LazyLock<Mutex<HashMap<u64, Pane>>> = LazyLock::new(Mutex::default);
 static WAITING: AtomicUsize = AtomicUsize::new(0);
-
-static IN_EDITOR: Vtable = Vtable {
-    drop: 0,
-    size: size_of::<Job>(),
-    align: align_of::<Job>(),
-    call: [in_editor as *const c_void; 3],
-};
 
 fn loaded(value: flow::Value, holder: Holder) -> Option<(i64, u8)> {
     match value {
@@ -107,7 +96,7 @@ fn locate(image: &Image) -> Result<Fields, String> {
     let [entry] = entries[..] else {
         return Err(format!("typing entry not unique ({} matches)", entries.len()));
     };
-    let named = functions_referencing(image, EDITOR_TYPE);
+    let named = functions_referencing(image, EDITOR_TYPE.as_bytes());
     let mut callers = image.callers(entry);
     if image.arm64 {
         for site in std::mem::take(&mut callers) {
@@ -574,51 +563,6 @@ fn merge_drafts(saved: &str, live: &HashMap<u64, Draft>) -> HashMap<u64, Draft> 
     drafts
 }
 
-unsafe extern "C-unwind" fn in_editor(job: *const Job, state: *mut u8, _vtable: *const c_void, app: *mut c_void) {
-    let Some(edits) = EDITS.get() else { return };
-    // SAFETY: edit() keeps the job alive for the update and Phoenix leases the RichTextState to this closure. The
-    // Context is the App and the editor's handle, and the range fields hold byte offsets that replace clamps.
-    unsafe {
-        let Job { edit, handle } = &*job;
-        let [id, counts, low, high] = *handle;
-        let mut cx = [app as u64, id, counts, low, high];
-        let (text, start, end) = match edit {
-            Edit::Set(text) => (text, 0, usize::MAX),
-            Edit::Replace {
-                channel,
-                draft,
-                start,
-                end,
-                text,
-            } => {
-                let Some(fields) = FIELDS.get() else { return };
-                if extensions::live_context().channel_id != *channel {
-                    return;
-                }
-                let [ptr, len] = (state.add(fields.text) as *const [usize; 2]).read_unaligned();
-                if ptr == 0
-                    || len != draft.len()
-                    || std::slice::from_raw_parts(ptr as *const u8, len) != draft.as_bytes()
-                {
-                    return;
-                }
-                (text, *start, *end)
-            }
-            Edit::Insert(text) => {
-                let range = match state.add(edits.marked_tag).read() {
-                    0 => edits.selection,
-                    _ => edits.marked,
-                };
-                let [start, end] = (state.add(range) as *const [usize; 2]).read_unaligned();
-                (text, start, end)
-            }
-        };
-        let replace: Replace = std::mem::transmute(edits.replace);
-        // The two flags Paste as Plain Text passes: no newline handling, and keep the protected ranges.
-        replace(state, start, end, text.as_ptr(), text.len(), 0, 1, &mut cx);
-    }
-}
-
 type Replace = extern "C-unwind" fn(*mut u8, usize, usize, *const u8, usize, u8, u8, *mut [u64; 5]);
 
 fn is_link(text: &str) -> bool {
@@ -656,7 +600,7 @@ pub(crate) unsafe fn paste_link(state: *mut u8, item: *const [usize; 3], cx: *co
 
 pub(crate) fn attach_image(channel: u64, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    if !cfg!(all(windows, target_arch = "x86_64")) || channel == 0 || channel != extensions::live_context().channel_id {
+    if channel == 0 || channel != extensions::live_context().channel_id {
         return Err("Open the original chat or save the image instead.".into());
     }
     let extension = match image::guess_format(bytes) {
@@ -717,17 +661,22 @@ pub(crate) fn attach_image(channel: u64, bytes: &[u8]) -> Result<(), String> {
     result
 }
 
-// Runs `run` on the open chat's ChatPaneView and its Context. Call it at the top of the app thread, as from run_on_app.
-pub(crate) fn update_pane(app: *mut c_void, channel: u64, run: impl FnMut(*mut c_void, *mut c_void)) {
-    let Some(fields) = FIELDS.get() else { return };
-    let view = PANES
+fn latest_pane(channel: u64, fallback: bool) -> Option<Pane> {
+    PANES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .values()
-        .filter(|pane| pane.channel == channel)
-        .max_by_key(|pane| pane.seen)
-        .map(|pane| pane.view);
-    let Some(view) = view else { return };
+        .filter(|pane| fallback || pane.channel == channel)
+        .max_by_key(|pane| (pane.channel == channel, pane.seen))
+        .copied()
+}
+
+// Runs `run` on the open chat's ChatPaneView and its Context. Call it at the top of the app thread, as from run_on_app.
+pub(crate) fn update_pane(app: *mut c_void, channel: u64, run: impl FnMut(*mut c_void, *mut c_void)) {
+    let Some(fields) = FIELDS.get() else { return };
+    let Some(Pane { view, .. }) = latest_pane(channel, false) else {
+        return;
+    };
     if channel != extensions::live_context().channel_id || open_channel::update_entity().is_none() {
         return;
     }
@@ -738,23 +687,28 @@ pub(crate) fn update_pane(app: *mut c_void, channel: u64, run: impl FnMut(*mut c
     open_channel::update(app, view, "discord_desktop_chat::chat::pane::ChatPaneView", run);
 }
 
+fn main_input() -> Option<(u64, [u64; 4])> {
+    let channel = super::chat_buttons::MAIN_CHANNEL.load(Ordering::Relaxed);
+    if channel == 0 {
+        return None;
+    }
+    latest_pane(channel, false).map(|pane| (channel, pane.handle))
+}
+
 fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String> {
     let text = args[0]
         .as_str()
         .filter(|text| text.len() <= TEXT_LIMIT)
         .ok_or("the text is not a string of at most 32 KiB")?;
     let edit = edit(text.to_owned());
-    let channel = extensions::live_context().channel_id;
-    let handle = {
-        let panes = PANES.lock().unwrap_or_else(|error| error.into_inner());
-        panes
-            .values()
-            .filter(|pane| pane.channel == channel)
-            .max_by_key(|pane| pane.seen)
-            .or_else(|| match edit {
-                Edit::Replace { .. } => None,
-                _ => panes.values().max_by_key(|pane| pane.seen),
-            })
+    let handle = if let Edit::Insert(_, Some(expected)) = &edit {
+        let Some((_, handle)) = main_input().filter(|(channel, _)| channel == expected) else {
+            return Ok(Value::Null);
+        };
+        handle
+    } else {
+        let channel = extensions::live_context().channel_id;
+        latest_pane(channel, !matches!(edit, Edit::Replace { .. }))
             .map(|pane| pane.handle)
             .ok_or("no chat input was drawn yet")?
     };
@@ -762,37 +716,86 @@ fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String
         WAITING.fetch_sub(1, Ordering::AcqRel);
         return Err("too many chat input edits are waiting".to_owned());
     }
-    let mut job = Job { edit, handle };
     let queued = notifications::run_on_app(move |app| {
         WAITING.fetch_sub(1, Ordering::AcqRel);
-        let (Some(fields), Some(update)) = (FIELDS.get(), open_channel::update_entity()) else {
+        let (Some(fields), Some(edits), Some(_)) = (FIELDS.get(), EDITS.get(), open_channel::update_entity()) else {
             return;
         };
         // SAFETY: run_on_app runs this on the main thread with the App.
         if unsafe { editor_state(fields, app as usize, handle[0]) }.is_null() {
             return crate::log("composer: the chat input closed before an edit ran");
         }
-        // SAFETY: the type-erased App::update_entity takes the app, the entity, its type name and a boxed closure's
-        // data and vtable. The handle is the pane's own and names a live RichTextState, and the closure only borrows
-        // the job.
-        unsafe {
-            let update: extern "C-unwind" fn(*mut c_void, *const [u64; 4], *const u8, usize, *mut Job, *const Vtable) =
-                std::mem::transmute(update);
-            update(
-                app,
-                &handle,
-                EDITOR_TYPE.as_ptr(),
-                EDITOR_TYPE.len(),
-                &mut job,
-                &IN_EDITOR,
-            );
-        }
+        open_channel::update(app, handle, EDITOR_TYPE, |state, cx| {
+            let state = state.cast::<u8>();
+            // SAFETY: The update leases RichTextState with its Context. Paste as Plain Text uses these ranges and flags.
+            unsafe {
+                let (text, start, end) = match &edit {
+                    Edit::Set(text) => (text, 0, usize::MAX),
+                    Edit::Replace {
+                        channel,
+                        draft,
+                        start,
+                        end,
+                        text,
+                    } => {
+                        if extensions::live_context().channel_id != *channel {
+                            return;
+                        }
+                        let [ptr, len] = (state.add(fields.text) as *const [usize; 2]).read_unaligned();
+                        if ptr == 0
+                            || len != draft.len()
+                            || std::slice::from_raw_parts(ptr as *const u8, len) != draft.as_bytes()
+                        {
+                            return;
+                        }
+                        (text, *start, *end)
+                    }
+                    Edit::Insert(text, channel) => {
+                        if channel.is_some_and(|id| main_input() != Some((id, handle))) {
+                            return;
+                        }
+                        let range = match state.add(edits.marked_tag).read() {
+                            0 => edits.selection,
+                            _ => edits.marked,
+                        };
+                        let [start, end] = (state.add(range) as *const [usize; 2]).read_unaligned();
+                        (text, start, end)
+                    }
+                };
+                let replace: Replace = std::mem::transmute(edits.replace);
+                replace(state, start, end, text.as_ptr(), text.len(), 0, 1, cx.cast());
+            }
+        });
     });
     if !queued {
         WAITING.fetch_sub(1, Ordering::AcqRel);
         return Err("nothing runs on the main thread yet".to_owned());
     }
     Ok(Value::Null)
+}
+
+fn editor_update(image: &Image, editor: usize, update: usize) -> bool {
+    use flow::Value;
+
+    if crate::utils::arguments::forwards(image, update, 6).is_err() {
+        return false;
+    }
+    functions_referencing(image, EDITOR_TYPE.as_bytes()).into_iter().any(|start| {
+        let Some((_, end)) = image.function_bounds(start) else { return false };
+        flow::walk(image, start, end, |ins, state| {
+            if matches!(ins.op, Op::Call(Target::Direct(at)) if at == update)
+                && matches!(state.argument(1), Value::Offset { from: Holder::Argument(_), offset } if offset == editor as i64)
+                && let Value::Address(name) = state.argument(2)
+                && image.read(name, EDITOR_TYPE.len()) == Some(EDITOR_TYPE.as_bytes())
+                && state.argument(3) == Value::Constant(EDITOR_TYPE.len() as u64)
+                && matches!(state.argument(4), Value::Stack(_))
+                && matches!(state.argument(5), Value::Address(_))
+            {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }).is_some()
+    })
 }
 
 pub fn install(image: &Image) -> String {
@@ -812,27 +815,38 @@ pub fn install(image: &Image) -> String {
             })
             .collect())
     });
-    if image.arm64 {
+    let fields = if image.arm64 {
         let Some(fields) = FIELDS.get() else {
             return "composer: saved drafts only, chat input unavailable".to_owned();
         };
-        return match locate_edits(image, fields.text) {
-            Ok(edits) if edits.paste_plain => {
-                EDITS.get_or_init(|| edits);
-                "composer: live and saved drafts, plain link paste".to_owned()
-            }
-            Ok(_) => "composer: live and saved drafts, paste does not call replace".to_owned(),
-            Err(error) => format!("composer: live and saved drafts, {error}"),
-        };
-    }
-    let fields = match locate(image) {
-        Ok(fields) => FIELDS.get_or_init(|| fields),
-        Err(error) => return format!("composer: drafts only from drafts.json, {error}"),
+        fields
+    } else {
+        match locate(image) {
+            Ok(fields) => FIELDS.get_or_init(|| fields),
+            Err(error) => return format!("composer: drafts only from drafts.json, {error}"),
+        }
     };
     let edits = match (locate_edits(image, fields.text), open_channel::update_entity()) {
-        (Ok(edits), Some(_)) => {
+        (Ok(edits), _) if image.arm64 && !edits.paste_plain => "paste does not call replace".to_owned(),
+        (Ok(_), None) if !image.arm64 => "no edits, update_entity was not found".to_owned(),
+        (Ok(edits), update) => {
             let edits = EDITS.get_or_init(|| edits);
-            natives::register("insertText", |args| edit(args, Edit::Insert));
+            let Some(update) = update else {
+                return "composer: live and saved drafts, update_entity unavailable".to_owned();
+            };
+            if image.arm64 && !editor_update(image, fields.editor, update) {
+                return "composer: live and saved drafts, editor update not found".to_owned();
+            }
+            natives::register("getComposerChannelId", |_| {
+                Ok(json!(main_input().map(|(id, _)| id.to_string())))
+            });
+            natives::register("insertText", |args| {
+                let channel = args
+                    .get(1)
+                    .map(|id| id.as_str().and_then(|s| s.parse().ok()).ok_or("invalid channel id"))
+                    .transpose()?;
+                edit(args, |text| Edit::Insert(text, channel))
+            });
             natives::register("setDraft", |args| edit(args, Edit::Set));
             natives::register("replaceLastInDraft", |args| {
                 let channel = args[1]
@@ -863,7 +877,6 @@ pub fn install(image: &Image) -> String {
             });
             format!("edits through {:#x}", edits.replace - image.base)
         }
-        (Ok(_), None) => "no edits, update_entity was not found".to_owned(),
         (Err(error), _) => format!("no edits, {error}"),
     };
     format!(
@@ -938,6 +951,38 @@ mod tests {
     }
 
     #[test]
+    fn a_targeted_insert_never_falls_back_to_a_different_pane() {
+        use super::{Edit, PANES, Pane, edit, main_input};
+        use crate::plugin_api::chat_buttons::MAIN_CHANNEL;
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let old = MAIN_CHANNEL.swap(12, Ordering::Relaxed);
+        let pane = Pane {
+            view: [1; 4],
+            channel: 12,
+            handle: [2; 4],
+            selection: [0; 2],
+            seen: Instant::now(),
+        };
+        let previous = PANES.lock().unwrap().insert(2, pane);
+        assert_eq!(main_input(), Some((12, [2; 4])));
+        MAIN_CHANNEL.store(13, Ordering::Relaxed);
+        assert!(main_input().is_none());
+        assert_eq!(
+            edit(&json!(["test"]), |text| Edit::Insert(text, Some(12))),
+            Ok(serde_json::Value::Null)
+        );
+        let mut panes = PANES.lock().unwrap();
+        panes.remove(&2);
+        if let Some(previous) = previous {
+            panes.insert(2, previous);
+        }
+        MAIN_CHANNEL.store(old, Ordering::Relaxed);
+    }
+
+    #[test]
     fn selection_uses_javascript_string_lengths() {
         let text = "a🦀é";
         assert_eq!(super::selection_length(text, [1, 5]), 2);
@@ -963,6 +1008,9 @@ mod tests {
             assert!(edits.paste_plain, "{variable}: paste does not call replace");
             if image.arm64 {
                 assert!(super::locate_edits(&image, fields.text + 8).is_err());
+                let update = super::open_channel::locate_update(&image).unwrap();
+                assert!(super::editor_update(&image, fields.editor, update));
+                assert!(!super::editor_update(&image, fields.editor + 8, update));
             }
             pins.address("editor_replace", edits.replace);
             pins.pin("editor_marked_tag_offset", Offset(edits.marked_tag));

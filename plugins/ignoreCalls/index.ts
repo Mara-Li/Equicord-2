@@ -14,7 +14,9 @@ const settings = definePluginSettings({
 });
 
 type Call = { channel_id: string; message_id?: string; region?: string; ringing?: string[]; ongoing_rings?: string[]; };
-const rings = new Map<string, { call: Call; update: Call; dismissed: boolean; }>();
+type Ring = { call: Call; update: Call; dismissed: boolean; remove?: () => void; };
+const rings = new Map<string, Ring>();
+let generation = 0;
 const temporary = new Set<string>();
 let self: string | undefined;
 
@@ -41,14 +43,22 @@ function isChannelIgnored(channelId: string): boolean {
     return dmRecipients(ChannelStore.getChannel(channelId)).some(id => temporary.has(id) || perm.has(id));
 }
 
+function clearRing(id: string) {
+    rings.get(id)?.remove?.();
+    rings.delete(id);
+}
+
 function intercept(data: Call, create: boolean) {
     const selfId = self || (UserStore.getCurrentUser()?.id ? String(UserStore.getCurrentUser()?.id) : undefined);
     const id = data?.channel_id ? String(data.channel_id) : "";
     if (!selfId || !id) return;
 
-    const previous = create ? undefined : rings.get(id);
-    const sameCall = previous && (!data.message_id || previous.call.message_id === data.message_id);
-    const call = sameCall ? {
+    let previous = rings.get(id);
+    if (previous && (create || (data.message_id && data.message_id !== previous.call.message_id))) {
+        clearRing(id);
+        previous = undefined;
+    }
+    const call = previous ? {
         message_id: previous.call.message_id,
         region: previous.call.region,
         ringing: previous.call.ringing,
@@ -58,7 +68,7 @@ function intercept(data: Call, create: boolean) {
     const inRinging = Array.isArray(call.ringing) && call.ringing.includes(selfId);
     const inOngoing = Array.isArray(call.ongoing_rings) && call.ongoing_rings.includes(selfId);
     if (!inRinging && !inOngoing) {
-        rings.delete(id);
+        clearRing(id);
         return;
     }
 
@@ -67,9 +77,19 @@ function intercept(data: Call, create: boolean) {
         ...(Array.isArray(call.ringing) ? { ringing: call.ringing.filter(uid => uid !== selfId) } : {}),
         ...(Array.isArray(call.ongoing_rings) ? { ongoing_rings: call.ongoing_rings.filter(uid => uid !== selfId) } : {}),
     };
-    const dismissed = !!(sameCall && previous.dismissed) || isChannelIgnored(id);
-    rings.set(id, { call, update, dismissed });
-    if (dismissed) return update;
+    const dismissed = previous?.dismissed || isChannelIgnored(id);
+    const current: Ring = { call, update, dismissed };
+    rings.set(id, current);
+    if (dismissed) {
+        previous?.remove?.();
+        return update;
+    }
+    current.remove = previous?.remove ?? equicord.ui.incomingCall.add(`ignore-${++generation}`, {
+        channelId: id,
+        messageId: call.message_id,
+        node: { type: "button", id: "ignore", label: "", icon: "icons/EyeSlash.svg", tooltip: "Ignore", action: "ignore" },
+        onAction: () => dismiss(id, call.message_id),
+    });
 }
 
 function dismiss(id: string, messageId: string | undefined) {
@@ -77,6 +97,8 @@ function dismiss(id: string, messageId: string | undefined) {
     if (!current || current.dismissed || current.update.message_id !== messageId) return;
     dispatchGatewayEvent("CALL_UPDATE", current.update);
     current.dismissed = true;
+    current.remove?.();
+    current.remove = undefined;
 }
 
 function dmChannelOrUser(event: Pick<Equicord.UiClickEvent, "target" | "channelId" | "userId">, navId?: "user-context" | "gdm-context"): string | undefined {
@@ -167,17 +189,17 @@ definePlugin({
 
     stop() {
         temporary.clear();
-        rings.clear();
+        for (const id of rings.keys()) clearRing(id);
         self = undefined;
     },
 
     gateway: {
         READY(data: { user?: { id?: string; }; }) {
-            rings.clear();
+            for (const id of rings.keys()) clearRing(id);
             if (data?.user?.id) self = String(data.user.id);
         },
         CALL_DELETE({ channel_id }) {
-            rings.delete(channel_id);
+            clearRing(channel_id);
         },
     },
 

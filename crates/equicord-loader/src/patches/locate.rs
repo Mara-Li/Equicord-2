@@ -4,8 +4,18 @@ use std::ops::ControlFlow;
 use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind};
 
 use crate::utils::flow::{self, Holder, Value};
-use crate::utils::image::{Arm64Jumps, Arm64Rule, Callees, Follow, Image, Own};
+use crate::utils::image::{Arm64Jumps, Arm64Rule, Callees, Follow, Image, Own, Slots};
 use crate::utils::ops::{self, Op, Target};
+
+pub(crate) fn forwards_to(image: &Image, target: usize, expected: usize) -> bool {
+    std::iter::successors(Some(target), |&at| match ops::code(image, at, at + 16).first()?.op {
+        Op::Jump(Target::Direct(next)) => Some(next),
+        Op::Jump(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+        _ => None,
+    })
+    .take(3)
+    .any(|at| at == expected)
+}
 
 pub(super) const BL_CALLS: Callees = Callees {
     arm64: Arm64Rule {

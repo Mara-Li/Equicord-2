@@ -163,7 +163,7 @@ extern "C-unwind" fn icons_detour(out: *mut u8, row: *mut u8, args: *const u8) -
         }
     });
     for (index, button) in buttons.iter().enumerate() {
-        strip = g.child(strip, row_item(&g, index, button));
+        strip = g.child(strip, row_item(&g, user, index, button));
     }
     let target = if right {
         icons(out, row, args);

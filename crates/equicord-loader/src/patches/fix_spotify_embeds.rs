@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ops::ControlFlow;
 use std::panic::catch_unwind;
@@ -11,6 +12,9 @@ use crate::utils::hook::Hook;
 use crate::utils::image::Image;
 use crate::utils::ops::{Op, Target};
 
+const NAVIGATION_COMPLETED_EVENT_ARGS2: [u8; 16] = [
+    0x38, 0xb7, 0xf8, 0xfd, 0x1e, 0xee, 0xb2, 0x4d, 0xa3, 0x29, 0x8d, 0x7d, 0x7b, 0x74, 0xd7, 0x92,
+];
 const ADD_SCRIPT_SLOT_BYTES: usize = 27 * 8;
 const EXEC_SCRIPT_SLOT_BYTES: usize = 29 * 8;
 
@@ -92,6 +96,23 @@ pub fn locate_fix_spotify_embeds(image: &Image) -> Result<FixSpotifyEmbedsTarget
         ));
     };
 
+    let (start, end) = image
+        .function_bounds(navigation_completed)
+        .ok_or("missing navigation callback bounds")?;
+    let args = flow::walk(image, start, end, |insn, state| {
+        if matches!(insn.op, Op::Call(_))
+            && let Value::Address(iid) = state.argument(1)
+            && image.read(iid, 16) == Some(&NAVIGATION_COMPLETED_EVENT_ARGS2)
+            && matches!(state.argument(2), Value::Stack(_))
+        {
+            return ControlFlow::Break(state.argument(0));
+        }
+        ControlFlow::Continue(())
+    });
+    if args != Some(Value::Argument(2)) {
+        return Err("webview navigation event arguments not found".into());
+    }
+
     let add_script_slot = com_vtable_slot_in_callee(image, add_document_script, ADD_SCRIPT_SLOT_BYTES)
         .ok_or("ICoreWebView2::AddScriptToExecuteOnDocumentCreated vtable slot not verified")?;
     let execute_script_slot = com_vtable_slot_in_callee(image, evaluate, EXEC_SCRIPT_SLOT_BYTES)
@@ -106,21 +127,10 @@ pub fn locate_fix_spotify_embeds(image: &Image) -> Result<FixSpotifyEmbedsTarget
 }
 
 fn spotify_volume_script(volume_percent: f64) -> Vec<u16> {
-    let volume = (volume_percent.clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
-    let js = format!(
-        concat!(
-            "(()=>{{",
-            "if(!location.href.startsWith(\"https://open.spotify.com/embed/\"))return;",
-            "globalThis._eqSpotifyVolume={volume:.4};",
-            "if(globalThis._eqSpotifyPatched)return;",
-            "globalThis._eqSpotifyPatched=true;",
-            "const play=Audio.prototype.play;",
-            "Audio.prototype.play=function(){{this.volume=globalThis._eqSpotifyVolume;return play.apply(this,arguments);}};",
-            "}})();"
-        ),
-        volume = volume
-    );
-    js.encode_utf16().chain(std::iter::once(0)).collect()
+    super::better_youtube_embeds::spotify_script(volume_percent)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn configured_volume_script() -> Option<Vec<u16>> {
@@ -138,9 +148,9 @@ fn configured_volume_script() -> Option<Vec<u16>> {
 }
 
 /// Calls a 3-argument `ICoreWebView2` COM method `(this, pcwstr, handler_opt)` by verified vtable byte offset.
-unsafe fn invoke_webview_script_method(com_ptr: *mut c_void, slot_bytes: usize, script: &[u16]) {
+unsafe fn invoke_webview_script_method(com_ptr: *mut c_void, slot_bytes: usize, script: &[u16]) -> bool {
     if com_ptr.is_null() || slot_bytes == 0 || !slot_bytes.is_multiple_of(size_of::<usize>()) {
-        return;
+        return false;
     }
     type WebViewScriptMethod = unsafe extern "system" fn(*mut c_void, *const u16, *mut c_void) -> i32;
     // SAFETY: `com_ptr` is a live `ICoreWebView2*` on the WebView2 UI thread, and `slot_bytes` was
@@ -148,14 +158,14 @@ unsafe fn invoke_webview_script_method(com_ptr: *mut c_void, slot_bytes: usize, 
     unsafe {
         let vtable = *(com_ptr as *const *const usize);
         if vtable.is_null() {
-            return;
+            return false;
         }
         let method_addr = *vtable.add(slot_bytes / size_of::<usize>());
         if method_addr == 0 {
-            return;
+            return false;
         }
         let method: WebViewScriptMethod = std::mem::transmute(method_addr);
-        let _ = method(com_ptr, script.as_ptr(), std::ptr::null_mut());
+        method(com_ptr, script.as_ptr(), std::ptr::null_mut()) >= 0
     }
 }
 
@@ -172,11 +182,71 @@ extern "C-unwind" fn add_document_script_detour(utf16_ptr: usize, utf16_cap: usi
     };
     let slot = ADD_SCRIPT_SLOT.load(Ordering::Relaxed);
     // SAFETY: `webview_ref` is `&ICoreWebView2` still live on the WebView2 UI thread.
-    let com_ptr = unsafe { *webview_ref };
-    unsafe { invoke_webview_script_method(com_ptr, slot, &script) };
+    unsafe { invoke_webview_script_method(*webview_ref, slot, &script) };
 }
 
-extern "C" fn on_navigation_completed(sender: *mut c_void) {
+#[repr(C)]
+struct Guid(u32, u16, u16, [u8; 8]);
+
+const WEBVIEW2: Guid = Guid(
+    0x76eceacb,
+    0x0462,
+    0x4d94,
+    [0xac, 0x83, 0x42, 0x3a, 0x67, 0x93, 0x77, 0x5e],
+);
+
+struct WebView(*mut c_void);
+
+impl Drop for WebView {
+    fn drop(&mut self) {
+        // SAFETY: QueryInterface gave us one reference on this thread. IUnknown::Release is slot 2.
+        unsafe {
+            let release: extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*(*self.0.cast::<*const usize>()).add(2));
+            release(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static VIEWS: RefCell<Vec<WebView>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe fn update_views(sender: *mut c_void, slot: usize, script: Option<&[u16]>) {
+    VIEWS.with(|views| {
+        let Ok(mut views) = views.try_borrow_mut() else { return };
+        let Some(script) = script else {
+            views.clear();
+            return;
+        };
+        if sender.is_null() {
+            // SAFETY: each view owns an ICoreWebView2 reference on its UI thread.
+            views.retain(|view| unsafe { invoke_webview_script_method(view.0, slot, script) });
+            return;
+        }
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: the verified navigation sender implements IUnknown. Slot 0 is QueryInterface.
+        let result = unsafe {
+            let query: extern "system" fn(*mut c_void, &Guid, &mut *mut c_void) -> i32 =
+                std::mem::transmute(**sender.cast::<*const usize>());
+            query(sender, &WEBVIEW2, &mut ptr)
+        };
+        if result < 0 || ptr.is_null() {
+            return;
+        }
+        let view = WebView(ptr);
+        views.retain(|old| old.0 != ptr);
+        // SAFETY: the returned interface is ICoreWebView2 on its UI thread.
+        if unsafe { invoke_webview_script_method(ptr, slot, script) } {
+            if views.len() == 32 {
+                views.remove(0);
+            }
+            views.push(view);
+        }
+    });
+}
+
+extern "C" fn on_navigation_completed(_handler: usize, sender: *mut c_void) {
     if sender.is_null() {
         return;
     }
@@ -185,19 +255,17 @@ extern "C" fn on_navigation_completed(sender: *mut c_void) {
     };
     let slot = EXEC_SCRIPT_SLOT.load(Ordering::Relaxed);
     // SAFETY: `sender` is the live `ICoreWebView2*` argument before Phoenix consumes it.
-    unsafe { invoke_webview_script_method(sender, slot, &script) };
+    unsafe { update_views(sender, slot, Some(&script)) };
 }
 
 #[unsafe(naked)]
 unsafe extern "C" fn navigation_completed_entry() {
-    // ASM: save all 3 Win64 arguments, run our helper on `r8` (ICoreWebView2*), restore, and tail-jump
-    // to preserve `navigation_completed`'s exact return convention.
+    // ASM: Invoke takes (handler, sender, args). Preserve all three and the original return convention.
     core::arch::naked_asm!(
         "sub rsp, 0x48",
         "mov [rsp + 0x20], rcx",
         "mov [rsp + 0x28], rdx",
         "mov [rsp + 0x30], r8",
-        "mov rcx, r8",
         "call {hook}",
         "mov rcx, [rsp + 0x20]",
         "mov rdx, [rsp + 0x28]",
@@ -232,11 +300,27 @@ pub fn install(image: &Image) -> String {
             ),
         ])
     } {
-        Ok(()) => format!(
-            "FixSpotifyEmbeds: hooked add_document_script at {:#x} and navigation_completed at {:#x}",
-            targets.add_document_script - image.base,
-            targets.navigation_completed - image.base,
-        ),
+        Ok(()) => {
+            settings_model::on_change(|key| {
+                if !matches!(
+                    key,
+                    "plugins.FixSpotifyEmbeds.volume" | "plugins.FixSpotifyEmbeds.enabled"
+                ) {
+                    return;
+                }
+                crate::plugin_api::notifications::run_on_app(|_| {
+                    let slot = EXEC_SCRIPT_SLOT.load(Ordering::Relaxed);
+                    let script = configured_volume_script();
+                    // SAFETY: no sender is borrowed. Only views owned by this thread are updated.
+                    unsafe { update_views(std::ptr::null_mut(), slot, script.as_deref()) };
+                });
+            });
+            format!(
+                "FixSpotifyEmbeds: hooked add_document_script at {:#x} and navigation_completed at {:#x}",
+                targets.add_document_script - image.base,
+                targets.navigation_completed - image.base,
+            )
+        }
         Err((idx, err)) => format!("FixSpotifyEmbeds: hook {idx} failed: {err}"),
     }
 }
@@ -249,14 +333,14 @@ mod tests {
     fn volume_script_clamps_and_targets_spotify_embeds() {
         let low = String::from_utf16_lossy(spotify_volume_script(-5.0).split_last().unwrap().1);
         assert!(low.contains("https://open.spotify.com/embed/"));
-        assert!(low.contains("_eqSpotifyVolume=0.0000"));
+        assert!(low.ends_with("(0.0000);"));
 
         let mid = String::from_utf16_lossy(spotify_volume_script(10.0).split_last().unwrap().1);
-        assert!(mid.contains("_eqSpotifyVolume=0.1000"));
+        assert!(mid.ends_with("(0.1000);"));
         assert!(mid.contains("Audio.prototype.play"));
 
         let high = String::from_utf16_lossy(spotify_volume_script(250.0).split_last().unwrap().1);
-        assert!(high.contains("_eqSpotifyVolume=1.0000"));
+        assert!(high.ends_with("(1.0000);"));
     }
 
     #[test]
@@ -269,6 +353,13 @@ mod tests {
             ctx.eval::<(), _>(
                 r#"
                 const location = { href: "https://open.spotify.com/track/test" };
+                let receive, sent;
+                const parent = {};
+                const addEventListener = (type, handler) => { if (type === "message") receive = handler; };
+                const document = { querySelectorAll(selector) {
+                    if (selector !== 'iframe[src^="https://open.spotify.com/embed/"]') throw Error(selector);
+                    return [{ contentWindow: { postMessage(data, origin) { sent = { data, origin }; } } }];
+                }};
                 class HTMLMediaElement {
                     volume = 1;
                     play(value) { return this.volume * value; }
@@ -290,8 +381,87 @@ mod tests {
             ctx.eval::<(), _>(script(75.0)).unwrap();
             assert!(ctx.eval::<bool, _>("wrapped === Audio.prototype.play").unwrap());
             assert_eq!(ctx.eval::<f64, _>("audio.play(2)").unwrap(), 1.5);
+            ctx.eval::<(), _>("location.href = 'data:text/html,wrapper'; globalThis.top = globalThis;")
+                .unwrap();
+            ctx.eval::<(), _>(script(15.0)).unwrap();
+            assert_eq!(
+                ctx.eval::<String, _>("sent?.origin ?? ''").unwrap(),
+                "https://open.spotify.com"
+            );
+            ctx.eval::<(), _>(
+                "receive({source:{}, data:sent.data}); receive({source:parent, data:{equicordSpotifyVolume:2}});",
+            )
+            .unwrap();
+            assert_eq!(ctx.eval::<f64, _>("audio.play(2)").unwrap(), 1.5);
+            ctx.eval::<(), _>("receive({source:parent, data:sent.data})").unwrap();
+            assert_eq!(ctx.eval::<f64, _>("audio.volume").unwrap(), 0.75);
+            assert_eq!(ctx.eval::<f64, _>("audio.play(2)").unwrap(), 0.3);
             assert_eq!(ctx.eval::<f64, _>("video.play(2)").unwrap(), 2.0);
         });
+    }
+
+    #[test]
+    fn slider_updates_open_webviews_once_and_drops_closed_views() {
+        #[repr(C)]
+        struct View {
+            methods: *const usize,
+            refs: std::cell::Cell<u32>,
+            scripts: RefCell<Vec<u16>>,
+            closed: std::cell::Cell<bool>,
+        }
+        extern "system" fn query(view: &View, _: &Guid, out: &mut *mut c_void) -> i32 {
+            view.refs.set(view.refs.get() + 1);
+            *out = std::ptr::from_ref(view).cast_mut().cast();
+            0
+        }
+        extern "system" fn release(view: &View) -> u32 {
+            view.refs.set(view.refs.get() - 1);
+            view.refs.get()
+        }
+        extern "system" fn execute(view: &View, script: &u16, _: *mut c_void) -> i32 {
+            if view.closed.get() {
+                return -1;
+            }
+            view.scripts.borrow_mut().push(*script);
+            0
+        }
+        let mut methods = [0usize; 30];
+        methods[0] = query as *const () as usize;
+        methods[2] = release as *const () as usize;
+        methods[29] = execute as *const () as usize;
+        let views = [(); 2].map(|_| View {
+            methods: methods.as_ptr(),
+            refs: 0.into(),
+            scripts: RefCell::default(),
+            closed: false.into(),
+        });
+        let navigate = |view: &View| {
+            // SAFETY: the mock uses the three COM slots above and outlives the final clear.
+            unsafe {
+                update_views(
+                    std::ptr::from_ref(view).cast_mut().cast(),
+                    EXEC_SCRIPT_SLOT_BYTES,
+                    Some(&[10, 0]),
+                )
+            };
+        };
+        let change = |script: Option<&[u16]>| {
+            // SAFETY: a null sender only updates the same thread's retained mocks.
+            unsafe { update_views(std::ptr::null_mut(), EXEC_SCRIPT_SLOT_BYTES, script) };
+        };
+        navigate(&views[0]);
+        navigate(&views[0]);
+        navigate(&views[1]);
+        let retained = views.each_ref().map(|view| view.refs.get());
+        views[1].closed.set(true);
+        change(Some(&[20, 0]));
+        let after = views.each_ref().map(|view| view.refs.get());
+        change(None);
+        assert_eq!(retained, [1, 1]);
+        assert_eq!(after, [1, 0]);
+        assert_eq!(views.each_ref().map(|view| view.refs.get()), [0, 0]);
+        assert_eq!(views[0].scripts.borrow().as_slice(), [10, 10, 20]);
+        assert_eq!(views[1].scripts.borrow().as_slice(), [10]);
     }
 
     #[test]

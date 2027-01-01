@@ -14,6 +14,8 @@ pub enum Placement {
     #[default]
     HeaderBar,
     ChannelToolbar,
+    FriendsToolbar,
+    DmHeader,
 }
 
 #[derive(Clone, Copy)]

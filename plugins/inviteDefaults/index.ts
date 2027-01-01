@@ -1,5 +1,6 @@
 import { definePluginSettings } from "@api/Settings";
 import { EquicordDevs } from "@utils/constants";
+import { inviteDefaults } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -43,7 +44,7 @@ definePlugin({
     tags: ["Servers"],
     settings,
 
-    onBeforeRestRequest(req) {
+    onBeforeRestRequest: inviteDefaults?.() ? undefined : req => {
         if (req.method !== "POST" || !/^\/channels\/\d+\/invites(?:\?|$)/.test(req.url)) return;
         req.body ??= {};
         const body = req.body;

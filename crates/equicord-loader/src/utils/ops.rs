@@ -34,7 +34,6 @@ pub struct Mem {
 }
 
 impl Mem {
-    #[cfg(test)]
     pub fn at(base: Reg, offset: i64) -> Mem {
         Mem {
             base: Some(base),

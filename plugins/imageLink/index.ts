@@ -1,6 +1,7 @@
 import { updateMessage } from "@api/MessageUpdater";
 import { MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { createMessageDisplay } from "@utils/messageDisplay";
 import definePlugin from "@utils/types";
 
 const SIMPLE_EMBED_TYPES = new Set(["image", "gifv", "video"]);
@@ -40,6 +41,8 @@ function showLinks(message: Record<string, any>, partial: boolean) {
     return changed;
 }
 
+const display = createMessageDisplay();
+
 definePlugin({
     name: "ImageLink",
     description: "Never hide image links in messages, even if it's the only content",
@@ -47,7 +50,18 @@ definePlugin({
     isVencord: true,
     tags: ["Media", "Appearance"],
 
+    stop: display.restoreAll,
+
+    renderMessageAccessory({ message, channelId, messageId }) {
+        if (typeof message?.content === "string") {
+            const shown = keepImageLinkVisible({ ...message }, false);
+            display.set(channelId, messageId, message.content, shown?.content ?? message.content);
+        }
+        return null;
+    },
+
     gateway: {
+        ...display.gateway,
         "equicord:messages-loaded"({ channelId }: { channelId: string; }) {
             for (const message of MessageStore.getMessages(channelId, 256)) {
                 if (!showLinks(message, false)) continue;

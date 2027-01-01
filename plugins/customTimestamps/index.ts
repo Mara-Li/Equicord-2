@@ -127,14 +127,33 @@ function formatMomentRaw(d: Date, pattern: string): string {
     const ms = d.getMilliseconds();
     const ampm = h24 < 12 ? "AM" : "PM";
 
-    const tokenRe = /\[([^\]]*)\]|\\?(?:YYYY|YY|GGGG|GG|WW|Wo|W|gggg|gg|ww|wo|w|Qo|Q|MMMM|MMM|MM|Mo|M|dddd|ddd|dd|do|d|e|E|DDDD|DDDo|DDD|Do|DD|D|HH|H|hh|h|kk|k|mm|m|ss|s|S{1,9}|A|a|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|ZZ|Z|X|x)|\\./g;
+    const tokenRe = /\[([^\]]*)\]|\\?(?:Y{5,6}|YYYY|YY|Y|N{1,5}|yo|y{1,4}|GGGG|GG|WW|Wo|W|gggg|gg|ww|wo|w|Qo|Q|MMMM|MMM|MM|Mo|M|dddd|ddd|dd|do|d|e|E|DDDD|DDDo|DDD|Do|DD|D|[Hh]mm(?:ss)?|HH|H|hh|h|kk|k|mm|m|ss|s|S{1,9}|A|a|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|ZZ|Z|X|x)|\\./g;
     return pattern.replace(tokenRe, (tok, escaped: string | undefined) => {
         if (escaped !== undefined) return escaped;
         if (tok.startsWith("\\")) return tok.slice(1);
         if (tok.startsWith("S")) return String(ms).padStart(3, "0").padEnd(tok.length, "0").slice(0, tok.length);
         switch (tok) {
-            case "YYYY": return String(year);
-            case "YY": return String(year).slice(-2);
+            case "Y":
+            case "YYYY":
+            case "YYYYY":
+            case "YYYYYY": {
+                const sign = year < 0 ? "-" : tok.length === 6 || (tok === "Y" && year > 9999) ? "+" : "";
+                return sign + String(Math.abs(year)).padStart(Math.max(4, tok.length), "0");
+            }
+            case "YY": return (year < 0 ? "-" : "") + pad2(Math.abs(year) % 100);
+            case "N":
+            case "NN":
+            case "NNN":
+            case "NNNNN": return year > 0 ? "AD" : "BC";
+            case "NNNN": return year > 0 ? "Anno Domini" : "Before Christ";
+            case "yo":
+            case "y":
+            case "yy":
+            case "yyy":
+            case "yyyy": {
+                const eraYear = year > 0 ? year : 1 - year;
+                return tok === "yo" ? ordinal(eraYear) : String(eraYear).padStart(tok.length, "0");
+            }
             case "gggg":
             case "gg":
             case "wo":
@@ -177,6 +196,11 @@ function formatMomentRaw(d: Date, pattern: string): string {
             case "Do": return ordinal(day);
             case "DD": return pad2(day);
             case "D": return String(day);
+            case "Hmm":
+            case "Hmmss":
+            case "hmm":
+            case "hmmss":
+                return (tok[0] === "H" ? h24 : h12) + pad2(min) + (tok.endsWith("ss") ? pad2(sec) : "");
             case "HH": return pad2(h24);
             case "H": return String(h24);
             case "hh": return pad2(h12);
@@ -214,6 +238,8 @@ function formatCalendar(date: Date, fmts: TimestampFormats, now = new Date()): s
     const dayDiff = Math.round((startOfTarget - startOfToday) / 86_400_000);
     let template: string;
     if (dayDiff === 0) template = fmts.sameDayFormat || DEFAULT_FORMATS.sameDayFormat;
+    else if (dayDiff === 1) template = "[Tomorrow at] LT";
+    else if (dayDiff > 1 && dayDiff < 7) template = "dddd [at] LT";
     else if (dayDiff === -1) template = fmts.lastDayFormat || DEFAULT_FORMATS.lastDayFormat;
     else if (dayDiff < -1 && dayDiff >= -6) template = fmts.lastWeekFormat || DEFAULT_FORMATS.lastWeekFormat;
     else template = fmts.sameElseFormat || DEFAULT_FORMATS.sameElseFormat;

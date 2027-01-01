@@ -4547,73 +4547,21 @@ impl Gpui {
 
     // Shows the user's name as a tooltip and opens their profile on click.
     pub fn profile_button(&self, parent: impl FnOnce() -> Div, id: &'static str, text: &str, user: u64) -> Option<Div> {
-        let &(tooltip, position) = TOOLTIP.get()?;
-        let controls = CONTROLS.get().unwrap();
-        let builders = &controls.builders;
-        if tooltip + size_of::<SharedString>() > builders.button_size || position >= builders.button_size {
-            return None;
-        }
-        let mut button = Button([0; 0x400]);
-        let mut out = Div([0; 0x88]);
-        let label = SharedString::new("\u{2003}");
-        // SAFETY: prepared builders consume native button and div buffers. On a fresh
-        // button both tooltip fields are None, so writing them drops nothing. The tooltip
-        // text field is an owned Option<SharedString> the button drops, so it takes ours.
-        unsafe {
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                let new: extern "C" fn(*mut u8, *const u8, usize, &SharedString) = transmute(builders.button_new);
-                new(button.0.as_mut_ptr(), id.as_ptr(), id.len(), &label);
-            }
-            #[cfg(target_arch = "aarch64")]
-            arm64::call_sret(
-                builders.button_new,
-                button.0.as_mut_ptr(),
-                [
-                    id.as_ptr() as usize,
-                    id.len(),
-                    &label as *const SharedString as usize,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-            );
-            button
-                .0
-                .as_mut_ptr()
-                .add(tooltip)
-                .cast::<SharedString>()
-                .write_unaligned(SharedString::owned(text));
-            button.0[position] = 0;
-            button.0[builders.button_variant] = 3;
-            button.0[controls.button_scale] = 1;
-            let (action, callback) = profile_action(user);
-            self.callback(button.0.as_mut_ptr().add(builders.button_click), action, callback);
-            let mut parent = parent();
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(BASICS.get().unwrap().div_child_button);
-                child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), button.0.as_mut_ptr());
-            }
-            #[cfg(target_arch = "aarch64")]
-            arm64::call_sret(
-                BASICS.get().unwrap().div_child_button,
-                out.0.as_mut_ptr(),
-                [
-                    parent.0.as_mut_ptr() as usize,
-                    button.0.as_mut_ptr() as usize,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-            );
-        }
-        Some(out)
+        Self::tooltip_fields()?;
+        let (action, callback) = profile_action(user);
+        Some(self.any_button_with(
+            parent(),
+            id,
+            "\u{2003}",
+            3,
+            1,
+            false,
+            None,
+            false,
+            Some(text),
+            action,
+            callback,
+        ))
     }
 
     // Opens Phoenix's modal with content(name) as its body.
@@ -4710,7 +4658,7 @@ impl Gpui {
             false,
             icon,
             disabled,
-            false,
+            None,
             action,
             &ASK_CALLBACK,
         ))

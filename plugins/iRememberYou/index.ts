@@ -1,11 +1,10 @@
 import * as DataStore from "@api/DataStore";
-import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
-import { openUserProfile } from "@utils/native";
-import definePlugin, { OptionType } from "@utils/types";
+import { openUserProfile, showToast } from "@utils/native";
+import definePlugin from "@utils/types";
 
 interface RememberedUser {
     id: string;
@@ -85,39 +84,40 @@ function rememberGuild(guild: Record<string, any>, users?: Map<string, Record<st
     }
 }
 
-function formatSeen(ts?: number): string {
-    if (!ts) return "";
-    try {
-        return new Date(ts).toISOString().slice(0, 10);
-    } catch {
-        return "";
-    }
-}
-
 function userRow(key: string, u: RememberedUser, owner = false): Equicord.UiNode {
+    const date = new Date(u.extra?.updatedAt || NaN);
+    const seen = Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : "";
+    const name = u.username ?? u.tag;
     return {
         type: "row",
         align: "center",
         gap: 8,
         children: [
-            u.iconURL ? { type: "image", src: u.iconURL, size: 24, radius: 12 } : { type: "avatar", userId: u.id, name: u.username, size: 24 },
+            { type: "avatar", userId: u.id, name: u.username, src: u.iconURL, size: 24 },
             { type: "user_mention", userId: u.id, name: u.tag },
-            { type: "text", text: (owner ? "(owner) " : "") + formatSeen(u.extra?.updatedAt), color: "muted" },
+            { type: "text", text: (owner ? "(owner) " : "") + seen, color: "muted" },
             ...(openUserProfile ? [{
                 type: "button" as const, id: `profile-${key}-${u.id}`, label: "View Profile", size: "small" as const, action: `profile:${u.id}`,
             }] : []),
             {
-                type: "button", id: `copy-${key}-${u.id}`, label: u.id, tooltip: "Copy User ID",
+                type: "button", id: `copy-${key}-${u.id}`, label: u.id, tooltip: seen ? `${name}, updated ${seen}` : name,
                 variant: "secondary", size: "small", action: `copy:${u.id}`,
             },
         ],
     };
 }
 
-const settings = definePluginSettings({
-    rememberedUsers: {
-        type: OptionType.COMPONENT,
-        description: "Provides a list of users you have mentioned or replied to, or those who own the servers you belong to (owner*), or are members of your guild",
+definePlugin({
+    name: "IRememberYou",
+    description: "Keep a local list of people you mention or reply to, grouped by server.",
+    authors: [EquicordDevs.zoodogood, EquicordDevs.keircn, EquicordDevs.tt],
+    tags: ["Chat", "Servers"],
+
+    toolboxActions: {
+        "I Remember You": () => equicord.openSettingsTab(),
+    },
+
+    settingsTab: {
         render(): Equicord.UiNode {
             const list = Object.values(groups).map(group => ({ ...group, users: Object.values(group.users) }));
             const matches = filterQuery ? list.flatMap(group => group.users
@@ -156,22 +156,12 @@ const settings = definePluginSettings({
             } else if (action.startsWith("profile:")) {
                 openUserProfile?.(action.slice(8));
             } else if (action.startsWith("copy:")) {
-                const id = action.slice(5);
-                copyToClipboard?.(id);
+                if (copyToClipboard?.(action.slice(5))) showToast?.("User ID copied", "success");
             } else if (action.startsWith("copyGuild:")) {
-                const id = action.slice(10);
-                copyToClipboard?.(id);
+                if (copyToClipboard?.(action.slice(10))) showToast?.("Server ID copied", "success");
             }
         },
     },
-});
-
-definePlugin({
-    name: "IRememberYou",
-    description: "Keep a local list of people you mention or reply to, grouped by server.",
-    authors: [EquicordDevs.zoodogood, EquicordDevs.keircn, EquicordDevs.tt],
-    tags: ["Chat", "Servers"],
-    settings,
 
     async start() {
         const stored = await DataStore.get<Record<string, Group>>(STORAGE_KEY);
@@ -192,6 +182,7 @@ definePlugin({
         }
         for (const guild of GuildStore.getGuilds()) rememberGuild(guild);
         saveTimer = setInterval(flush, 180_000);
+        equicord.refreshSettingsTab();
     },
 
     stop() {

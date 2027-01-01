@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::transmute;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -284,7 +285,7 @@ fn member_item_id(index: usize) -> Option<&'static str> {
     IDS.get(index, || format!("equicord-member-{index}"))
 }
 
-fn row_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
+fn row_item(g: &Gpui, row_id: u64, index: usize, decoration: &Decoration) -> Div {
     let mut item = g.style(g.flex(g.div()), |style| {
         if decoration.activity_user.is_some() {
             style.px::<1>(style.layout.min_size, 0.0);
@@ -313,7 +314,33 @@ fn row_item(g: &Gpui, index: usize, decoration: &Decoration) -> Div {
         }
         None => {}
     }
-    if let Some(text) = &decoration.text {
+    if !decoration.inline.is_empty() {
+        let mut line = g.style(g.flex(g.div()), |style| {
+            style.put(style.layout.align_items, 4u8);
+            style.px::<1>(style.layout.min_size, 0.0);
+            style.put(style.layout.overflow, [2u8; 2]);
+        });
+        for (position, part) in decoration.inline.iter().enumerate() {
+            let child = if let Some((asset, _)) = part
+                .emoji
+                .as_deref()
+                .and_then(crate::plugin_api::notifications::loaded_image)
+            {
+                if asset.ends_with(".gif") {
+                    let mut hasher = DefaultHasher::new();
+                    (row_id, index, position, asset).hash(&mut hasher);
+                    g.animated_cover_image(asset, 14.0, 0.0, hasher.finish())
+                } else {
+                    g.raster_image(asset, 14.0, 0.0)
+                }
+            } else {
+                let weight = if part.bold { 600.0 } else { FONT_WEIGHT };
+                g.text(&part.text, FONT_SIZE, weight, decoration.color)
+            };
+            line = g.child(line, child);
+        }
+        item = g.child(item, line);
+    } else if let Some(text) = &decoration.text {
         let text = g.text_shared(SharedString::owned(text), FONT_SIZE, FONT_WEIGHT, decoration.color);
         let text = if decoration.activity_user.is_some() {
             g.style(text, |style| {
@@ -366,7 +393,7 @@ extern "C" fn eq_dm_name_post(out: *mut [u64; 4], channel: u64, app: *mut c_void
         let mut line = g.push_any(line, unsafe { out.read() });
         for (index, decoration) in decorations.iter().enumerate() {
             if !decoration.below_name {
-                line = g.child(line, row_item(&g, index, decoration));
+                line = g.child(line, row_item(&g, channel, index, decoration));
             }
         }
         if decorations.iter().any(|item| item.below_name) {
@@ -377,7 +404,7 @@ extern "C" fn eq_dm_name_post(out: *mut [u64; 4], channel: u64, app: *mut c_void
             line = g.child(column, line);
             for (index, decoration) in decorations.iter().enumerate() {
                 if decoration.below_name {
-                    line = g.child(line, row_item(&g, index, decoration));
+                    line = g.child(line, row_item(&g, channel, index, decoration));
                 }
             }
         }

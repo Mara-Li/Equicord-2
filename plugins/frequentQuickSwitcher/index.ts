@@ -1,5 +1,6 @@
 import { addKeyListener, KeyboardEvent, removeKeyListener } from "@api/Keyboard";
 import { isPluginEnabled } from "@api/PluginManager";
+import { listServerListElements } from "@api/ServerList";
 import { ChannelStore, FrecencyStore, GuildStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
@@ -37,10 +38,13 @@ function formatChannelLabel(channel: Record<string, any>): { title: string; subt
 }
 
 function getFrequentChannels(synced: Equicord.FrecencySettings | undefined) {
+    const hidden = new Set(listServerListElements()
+        .filter(entry => entry.meta.position === "guild" && entry.meta.hideGuild && !entry.hidden)
+        .map(entry => entry.target));
     const out: { id: string; name: string; title: string; subtitle: string; uses: number; }[] = [];
     for (const [id, item] of Object.entries(synced?.guildAndChannelFrecency?.guildAndChannels ?? {})) {
         const ch = ChannelStore.getChannel(id);
-        if (!ch) continue;
+        if (!ch || ch.guild_id && hidden.has(String(ch.guild_id))) continue;
         out.push({ id, name: ch.name ?? "", uses: item.totalUses, ...formatChannelLabel(ch) });
     }
     return out.sort((a, b) => b.uses - a.uses);

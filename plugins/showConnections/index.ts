@@ -1,3 +1,4 @@
+import { isPluginEnabled } from "@api/PluginManager";
 import { refreshProfileSection } from "@api/ProfileSections";
 import { definePluginSettings } from "@api/Settings";
 import { copyToClipboard } from "@utils/clipboard";
@@ -61,19 +62,25 @@ function getPlatformUrl(account: Record<string, any>): string | null {
         case "spotify": return id ? `https://open.spotify.com/user/${id}` : null;
         case "tiktok": return name ? `https://www.tiktok.com/@${name}` : null;
         case "bluesky": return name ? `https://bsky.app/profile/${name}` : null;
+        case "letterboxd": return name ? `https://letterboxd.com/${name}` : null;
         case "instagram": return name ? `https://www.instagram.com/${name}` : null;
         case "facebook": return id ? `https://www.facebook.com/${id}` : null;
         case "ebay": return name ? `https://www.ebay.com/usr/${name}` : null;
         case "soundcloud": return name ? `https://soundcloud.com/${name}` : null;
         case "roblox": return id ? `https://www.roblox.com/users/${id}/profile` : null;
-        case "xbox": return name ? `https://www.xbox.com/en-US/play/user/${name}` : null;
+        case "xbox": {
+            if (!name) return null;
+            const locale = isPluginEnabled("EquiTweaks") ? "" : "/en-US";
+            return `https://www.xbox.com${locale}/play/user/${name}`;
+        }
+        case "epicgames": return id && isPluginEnabled("EquiTweaks") ? `https://store.epicgames.com/u/${id}` : null;
         case "domain": return /^[\w.-]+$/.test(account.name) ? `https://${account.name}` : null;
         default: return null;
     }
 }
 
 function platformIcon(type: string, light?: boolean) {
-    const art = PlatformArt[type]?.map(name => `platforms/img_${name}.svg`);
+    const art = PlatformArt[type === "x" ? "twitter" : type]?.map(name => `platforms/img_${name}.svg`);
     const image = type === "soundcloud" ? "equicord/songlink/soundcloud.png" : light && art?.[1] || art?.[0];
     return { label: type, image, imageLight: light === undefined ? art?.[1] : undefined, imageSize: settings.store.iconSize };
 }
@@ -133,7 +140,7 @@ definePlugin({
                 children.push({
                     type: "button", id: "connection-" + children.length,
                     ...platformIcon(account.type, light),
-                    tooltip: account.name + (account.verified ? " ✓" : ""),
+                    tooltip: account.name + (account.verified ? " ✓" : "") + (url ? " 🔗" : " 📋"),
                     action: url ?? "copy:" + account.name,
                     variant: "secondary",
                 });

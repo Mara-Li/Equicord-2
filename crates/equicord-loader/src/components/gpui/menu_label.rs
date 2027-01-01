@@ -12,19 +12,18 @@ static COLORS: Mutex<BTreeMap<usize, [f32; 4]>> = Mutex::new(BTreeMap::new());
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn colored(text: &str, meta: &serde_json::Value) -> Option<SharedString> {
-    if let Some(name) = meta["color"].as_str()
-        && !matches!(name, "" | "default" | "danger")
-        && meta["danger"] != true
-        && let color = parse_color(Some(name), [f32::NAN; 4])
-        && color[0].is_finite()
-        && let Ok(key) = LABELS.get(&format!("{name}:{text}"))
-        && let Ok(mut colors) = COLORS.lock()
-    {
-        let label = &key[name.len() + 1..];
-        colors.insert(label.as_ptr() as usize, color);
-        return Some(SharedString::new(label));
+    let name = meta["color"].as_str()?;
+    if matches!(name, "" | "default" | "danger") || meta["danger"] == true {
+        return None;
     }
-    None
+    let color = parse_color(Some(name), [f32::NAN; 4]);
+    if !color[0].is_finite() {
+        return None;
+    }
+    let key = LABELS.get(&format!("{name}:{text}")).ok()?;
+    let label = &key[name.len() + 1..];
+    COLORS.lock().ok()?.insert(label.as_ptr() as usize, color);
+    Some(SharedString::new(label))
 }
 
 pub(crate) fn label(text: &str, meta: &serde_json::Value) -> SharedString {
@@ -75,6 +74,10 @@ unsafe extern "C-unwind" fn add(div: usize, text: usize, out: usize) -> ResultWo
         style.put(style.layout.text_color, 1u32);
         style.put(style.layout.text_color + 4, color);
     }
+    let replacement = unsafe { crate::plugins::more_commands::label(text as *const u8) };
+    let text = replacement
+        .as_ref()
+        .map_or(text, |label| std::ptr::from_ref(label) as usize);
     #[cfg(target_arch = "aarch64")]
     unsafe {
         crate::utils::arm64::call_sret(original, out as *mut u8, [div, text, 0, 0, 0, 0, 0, 0])

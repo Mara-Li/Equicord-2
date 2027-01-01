@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::api::settings_model;
 use crate::components::gpui;
 use crate::patches::gateway;
-use crate::patches::locate::{functions_referencing, x86_entry};
+use crate::patches::locate::functions_referencing;
+use crate::utils::arguments::{self, Abi};
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::Hook;
-use crate::utils::image::Image;
+use crate::utils::image::{Image, Slots};
 use crate::utils::ops::{Op, Target};
 
 const FPS: [u32; 3] = [15, 30, 60];
@@ -31,35 +32,47 @@ struct Menu {
 }
 
 fn locate(image: &Image) -> Result<usize, String> {
+    let abi = arguments::abi(image).map_err(|e| e.describe("stream presets"))?;
+    let out = flow::output_register(abi);
+    let first = usize::from(!image.arm64);
+    let callee = |op| match op {
+        Op::Call(Target::Direct(at)) => Some(at),
+        Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+        _ => None,
+    };
     let mut collectors = BTreeSet::new();
     for owner in functions_referencing(image, b"useStreamSettingsItems") {
         let Some((start, end)) = image.function_bounds(owner) else {
             continue;
         };
-        flow::walk::<()>(image, start, end, |ins, state| {
-            if let Op::Call(Target::Direct(target)) = ins.op
-                && state.argument(0) == Value::Argument(0)
-                && let Value::Stack(base) = state.argument(1)
+        flow::walk_with_output::<()>(image, start, end, |ins, state| {
+            if let Some(target) = callee(ins.op)
+                && state.value(out) == Value::Output
+                && let Value::Stack(base) = state.argument(first)
                 && image.callers(target) == [ins.at]
                 && let Value::Static(sizes) = state.pointee(Value::Stack(base + 112))
                 && RESOLUTIONS[..4]
                     .iter()
                     .enumerate()
                     .all(|(i, &size)| image.read_uint(sizes + i * 4, 4) == Some(size as usize))
-                && [
-                    (32, 0),
-                    (40, 3),
-                    (48, 15 | (30 << 32)),
-                    (56, 60),
-                    (96, 0),
-                    (104, 5),
-                    (128, 0),
-                ]
-                .into_iter()
-                .all(|(offset, n)| state.pointee(Value::Stack(base + offset)) == Value::Constant(n))
-                && [0, 8, 16, 24, 64, 72, 80, 88]
+                && [(32, 3), (96, 5)].into_iter().all(|(offset, count)| {
+                    match state.pointee(Value::Stack(base + offset)) {
+                        Value::Static(pair) => {
+                            image.read_uint(pair, 8) == Some(0) && image.read_uint(pair + 8, 8) == Some(count)
+                        }
+                        Value::Constant(0) => {
+                            state.pointee(Value::Stack(base + offset + 8)) == Value::Constant(count as u64)
+                        }
+                        _ => false,
+                    }
+                })
+                && [(48, 15 | (30 << 32)), (56, 60), (128, 0)]
                     .into_iter()
-                    .all(|offset| matches!(state.pointee(Value::Stack(base + offset)), Value::Stack(_)))
+                    .all(|(offset, n)| state.pointee(Value::Stack(base + offset)) == Value::Constant(n))
+                && [0, 8, 16, 24, 64, 72, 80, 88].into_iter().all(|offset| {
+                    let capture = state.pointee(Value::Stack(base + offset));
+                    matches!(capture, Value::Stack(_)) || image.arm64 && offset == 8 && capture == Value::Unknown
+                })
             {
                 collectors.insert(target);
             }
@@ -74,15 +87,24 @@ fn locate(image: &Image) -> Result<usize, String> {
         .ok_or("missing stream preset collector")?;
     let mut candidates = BTreeSet::new();
     let mut output = BTreeSet::new();
-    flow::walk::<()>(image, start, end, |ins, state| {
+    let mut allocation = None;
+    flow::walk_with_output::<()>(image, start, end, |ins, state| {
         if let Op::Store { mem, size, .. } = ins.op
-            && mem.base.is_some_and(|base| state.value(base) == Value::Argument(0))
+            && mem.base.is_some_and(|base| state.value(base) == Value::Output)
         {
             output.insert((mem.offset, size));
         }
-        if let Op::Call(Target::Direct(target)) = ins.op
-            && matches!(state.argument(0), Value::Stack(_))
-            && state.argument(1) == Value::Argument(1)
+        if matches!(ins.op, Op::Call(_))
+            && matches!(state.value(out), Value::Stack(_))
+            && state.argument(first + 1) == Value::Constant(0)
+            && state.argument(first + 2) == Value::Constant(align_of::<Item>() as u64)
+            && state.argument(first + 3) == Value::Constant(size_of::<Item>() as u64)
+        {
+            allocation = Some(state.value(out));
+        }
+        if let Some(target) = callee(ins.op)
+            && Some(state.argument(0)) == allocation
+            && state.argument(1) == Value::Argument(0)
             && image.callers(target) == [ins.at]
         {
             candidates.insert(target);
@@ -98,27 +120,43 @@ fn locate(image: &Image) -> Result<usize, String> {
     let (start, end) = image.function_bounds(target).ok_or("missing stream menu builder")?;
     let mut fields = BTreeSet::new();
     let mut reserves = false;
-    flow::walk::<()>(image, start, end, |ins, state| {
-        if let Op::Load { mem, size: 8, .. } = ins.op
-            && mem.base.is_some_and(|base| state.value(base) == Value::Argument(1))
-        {
-            fields.insert(mem.offset);
-        }
-        if let Op::Call(Target::Direct(_)) = ins.op
-            && state.argument(0) == Value::Argument(0)
-            && state.argument(1)
-                == (Value::Loaded {
+    let mut resume = Some(start);
+    while let Some(entry) = resume.take() {
+        flow::walk::<()>(image, entry, end, |ins, state| {
+            if entry == start
+                && abi != Abi::Win64
+                && resume.is_none()
+                && let Op::Branch(target) = ins.op
+                && target > ins.at
+                && target < end
+                && state.argument(0) == Value::Argument(0)
+                && state.argument(1) == Value::Argument(1)
+            {
+                resume = Some(target);
+            }
+            if let Op::Load { mem, size: 8, pair, .. } = ins.op
+                && mem.base.is_some_and(|base| state.value(base) == Value::Argument(1))
+            {
+                fields.insert(mem.offset);
+                if pair.is_some() {
+                    fields.insert(mem.offset + 8);
+                }
+            }
+            if callee(ins.op).is_some()
+                && let Value::Loaded {
                     from: Holder::Argument(0),
                     offset: 16,
                     size: 8,
-                })
-            && state.argument(3) == Value::Constant(4)
-            && state.argument(4) == Value::Constant(20)
-        {
-            reserves = true;
-        }
-        ControlFlow::Continue(())
-    });
+                } = state.argument(1)
+                && state.argument(0) == Value::Argument(0)
+                && state.argument(3) == Value::Constant(4)
+                && state.argument(4) == Value::Constant(20)
+            {
+                reserves = true;
+            }
+            ControlFlow::Continue(())
+        });
+    }
     if !reserves
         || ![0, 8, 16, 24, 40, 64, 72, 80, 88, 104]
             .iter()
@@ -126,7 +164,8 @@ fn locate(image: &Image) -> Result<usize, String> {
     {
         return Err("unknown stream menu layout".into());
     }
-    x86_entry(image, collector, 2)
+    arguments::forwards(image, collector, first + 1).map_err(|e| e.describe("stream preset collector"))?;
+    Ok(collector)
 }
 
 fn presets(setting: Option<&serde_json::Value>, defaults: &[u32], min: u32) -> Option<Vec<u32>> {
@@ -184,7 +223,7 @@ static COLLECT: AtomicUsize = AtomicUsize::new(0);
 type Collect = extern "C-unwind" fn(*const Menu) -> Items;
 
 extern "C-unwind" fn collect(input: *const Menu) -> Items {
-    // SAFETY: Hook publishes the collector trampoline before the detour. Win64 passes Items by hidden output pointer.
+    // SAFETY: Hook publishes the collector trampoline before the detour. The caller passes Items by hidden output pointer.
     let original: Collect = unsafe { std::mem::transmute(COLLECT.load(Ordering::Acquire)) };
     let replacement = std::panic::catch_unwind(|| {
         if input.is_null() || !settings_model::get("plugins.LimitlessScreenshare.enabled") {
@@ -264,11 +303,13 @@ mod tests {
     #[test]
     fn locates_stream_presets() {
         use crate::utils::pins::{Address, Pins};
-        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-            return;
-        };
-        let target = locate(&image).unwrap();
-        Pins::open(&image, "stream_presets").pin("collect", Some(Address(target - image.base)));
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let target = locate(&image).unwrap_or_else(|e| panic!("{variable}: {e}"));
+            Pins::open(&image, "stream_presets").pin("collect", Some(Address(target - image.base)));
+        }
     }
 
     #[test]

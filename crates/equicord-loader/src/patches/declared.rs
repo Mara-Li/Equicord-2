@@ -325,6 +325,7 @@ mod tests {
     use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 
     use super::{PLATFORM, Patched, Site, anchored, functions, hex, locate, owner};
+    use crate::utils::arm64::{self, Ins};
     use crate::utils::image::Image;
     use crate::utils::pins::{Byte, Pins};
 
@@ -432,36 +433,31 @@ mod tests {
             .read(site.addr, load - site.addr)
             .ok_or("the code before the load is unreadable")?;
         if image.arm64 {
-            let instructions: Vec<(usize, crate::utils::arm64::Ins)> = code
+            let instructions: Vec<(usize, arm64::Ins)> = code
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .enumerate()
                 .map(|(i, bytes)| {
                     let at = site.addr + i * 4;
-                    (at, crate::utils::arm64::decode(u32::from_le_bytes(*bytes), at))
+                    (at, arm64::decode(u32::from_le_bytes(*bytes), at))
                 })
                 .collect();
-            let target = match instructions.first().map(|&(_, ins)| ins) {
-                Some(
-                    crate::utils::arm64::Ins::BCond { target, .. }
-                    | crate::utils::arm64::Ins::Cbz { target, .. }
-                    | crate::utils::arm64::Ins::Tbz { target, .. },
-                ) => target,
-                _ => return Err("the site is not a conditional branch".to_owned()),
+            let [
+                (_, Ins::BCond { target, .. } | Ins::Cbz { target, .. } | Ins::Tbz { target, .. }),
+                ref rest @ ..,
+            ] = instructions[..]
+            else {
+                return Err("the site is not a conditional branch".to_owned());
             };
-            if instructions[1..].iter().any(|&(_, ins)| {
-                matches!(
-                    ins,
-                    crate::utils::arm64::Ins::BCond { .. }
-                        | crate::utils::arm64::Ins::Cbz { .. }
-                        | crate::utils::arm64::Ins::Tbz { .. }
-                )
-            }) {
+            if rest
+                .iter()
+                .any(|(_, ins)| matches!(ins, Ins::BCond { .. } | Ins::Cbz { .. } | Ins::Tbz { .. }))
+            {
                 return Err("another conditional branch sits between the site and the load".to_owned());
             }
             let after = site.addr + 4;
-            if site.replace == crate::utils::arm64::NOP.to_le_bytes() {
+            if site.replace == arm64::NOP.to_le_bytes() {
                 if !(after < target && target <= load) {
                     return Err(format!(
                         "the branch to {target:#x} does not jump toward the load at {load:#x}"
@@ -470,8 +466,8 @@ mod tests {
                 let leaves = instructions.iter().any(|&(at, ins)| {
                     (after..target).contains(&at)
                         && match ins {
-                            crate::utils::arm64::Ins::Ret | crate::utils::arm64::Ins::Brk => true,
-                            crate::utils::arm64::Ins::B(dest) => !(site.addr..=load).contains(&dest),
+                            Ins::Ret | Ins::Brk => true,
+                            Ins::B(dest) => !(site.addr..=load).contains(&dest),
                             _ => false,
                         }
                 });
@@ -482,8 +478,7 @@ mod tests {
                 };
             }
             if target > load
-                && crate::utils::arm64::encode_b(site.addr, target)
-                    .is_some_and(|word| site.replace == word.to_le_bytes())
+                && arm64::encode_b(site.addr, target).is_some_and(|word| site.replace == word.to_le_bytes())
             {
                 return Ok(());
             }

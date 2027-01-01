@@ -278,6 +278,7 @@ struct MusicPlayerState {
     updated_at: Instant,
     shuffling: bool,
     repeating: bool,
+    volume: Option<u8>,
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -604,6 +605,7 @@ pub fn spotify_state_json() -> Value {
         "durationMs": track.duration_ms,
         "shuffling": track.shuffling,
         "repeating": track.repeating,
+        "volume": track.volume,
     })
 }
 
@@ -807,6 +809,7 @@ pub fn set_external_music_state(val: &Value) {
         updated_at: Instant::now(),
         shuffling,
         repeating,
+        volume: None,
     });
     drop(guard);
     request_main_thread_redraw();
@@ -833,7 +836,11 @@ fn poll_spotify_macos() -> Option<MusicPlayerState> {
             set tId to id of current track
             set tShuf to shuffling
             set tRep to repeating
-            return pState & linefeed & tName & linefeed & tArtist & linefeed & tAlbum & linefeed & tDur & linefeed & tPos & linefeed & tArt & linefeed & tId & linefeed & tShuf & linefeed & tRep
+            set tVolume to ""
+            try
+                set tVolume to sound volume
+            end try
+            return pState & linefeed & tName & linefeed & tArtist & linefeed & tAlbum & linefeed & tDur & linefeed & tPos & linefeed & tArt & linefeed & tId & linefeed & tShuf & linefeed & tRep & linefeed & tVolume
         end if
     end tell
 end if"#;
@@ -919,6 +926,10 @@ end if"#;
         updated_at: Instant::now(),
         shuffling,
         repeating,
+        volume: lines
+            .get(10)
+            .and_then(|line| line.trim().parse().ok())
+            .filter(|&v| v <= 100),
     })
 }
 
@@ -994,6 +1005,32 @@ fn ensure_spotify_poller() {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn set_spotify_volume(args: &Value) -> Result<Value, String> {
+    let id = args[0]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("Missing Spotify track")?;
+    let volume = args[1]
+        .as_u64()
+        .filter(|&n| n <= 100)
+        .ok_or("Expected volume from 0 to 100")?;
+    if !settings_model::get_or("plugins.MusicControls.enabled", false)
+        || !settings_model::get_or("plugins.MusicControls.showSpotifyControls", false)
+        || !SPOTIFY_STATE.lock().ok().is_some_and(|state| {
+            state
+                .as_ref()
+                .is_some_and(|track| track.track_id == id && track.volume.is_some())
+        })
+    {
+        return Ok(Value::Bool(false));
+    }
+    run_spotify_applescript(format!(
+        r#"if application "Spotify" is running then tell application "Spotify" to set sound volume to {volume}"#
+    ));
+    Ok(Value::Bool(true))
+}
+
+#[cfg(target_os = "macos")]
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn run_spotify_applescript(script: String) {
     std::thread::spawn(move || {
@@ -1015,35 +1052,36 @@ fn on_music_left_click(action: &'static str, app: *mut c_void) {
     on_music_action_with_app(action, app);
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn seek_spotify(track: Option<&str>, pct: f64) -> bool {
+    if !(0.0..=1.0).contains(&pct) {
+        return false;
+    }
+    let target_sec = {
+        let Ok(mut state) = SPOTIFY_STATE.lock() else {
+            return false;
+        };
+        let Some(active) = state.as_mut() else { return false };
+        if track.is_some_and(|id| id.is_empty() || id != active.track_id) || active.duration_ms == 0 {
+            return false;
+        }
+        active.position_ms = (active.duration_ms as f64 * pct).round() as u64;
+        active.updated_at = Instant::now();
+        active.position_ms as f64 / 1000.0
+    };
+    run_spotify_applescript(format!(
+        r#"if application "Spotify" is running then tell application "Spotify" to set player position to {target_sec:.2}"#
+    ));
+    true
+}
+
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn on_music_seek(pct: f32, app: *mut c_void) {
     let pct = f64::from(pct.clamp(0.0, 1.0));
-    let is_spotify = SPOTIFY_STATE
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|t| t.service == "Spotify"))
-        .unwrap_or(false);
-    if is_spotify {
-        #[cfg(target_os = "macos")]
-        {
-            let target_sec = SPOTIFY_STATE
-                .lock()
-                .ok()
-                .and_then(|mut g| {
-                    g.as_mut().map(|t| {
-                        let sec = (t.duration_ms as f64 / 1000.0) * pct;
-                        t.position_ms = (sec * 1000.0) as u64;
-                        t.updated_at = Instant::now();
-                        sec
-                    })
-                })
-                .unwrap_or(0.0);
-            run_spotify_applescript(format!(
-                r#"tell application "Spotify" to set player position to {target_sec:.2}"#
-            ));
-            Gpui::notify_current_view(app);
-            return;
-        }
+    #[cfg(target_os = "macos")]
+    if seek_spotify(None, pct) {
+        Gpui::notify_current_view(app);
+        return;
     }
     crate::bridge::dispatch_event("equicord:music-action", json!({ "action": format!("seek:{pct:.3}") }));
     Gpui::notify_current_view(app);
@@ -1201,7 +1239,7 @@ fn render_music_control_btn(
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-fn render_lyrics_strip(g: &Gpui, line: &str) -> Div {
+fn render_lyrics_strip(g: &Gpui, track: &str, line: &str) -> Div {
     let strip = g.style(g.flex(g.div()), |style| {
         style.width(1.0);
         style.px::<1>(style.layout.padding, 6.0);
@@ -1221,7 +1259,19 @@ fn render_lyrics_strip(g: &Gpui, line: &str) -> Div {
         style.px::<1>(style.layout.min_size, 0.0);
         style.put(style.layout.overflow, [2u8; 2]);
     });
-    g.child(g.child(strip, note), txt)
+    let strip = g.child(g.child(strip, note), txt);
+    let strip = g.attach_left_click_owned(strip, track, |id, _| {
+        crate::bridge::dispatch_event("equicord:music-lyrics", json!({"trackId":id}));
+    });
+    g.attach_right_click_owned(strip, track, |id, _| {
+        let press = *gpui::LAST_PRESS.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(([x, y], ..)) = press {
+            crate::bridge::dispatch_event(
+                "equicord:music-lyrics",
+                json!({"trackId": id, "pointer":{"clientX":x,"clientY":y}}),
+            );
+        }
+    })
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -1375,7 +1425,7 @@ fn build_music_player_content(
     });
 
     if lyrics_above && let Some(line) = &lyric_line {
-        wrapper = g.child(wrapper, render_lyrics_strip(g, line));
+        wrapper = g.child(wrapper, render_lyrics_strip(g, &track.track_id, line));
     }
 
     if show_player {
@@ -1611,7 +1661,7 @@ fn build_music_player_content(
     }
 
     if !lyrics_above && let Some(line) = &lyric_line {
-        wrapper = g.child(wrapper, render_lyrics_strip(g, line));
+        wrapper = g.child(wrapper, render_lyrics_strip(g, &track.track_id, line));
     }
 
     wrapper
@@ -1961,6 +2011,17 @@ fn add_plugin_buttons(parent: &mut usize) {
     }
 }
 
+fn build_account_button(build: impl FnOnce() -> usize) -> usize {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BARE_BUTTON.set(self.0);
+        }
+    }
+    let _restore = Restore(BARE_BUTTON.replace(tooltips_removed()));
+    build()
+}
+
 extern "C-unwind" fn control_detour(index: usize, a: usize, b: usize, c: usize) -> usize {
     // SAFETY: set before the entry is patched.
     let original: extern "C-unwind" fn(usize, usize, usize, usize) -> usize =
@@ -1977,9 +2038,7 @@ extern "C-unwind" fn control_detour(index: usize, a: usize, b: usize, c: usize) 
             );
         }
     }
-    BARE_BUTTON.set(tooltips_removed());
-    let control = original(index, a, b, c);
-    BARE_BUTTON.set(false);
+    let control = build_account_button(|| original(index, a, b, c));
     if index as u8 == 0 {
         MUTE.store(control, Ordering::Release);
     }
@@ -2004,10 +2063,7 @@ extern "C-unwind" fn settings_detour(a: usize, b: usize, c: usize, d: usize) -> 
     // SAFETY: set before the entry is patched.
     let original: extern "C-unwind" fn(usize, usize, usize, usize) -> usize =
         unsafe { core::mem::transmute(SETTINGS_TRAMP.load(Ordering::Acquire)) };
-    BARE_BUTTON.set(tooltips_removed());
-    let button = original(a, b, c, d);
-    BARE_BUTTON.set(false);
-    button
+    build_account_button(|| original(a, b, c, d))
 }
 
 extern "C-unwind" fn tooltip_detour(element: usize, text: *const [usize; 3], a: usize, b: usize, c: usize) -> usize {
@@ -2346,6 +2402,30 @@ mod tests {
     }
 
     #[test]
+    fn declutter_restores_button_tooltips_after_a_nested_build_or_unwind() {
+        let _lock = settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let plugin = "plugins.Declutter.enabled";
+        let tooltips = "plugins.Declutter.removeButtonTooltips";
+        settings_model::set(plugin, true);
+        settings_model::set(tooltips, true);
+        let result = std::panic::catch_unwind(|| {
+            build_account_button(|| {
+                build_account_button(|| 0);
+                if BARE_BUTTON.get() {
+                    panic!("button stopped");
+                }
+                0
+            })
+        });
+        settings_model::remove(tooltips);
+        settings_model::remove(plugin);
+        assert!(result.is_err());
+        assert!(!BARE_BUTTON.get());
+    }
+
+    #[test]
     fn locates_user_area_hook() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_mem, image)) = crate::utils::image::testing::load(variable) else {
@@ -2381,6 +2461,16 @@ mod tests {
                     pins.pin("normal_color_offset", Offset(normal));
                     let (settings, tooltip) =
                         locate_tooltips(&image, inline).unwrap_or_else(|err| panic!("{variable}: {err}"));
+                    assert_eq!(
+                        crate::utils::arguments::forwards(&image, settings, 4),
+                        Ok(()),
+                        "{variable}"
+                    );
+                    assert_eq!(
+                        crate::utils::arguments::forwards(&image, tooltip, 5),
+                        Ok(()),
+                        "{variable}"
+                    );
                     pins.address("settings_button", settings);
                     pins.address("tooltip", tooltip);
                 }
@@ -2422,17 +2512,6 @@ mod tests {
                     );
                     assert_eq!(
                         crate::utils::arguments::forwards(&image, inline.child, 2),
-                        Ok(()),
-                        "{variable}"
-                    );
-                    let (settings, tooltip) = locate_tooltips(&image, inline).unwrap();
-                    assert_eq!(
-                        crate::utils::arguments::forwards(&image, settings, 4),
-                        Ok(()),
-                        "{variable}"
-                    );
-                    assert_eq!(
-                        crate::utils::arguments::forwards(&image, tooltip, 5),
                         Ok(()),
                         "{variable}"
                     );

@@ -361,8 +361,7 @@ fn folder_tile(
         return g.div();
     };
     let label = g.text(name, 16.0, 600.0, TEXT);
-    let src =
-        source(&folder["src"]).or_else(|| source(&folder["video"]).and_then(super::expression_picker::video_preview));
+    let src = source(&folder["src"]).or_else(|| super::expression_picker::video_preview(folder));
     let item = if menu == Some(index) {
         let mut menu = g.style(g.stack(4.0), |s| {
             s.width(COLUMN_FRACTION);
@@ -607,13 +606,11 @@ fn results(g: &Gpui, data: &Value, viewport_height: f32) -> (Div, f32, f32) {
         .filter(|(_, (_, slot))| !windowed || slot.near(scroll, viewport_height))
     {
         let Some(id) = item["id"].as_str() else { continue };
-        // Results from a known provider are badged with its name, others, like favourites, are not.
         let badge = PROVIDERS
             .iter()
             .find(|(key, _)| item["provider"] == *key)
             .map(|(_, label)| g.text(label, 10.0, 600.0, TEXT));
-        let preview = source(&item["preview"])
-            .or_else(|| source(&item["video"]).and_then(super::expression_picker::video_preview));
+        let preview = source(&item["preview"]).or_else(|| super::expression_picker::video_preview(item));
         let action = format!("pick:{id}");
         let preview = match item["favorite"].as_bool() {
             Some(favorite) => {
@@ -630,6 +627,11 @@ fn results(g: &Gpui, data: &Value, viewport_height: f32) -> (Div, f32, f32) {
             }
             None => tile(g, badge, preview, slot.height, &action, true),
         };
+        let preview = g.attach_right_click_owned(preview, id, |id, _| {
+            if let Some(entry) = current() {
+                crate::plugin_api::button_menu::open_gif_menu(&entry, id);
+            }
+        });
         canvas = g.child(
             canvas,
             g.style(preview, |s| {

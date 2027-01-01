@@ -133,13 +133,15 @@ pub fn gif_patch(input: &Value) -> Option<String> {
     }
     if add {
         let src = input["src"].as_str()?.as_bytes();
-        if !src.starts_with(b"https://") || src.len() > 4096 || order >= u64::from(u32::MAX) {
+        let format = input["format"].as_u64()?.min(2);
+        let thumbnail = format == 0 && src.starts_with(b"data:image/svg+xml,") && src.contains(&b'#');
+        if (!src.starts_with(b"https://") && !thumbnail) || src.len() > 4096 || order >= u64::from(u32::MAX) {
             return None;
         }
         let mut value = Vec::new();
         put_len(&mut value, 2, src);
         for (key, n) in [
-            (1, input["format"].as_u64()?.clamp(1, 2)),
+            (1, format),
             (3, input["width"].as_u64()?.clamp(1, 65535)),
             (4, input["height"].as_u64()?.clamp(1, 65535)),
             (5, order + 1),
@@ -167,7 +169,6 @@ fn emoji_ids<'a>(fields: &[Record<'a>]) -> Vec<&'a str> {
         .collect()
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn favorite_emojis() -> Vec<String> {
     let Ok(guard) = PROTO.read() else { return Vec::new() };
     let Some(bytes) = guard.as_ref() else { return Vec::new() };
@@ -348,7 +349,6 @@ mod tests {
         ));
         let value: Value = serde_json::from_str(&current()).unwrap();
         assert_eq!(value["favoriteEmojis"]["emojis"], json!(["123456789012345678", "👍"]));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         assert_eq!(favorite_emojis(), ["123456789012345678", "👍"]);
         assert_eq!(value["emojiFrecency"]["emojis"]["👍"]["totalUses"], 5);
         assert_eq!(value["emojiReactionFrecency"]["emojis"]["👍"]["totalUses"], 9);
@@ -358,7 +358,6 @@ mod tests {
         );
         let value: Value = serde_json::from_str(&current()).unwrap();
         assert_eq!(value["favoriteEmojis"]["emojis"], json!([]));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         assert!(favorite_emojis().is_empty());
         assert_eq!(value["emojiReactionFrecency"]["emojis"]["👍"]["totalUses"], 9);
         reset();
@@ -395,8 +394,16 @@ mod tests {
         let first = gif_patch(&input).unwrap();
         set(&first);
         assert_eq!(gif_patch(&input).unwrap(), "");
-        input["url"] = json!("https://example.org/b.gif");
+        let url = "https://cdn.discordapp.com/attachments/1/2/file.txt";
+        input["url"] = json!(url);
+        input["src"] = json!("https://example.org/preview.png#encoded");
+        input["format"] = json!(0);
         set(&gif_patch(&input).unwrap());
+        let decoded: Value = serde_json::from_str(&current()).unwrap();
+        let gifs = &decoded["favoriteGifs"]["gifs"];
+        assert_eq!(gifs[url]["format"], 0);
+        assert_eq!(gifs[url]["src"], input["src"]);
+        assert_eq!(gifs["https://example.org/a.gif"]["format"], 1);
         input["favorite"] = json!(false);
         assert_eq!(gif_patch(&input).unwrap(), first);
         set(&crate::api::local_net::base64_encode(&[18, 4, 1]));

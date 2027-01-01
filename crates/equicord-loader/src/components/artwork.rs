@@ -335,7 +335,16 @@ unsafe extern "C-unwind" fn eq_mana_artwork_load(
     unsafe { crate::utils::arm64::call_sret(tramp, sret.cast(), [path as usize, len, 0, 0, 0, 0, 0, 0]) }
 }
 
-pub(super) fn has_runtime(path: &str) -> bool {
+pub(crate) fn static_webp(bytes: &[u8], max: u32) -> bool {
+    use image::ImageDecoder;
+
+    image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).is_ok_and(|decoder| {
+        let (width, height) = decoder.dimensions();
+        !decoder.has_animation() && (1..=max).contains(&width) && (1..=max).contains(&height)
+    })
+}
+
+pub(crate) fn has_runtime(path: &str) -> bool {
     RUNTIME
         .read()
         .is_ok_and(|items| items.iter().any(|(name, _)| name == path))

@@ -1,7 +1,7 @@
 import * as DataStore from "@api/DataStore";
 import { ChannelStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { openChannel } from "@utils/native";
+import { openChannel, openFavorites } from "@utils/native";
 import definePlugin from "@utils/types";
 
 interface PreviousChannel {
@@ -15,7 +15,11 @@ let previous: PreviousChannel | undefined;
 let account: string | undefined;
 
 function restore() {
-    if (!pending?.channelId) return;
+    if (!pending) return;
+    if (!pending.channelId) {
+        if (pending.guildId === "@favorites" && openFavorites?.()) pending = undefined;
+        return;
+    }
     const channel = ChannelStore.getChannel(pending.channelId);
     if (!channel) return;
     const guildId = channel.guild_id ?? (pending.guildId?.startsWith("@") ? null : pending.guildId);
@@ -36,8 +40,11 @@ definePlugin({
     isVencord: true,
 
     gateway: {
-        "equicord:channel-select"({ channelId, guildId }: { channelId: string; guildId: string | null; }) {
+        "equicord:channel-select"({ channelId, guildId }: PreviousChannel) {
             if (didStart) save({ guildId, channelId });
+        },
+        "equicord:favorites-select"() {
+            if (didStart) save({ guildId: "@favorites", channelId: null });
         },
         READY({ user }) {
             if (account && user?.id && user.id !== account) pending = previous;

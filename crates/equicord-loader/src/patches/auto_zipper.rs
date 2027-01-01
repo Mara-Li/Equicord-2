@@ -10,9 +10,10 @@ use super::locate::{functions_referencing, read_u32, x86_code, x86_entry, x86_ha
 use crate::api::settings_model;
 use crate::log;
 use crate::utils::arm64::{self, Ins};
-use crate::utils::flow::{self, Value};
+use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image, Survivors, choose};
+use crate::utils::ops::Op;
 
 const EXTENSIONS: &str = ".psd,.blend,.exe,.dmg,.app,.apk,.iso";
 const MOST_BYTES: usize = 512 << 20;
@@ -228,7 +229,7 @@ extern "C-unwind" fn stage_detour(paths: *const RawPath, count: usize) -> Staged
 pub(crate) unsafe fn add_generated(pane: *mut c_void, cx: *mut c_void, path: &str) -> bool {
     use crate::components::gpui::allocate;
     let target = ADD.load(Ordering::Acquire);
-    if target == 0 || path.is_empty() || !cfg!(all(windows, target_arch = "x86_64")) {
+    if target == 0 || path.is_empty() {
         return false;
     }
     let item = allocate(align_of::<RawPath>(), size_of::<RawPath>()).cast::<RawPath>();
@@ -374,6 +375,30 @@ fn locate(image: &Image) -> Result<Found, String> {
             .ok_or_else(|| format!("{add:#x} is not given the file_picker source"))
     })
     .named("add files")?;
+    let (start, end) = image.function_bounds(add).ok_or("missing add files bounds")?;
+    let stages = image.callers(stage);
+    let mut staged = false;
+    let mut submitted = false;
+    flow::walk(image, start, end, |insn, state| {
+        if !matches!(insn.op, Op::Call(_)) {
+            return ControlFlow::Continue(());
+        }
+        if stages.contains(&insn.at) {
+            let first = usize::from(!image.arm64);
+            let field = |offset| Value::Loaded {
+                from: Holder::Argument(1),
+                offset,
+                size: 8,
+            };
+            staged = state.argument(first) == field(8) && state.argument(first + 1) == field(16);
+        } else if staged && state.argument(0) == Value::Argument(0) && state.argument(3) == Value::Argument(4) {
+            submitted = true;
+        } else if submitted && state.argument(0) == Value::Argument(1) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .ok_or("add files does not stage the path vector and submit through the pane context")?;
     Ok(Found {
         stage: x86_entry(image, stage, 3)?,
         add: x86_entry(image, add, 5)?,

@@ -3,8 +3,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use super::download_all_attachments::temporary_file;
-use super::voice_message_transcriber::run;
+use crate::utils::process::{run, temporary_file};
 
 const RATE: usize = 48000;
 

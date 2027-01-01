@@ -182,6 +182,99 @@ fn guild_tile_uncached(image: &Image) -> Result<(usize, usize), String> {
         .ok_or_else(|| "guild id lookup missing".to_owned())
 }
 
+static TOOLTIP_TRAMP: AtomicUsize = AtomicUsize::new(0);
+const TOOLTIP_GUILD: usize = 64;
+
+fn guild_tooltip(image: &Image, tile: usize) -> Result<usize, String> {
+    use crate::patches::locate::{follow_tail_branches, functions_referencing};
+    use crate::utils::image::Callees;
+
+    let target = only_loader(image, b"guild-tooltip-sort")?;
+    let (start, end) = image.function_bounds(target).ok_or("guild tooltip bounds unknown")?;
+    let abi = arguments::abi(image).map_err(|e| e.describe("guild tooltip"))?;
+    let index = match abi {
+        arguments::Abi::Win64 => 4,
+        arguments::Abi::SysV => 3,
+        arguments::Abi::Arm64 => 2,
+    };
+    let [site] = image.callers(target)[..] else {
+        return Err("guild tooltip caller not unique".into());
+    };
+    let (wrapper, limit) = image.function_bounds(site).ok_or("guild tooltip caller missing")?;
+    let output = flow::output_register(abi);
+    let first = usize::from(!image.arm64);
+    let forwarded = flow::walk_with_output(image, wrapper, limit, |ins, state| {
+        if !matches!(ins.op, Op::Call(_)) {
+            return ControlFlow::Continue(());
+        }
+        ControlFlow::Break(
+            ins.at == site
+                && state.value(output) == Value::Output
+                && (0..3).all(|i| state.argument(first + i) == Value::Argument(i as u8)),
+        )
+    });
+    if forwarded != Some(true) {
+        return Err("guild tooltip argument layout changed".into());
+    }
+    let builders = image.callees(tile, Callees::DIRECT_AND_SLOT_CALLS);
+    let linked = image.pointer_refs(target).into_iter().any(|field| {
+        let Some(table) = field.checked_sub(32) else {
+            return false;
+        };
+        image.read_uint(table + 8, 8) == Some(80)
+            && image.read_uint(table + 16, 8) == Some(8)
+            && image.slot(table + 24, Slots::InCode) == Some(wrapper)
+            && image.slot(table + 40, Slots::InCode) == Some(target)
+            && image.lea_refs(table).into_iter().any(|site| {
+                image
+                    .function_start(site)
+                    .is_some_and(|owner| owner == tile || builders.contains(&owner))
+            })
+    });
+    if !linked {
+        return Err("guild tooltip closure not found in rail".into());
+    }
+    let into_any = gpui::locate::basics(image)?.into_any;
+    let selectors = functions_referencing(image, b"GuildTooltip - nonBlockedUsers");
+    let mut guild = false;
+    let mut element = false;
+    let mut empty = false;
+    let mut halves = 0;
+    flow::walk_with_output::<()>(image, start, end, |ins, state| {
+        if let Op::Store { mem, src, size, pair } = ins.op
+            && mem.base.is_some_and(|r| state.value(r) == Value::Output)
+        {
+            empty |= mem.offset == 0 && size == 8 && state.operand(src) == Value::Constant(0);
+            if size == 16 && matches!(mem.offset, 0 | 16) {
+                halves |= (if pair.is_some() { 3 } else { 1 }) << (mem.offset / 16);
+            }
+        }
+        let callee = match ins.op {
+            Op::Call(Target::Direct(at)) => Some(at),
+            Op::Call(Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+            _ => None,
+        };
+        if let Some(callee) = callee {
+            element |= crate::patches::locate::forwards_to(image, callee, into_any);
+            if state.argument(index)
+                == (Value::Loaded {
+                    from: Holder::Argument(0),
+                    offset: TOOLTIP_GUILD as i64,
+                    size: 8,
+                })
+            {
+                guild |= selectors.contains(&callee)
+                    || image.arm64 && selectors.contains(&follow_tail_branches(image, callee));
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    if !(guild && element && empty && halves == 3) {
+        return Err("guild tooltip layout changed".into());
+    }
+    Ok(target)
+}
+
 fn list(image: &Image) -> Result<List, String> {
     image.cached_locate(
         "server_list::list",
@@ -1269,11 +1362,68 @@ extern "C-unwind" fn add_detour(
 }
 
 #[repr(C)]
+struct Tooltip(std::mem::MaybeUninit<[u64; 4]>);
+
+pub(crate) fn guild_tooltip_entries(id: u64) -> Vec<super::extensions::ExtensionEntry> {
+    let [entries] = super::extensions::visible_matching([SLOT], |entry| {
+        entry.meta["position"] == "guildTooltip"
+            && entry.target.parse::<u64>() == Ok(id)
+            && entry.meta["node"].is_object()
+    });
+    entries
+}
+
+extern "C-unwind" fn render_guild_tooltip(capture: *const u8, window: usize, app: usize) -> Tooltip {
+    // SAFETY: The closure's vtable and guild selector verify the captured guild ID and the optional element return.
+    let (original, guild) = unsafe {
+        let original: extern "C-unwind" fn(*const u8, usize, usize) -> Tooltip =
+            std::mem::transmute(TOOLTIP_TRAMP.load(Ordering::Acquire));
+        (original, capture.add(TOOLTIP_GUILD).cast::<u64>().read_unaligned())
+    };
+    let mut out = original(capture, window, app);
+    // SAFETY: Phoenix initializes only the first word when there is no tooltip.
+    if !gpui::is_ready() || unsafe { out.0.as_ptr().cast::<u64>().read() } == 0 {
+        return out;
+    }
+    let entries = guild_tooltip_entries(guild);
+    if entries.is_empty() {
+        return out;
+    }
+    let g = Gpui;
+    // SAFETY: The nonempty variant owns one initialized AnyElement, moved into the stack below.
+    let mut stack = g.push_any(g.stack(4.0), unsafe { out.0.assume_init() });
+    for entry in entries {
+        if let Some(event) = super::extensions::take_show_action(&entry) {
+            crate::bridge::dispatch_event("equicord:extension-action", event);
+        }
+        let node = crate::components::settings::tabs::plugins::render_extension_node(
+            &g,
+            SLOT,
+            &entry.owner,
+            &entry.id,
+            &entry.meta["node"],
+        );
+        stack = g.child(stack, node);
+    }
+    g.into_any(stack, out.0.as_mut_ptr().cast());
+    out
+}
+
+#[repr(C)]
 struct GuildTile([u64; 4]);
+
+pub(crate) fn hide_tile(tile: &mut [u64; 4]) {
+    let g = Gpui;
+    let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
+    let row = g.push_any(hidden, *tile);
+    g.into_any(row, tile.as_mut_ptr().cast());
+}
 
 pub(crate) fn guild_entry(id: u64) -> Option<super::extensions::ExtensionEntry> {
     let [entries] = super::extensions::visible_matching([SLOT], |entry| {
-        entry.meta["position"] == "guild" && entry.target.parse::<u64>() == Ok(id)
+        entry.meta["position"] == "guild"
+            && entry.target.parse::<u64>() == Ok(id)
+            && !(entry.meta["hideGuild"] == true && entry.meta["selected"] == true)
     });
     entries.into_iter().min_by_key(|entry| entry.meta["hideGuild"] != true)
 }
@@ -1338,9 +1488,7 @@ extern "C-unwind" fn guild_detour(
     }
     let g = Gpui;
     if entry.meta["hideGuild"] == true {
-        let hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
-        let row = g.push_any(hidden, tile.0);
-        g.into_any(row, tile.0.as_mut_ptr().cast());
+        hide_tile(&mut tile.0);
         return tile;
     }
     let Some(icon) = g.valid_icon(&entry.meta) else {
@@ -1383,6 +1531,16 @@ pub fn install(image: &Image) -> String {
     let rail_found = rail(image);
     match guild_tile(image) {
         Ok((target, field)) => {
+            match guild_tooltip(image, target).and_then(|at| {
+                // SAFETY: The rail closure passes its capture, window, app and optional AnyElement output unchanged.
+                unsafe { Hook::install(at, render_guild_tooltip as *const () as usize, &TOOLTIP_TRAMP) }
+            }) {
+                Ok(hook) => {
+                    std::mem::forget(hook);
+                    status.push("hooked guild tooltips".into());
+                }
+                Err(err) => status.push(format!("guild tooltip: {err}")),
+            }
             GUILD_FIELD.store(field, Ordering::Relaxed);
             // SAFETY: guild_tile verified the renderer's arguments and guild lookup before installation.
             match unsafe { Hook::install(target, guild_detour as *const () as usize, &GUILD_TRAMP) } {
@@ -1547,6 +1705,19 @@ mod tests {
         }
         super::fit_tiles(state.as_ptr() as usize);
         assert_eq!(list_items[0][2], HOME_TAG);
+    }
+
+    #[test]
+    fn locates_guild_tooltip() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = load(variable) else {
+                continue;
+            };
+            let (tile, _) = super::guild_tile(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            let tooltip = super::guild_tooltip(&image, tile).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            let mut pins = Pins::open(&image, "guild_tooltip");
+            pins.address("render", tooltip);
+        }
     }
 
     #[test]

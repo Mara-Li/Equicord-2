@@ -39,7 +39,13 @@ const COMPACT_GRID_WIDTH: f32 = 368.0;
 const TILE_GAP: f32 = 6.0;
 const SECTION_GAP: f32 = 12.0;
 const LABEL_HEIGHT: f32 = 16.0;
-const GROUPS: [(&str, &str); 3] = [("emoji", "Emoji"), ("sticker", "Stickers"), ("gif", "GIFs")];
+const GROUPS: [(&str, &str); 4] = [
+    ("emoji", "Emoji"),
+    ("sticker", "Stickers"),
+    ("gif", "GIFs"),
+    ("file", "Files"),
+];
+const ALL_FILTERS: u8 = (1 << GROUPS.len()) - 1;
 static FILTER_IDS: Places<{ GROUPS.len() }> = Places::new();
 const TEXT: [f32; 4] = [0.0, 0.0, 0.96, 1.0];
 const MUTED: [f32; 4] = [0.0, 0.0, 0.75, 1.0];
@@ -77,7 +83,7 @@ static READY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static VIEW: AtomicU64 = AtomicU64::new(0);
 static HOVERED: AtomicU64 = AtomicU64::new(0);
-static FILTERS: AtomicU8 = AtomicU8::new(0b111);
+static FILTERS: AtomicU8 = AtomicU8::new(ALL_FILTERS);
 type StickerPreview = unsafe extern "C-unwind" fn(
     *mut [u64; 4],
     *const u8,
@@ -958,6 +964,11 @@ pub(super) fn collection_action(action: &str) {
 }
 
 fn dispatch_picker(entry: &ExtensionEntry, action: &str) {
+    if let Some(id) = action.strip_prefix("manage:")
+        && crate::plugin_api::button_menu::open_gif_menu(entry, id)
+    {
+        return;
+    }
     let context = extensions::live_context();
     let mut payload = json!({
         "slot": SLOT, "owner": entry.owner, "id": entry.id, "action": action, "channelId": context.channel_id.to_string(),
@@ -1004,7 +1015,7 @@ fn on_click(action: &str) {
     if let Some(index) = action
         .strip_prefix("filter:")
         .and_then(|s| s.parse::<u8>().ok())
-        .filter(|&i| i < 3)
+        .filter(|&i| usize::from(i) < GROUPS.len())
     {
         FILTERS.fetch_xor(1 << index, Relaxed);
         HOVERED.store(0, Relaxed);
@@ -1115,7 +1126,7 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
     let key = index as u64 + 1;
     let row = g.style(g.flex(g.div()), |s| {
         s.px::<2>(s.layout.size, size);
-        if kind == "gif" {
+        if matches!(kind, "gif" | "file") {
             s.px::<4>(s.layout.corner_radii, 5.0);
             s.background(SURFACE);
         }
@@ -1125,7 +1136,7 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
         s.flex_shrink(0.0);
     });
     let row = g.attach_hover_id(row, key, &HOVERED, on_hover);
-    let row = if entry["manageable"] == true {
+    let row = if entry["manageable"] == true || kind == "gif" {
         g.attach_right_click_owned(row, &format!("manage:{id}"), |action, app| {
             on_click(action);
             redraw_on_app(app);
@@ -1139,43 +1150,44 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
         .flatten()
         .and_then(video::emoji_preview);
     let preview = if entry["folder"] == true {
-        source
-            .or_else(|| entry["video"].as_str().and_then(video::preview))
-            .map_or_else(
-                || g.div(),
-                |src| {
-                    use std::hash::{DefaultHasher, Hash, Hasher};
-                    let mut hasher = DefaultHasher::new();
-                    ("equicord/collection", id, src).hash(&mut hasher);
-                    if src
-                        .split(['?', '#'])
-                        .next()
-                        .is_some_and(|path| path.ends_with(".gif") || path.ends_with(".webp"))
-                    {
-                        refresh_gallery();
-                    }
-                    g.animated_cover_image(src, size - 24.0, 5.0, hasher.finish())
-                },
-            )
-    } else {
-        lottie(g, entry, name, media_size).unwrap_or_else(|| {
-            match source
-                .or(emoji)
-                .or_else(|| entry["video"].as_str().and_then(video::preview))
-            {
-                Some(src) if kind == "gif" => {
-                    use std::hash::{DefaultHasher, Hash, Hasher};
-                    let mut hasher = DefaultHasher::new();
-                    ("equicord/favourite-preview", id, src).hash(&mut hasher);
-                    let path = src.split(['?', '#']).next().unwrap_or(src);
-                    if path.ends_with(".gif") || path.ends_with(".webp") {
-                        refresh_gallery();
-                    }
-                    g.animated_cover_image(src, size, 5.0, hasher.finish())
+        source.or_else(|| video::preview(entry)).map_or_else(
+            || g.div(),
+            |src| {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut hasher = DefaultHasher::new();
+                ("equicord/collection", id, src).hash(&mut hasher);
+                if src
+                    .split(['?', '#'])
+                    .next()
+                    .is_some_and(|path| path.ends_with(".gif") || path.ends_with(".webp"))
+                {
+                    refresh_gallery();
                 }
-                Some(src) => g.image(src, media_size),
-                None => g.text(name, if kind == "emoji" { media_size } else { 11.0 }, 500.0, TEXT),
+                g.animated_cover_image(src, size - 24.0, 5.0, hasher.finish())
+            },
+        )
+    } else {
+        lottie(g, entry, name, media_size).unwrap_or_else(|| match source.or(emoji).or_else(|| video::preview(entry)) {
+            Some(src) if kind == "gif" => {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut hasher = DefaultHasher::new();
+                ("equicord/favourite-preview", id, src).hash(&mut hasher);
+                let path = src.split(['?', '#']).next().unwrap_or(src);
+                if path.ends_with(".gif") || path.ends_with(".webp") {
+                    refresh_gallery();
+                }
+                g.animated_cover_image(src, size, 5.0, hasher.finish())
             }
+            Some(src) => g.image(src, media_size),
+            None if kind == "file" => {
+                let title = name.chars().take(16).collect::<String>();
+                let file = g.child(g.stack(4.0), g.text(&title, 12.0, 600.0, TEXT));
+                g.child(
+                    file,
+                    g.text(entry["fileSize"].as_str().unwrap_or_default(), 11.0, 400.0, MUTED),
+                )
+            }
+            None => g.text(name, if kind == "emoji" { media_size } else { 11.0 }, 500.0, TEXT),
         })
     };
     let row = if entry["folder"] == true {
@@ -1333,7 +1345,7 @@ fn collection_page(g: &Gpui, entry: &ExtensionEntry) -> Div {
         let src = item["src"]
             .as_str()
             .filter(|s| s.starts_with("https://"))
-            .or_else(|| item["video"].as_str().and_then(video_preview));
+            .or_else(|| video::preview(item));
         if let Some(src) = src {
             let mut hash = DefaultHasher::new();
             (id, src).hash(&mut hash);
@@ -1387,7 +1399,11 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
         body = g.child(body, tabs);
     }
     let category = extension.meta["mediaKind"].as_str();
-    let filters = if category.is_some() { 7 } else { FILTERS.load(Relaxed) };
+    let filters = if category.is_some() {
+        ALL_FILTERS
+    } else {
+        FILTERS.load(Relaxed)
+    };
     let mut toggles = g.style(g.flex(g.div()), |s| s.px::<2>(s.layout.gap, 6.0));
     if let Some(actions) = extension.meta["pickerActions"].as_array() {
         for action in actions {
@@ -1396,7 +1412,16 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
             }
         }
     }
-    for (index, (_, label)) in GROUPS.iter().enumerate() {
+    let entries = extension.meta["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let groups = if entries.iter().any(|item| item["kind"] == "file") {
+        &GROUPS[..]
+    } else {
+        &GROUPS[..GROUPS.len() - 1]
+    };
+    for (index, (_, label)) in groups.iter().enumerate() {
         if category.is_some() {
             break;
         }
@@ -1435,10 +1460,6 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
         );
     }
     body = g.child(body, g.style(toggles, |s| s.flex_shrink(0.0)));
-    let entries = extension.meta["items"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
     #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     if category == Some("gif") {
         return g.child(body, gif_gallery(g, extension, entries, gallery_height));
@@ -1446,7 +1467,7 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
     let mut sections = g.stack(SECTION_GAP);
     let mut section_count = 0;
     let mut content_height = 0.0;
-    for (group, (kind, label)) in GROUPS.iter().enumerate() {
+    for (group, (kind, label)) in groups.iter().enumerate() {
         if category.is_some_and(|value| value != *kind) || filters & (1 << group) == 0 {
             continue;
         }
@@ -1593,7 +1614,7 @@ fn gif_cell(g: &Gpui, item: &Value, index: usize, slot: super::gif_picker::TileS
     let source = item["src"]
         .as_str()
         .filter(|src| src.starts_with("https://"))
-        .or_else(|| item["video"].as_str().and_then(video::preview));
+        .or_else(|| video::preview(item));
     if let Some(src) = source {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();
@@ -1631,7 +1652,7 @@ fn gif_cell(g: &Gpui, item: &Value, index: usize, slot: super::gif_picker::TileS
         cell = g.child(cell, favorite_star(g, id, favorite, on_click));
     }
     let cell = g.attach_hover_id(cell, key, &HOVERED, on_hover);
-    let cell = if item["manageable"] == true {
+    let cell = if item["manageable"] == true || item["kind"] == "gif" {
         g.attach_right_click_owned(cell, &format!("manage:{id}"), |action, app| {
             on_click(action);
             redraw_on_app(app);

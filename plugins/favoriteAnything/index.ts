@@ -3,11 +3,12 @@ import * as DataStore from "@api/DataStore";
 import { addExpressionPickerButton, updateExpressionPickerButton } from "@api/ExpressionPicker";
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
-import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, PermissionStore } from "@api/Stores";
+import { definePluginSettings, migratePluginSettings } from "@api/Settings";
+import { ChannelStore, FrecencyStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
+import { deflateSync, inflateSync } from "fflate";
 import { getContextMessage } from "../viewRaw/messageContext";
 
 const STORE_KEY = "FavoriteAnything_items";
@@ -52,6 +53,7 @@ async function refreshDiscordUrls(urls: string[]): Promise<void> {
     }
     if (!map.size) return;
     let updated = false;
+    let local = false;
     for (const fav of favorites) {
         const url = map.get(fav.url) ?? fav.url;
         const preview = fav.preview && (map.get(fav.preview) ?? fav.preview);
@@ -59,8 +61,10 @@ async function refreshDiscordUrls(urls: string[]): Promise<void> {
         fav.url = url;
         fav.preview = preview;
         updated = true;
+        if (!fav.syncedUrl) local = true;
     }
-    if (updated) persistFavorites();
+    if (local) persistFavorites();
+    else if (updated) publishFavorites();
 }
 
 interface FavoriteEntry {
@@ -68,9 +72,56 @@ interface FavoriteEntry {
     filename: string;
     size?: number;
     contentType?: string;
-    kind?: "emoji" | "sticker";
+    kind?: "emoji" | "sticker" | "file";
+    format?: 1 | 2;
+    width?: number;
+    height?: number;
     preview?: string;
     stickerId?: string;
+    attachmentId?: string;
+    syncedUrl?: string;
+    title?: string;
+    description?: string;
+}
+
+function readFavorites(settings: Equicord.FrecencySettings) {
+    const synced: FavoriteEntry[] = [];
+    for (const [key, item] of Object.entries(settings.favoriteGifs.gifs).sort(([, a], [, b]) => b.order - a.order)) {
+        const url = URL.parse(key);
+        if (!url || url.protocol !== "https:") continue;
+        if (item.format === 1 || item.format === 2) {
+            if (/\.gif$/i.test(url.pathname) || !item.src.startsWith("https://")) continue;
+            synced.push({
+                url: key, syncedUrl: key, filename: filenameFromUrl(key), preview: item.src,
+                format: item.format, width: item.width, height: item.height,
+            });
+            continue;
+        }
+        if (item.format !== 0 || !DISCORD_CDN_HOSTS.has(url.host) || !/^\/(?:ephemeral-)?attachments\//.test(url.pathname)) continue;
+        const hash = item.src.indexOf("#");
+        if (hash < 0 || item.src.length > 4096) continue;
+        try {
+            const raw = item.src.slice(hash + 1).replaceAll("-", "+").replaceAll("_", "/");
+            const bytes = Uint8Array.fromBase64(raw.padEnd(Math.ceil(raw.length / 4) * 4, "="));
+            const data = inflateSync(bytes, { out: new Uint8Array(16384) });
+            const [type, fields] = JSON.parse(new TextDecoder().decode(data));
+            if (type !== 0 || !Array.isArray(fields)) continue;
+            const [attachmentId, filename, size, path, contentType, title, description] = fields;
+            if (path !== url.pathname || typeof filename !== "string") continue;
+            synced.push({
+                kind: "file", url: key, syncedUrl: key, filename, attachmentId,
+                size: typeof size === "number" ? size : undefined,
+                contentType: typeof contentType === "string" ? contentType : undefined,
+                title: typeof title === "string" ? title : undefined,
+                description: typeof description === "string" ? description : undefined,
+                preview: item.src.slice(0, hash),
+            });
+        } catch {
+            continue;
+        }
+    }
+    favorites = [...synced, ...favorites.filter(entry => !entry.syncedUrl)];
+    publishFavorites();
 }
 
 let favorites: FavoriteEntry[] = [];
@@ -81,12 +132,24 @@ let currentRunId = 0;
 const cleanups: (() => void)[] = [];
 
 const settings = definePluginSettings({
+    uploadMedia: {
+        type: OptionType.BOOLEAN,
+        default: false,
+        description: "Upload Discord images and videos from the picker as files instead of sending links.",
+    },
     localThumbnails: {
         type: OptionType.BOOLEAN,
         default: false,
         description: "Generate file thumbnails locally instead of using an external service (placeholder.nin0.dev). Not compatible with mobile. Toggling this option will not affect existing favorites.",
     },
 });
+
+migratePluginSettings("FavoriteAnything", "FavouriteAnything");
+
+function fileSize(size = 0) {
+    const unit = Math.min(3, Math.floor(Math.log2(Math.max(1, size)) / 10));
+    return `${Number((size / 1024 ** unit).toFixed(1))} ${["B", "KB", "MB", "GB"][unit]}`;
+}
 
 function filenameFromUrl(url: string): string {
     const parsed = URL.parse(url);
@@ -100,7 +163,7 @@ function filenameFromUrl(url: string): string {
 }
 
 function persistFavorites(): void {
-    void DataStore.set(STORE_KEY, favorites);
+    void DataStore.set(STORE_KEY, favorites.filter(entry => !entry.syncedUrl));
     publishFavorites();
 }
 
@@ -124,10 +187,18 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
 
     for (const a of msg.attachments ?? []) {
         if (attachmentId && String(a?.id) !== attachmentId) continue;
-        add(a?.url || a?.proxy_url, a?.title || a?.filename, {
+        if (a?.content_type === "image/gif" || /\.gif(?:[?#]|$)/i.test(a?.url)) continue;
+        const file = !/^(?:image|video)\//.test(a?.content_type ?? "") && !/\.(?:avif|jpe?g|png|webp|webm|mp4)$/i.test(a?.filename);
+        add(a?.url || a?.proxy_url, a?.filename, {
+            attachmentId: file ? a?.id : undefined,
+            format: file ? undefined : a?.content_type?.startsWith("video/") || /\.(?:webm|mp4)$/i.test(a?.filename) ? 2 : 1,
+            width: a?.width,
+            height: a?.height,
+            title: a?.title,
+            description: a?.description,
             size: typeof a?.size === "number" ? a.size : undefined,
             contentType: typeof a?.content_type === "string" ? a.content_type : undefined,
-            preview: typeof a?.placeholder_url === "string" ? a.placeholder_url : undefined,
+            preview: a?.proxy_url ?? a?.placeholder_url,
         });
     }
     if (attachmentId) return found;
@@ -136,12 +207,16 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
         if (e.video) {
             const proxy = e.video.proxy_url ?? e.video.proxyURL;
             const preview = proxy ?? e.thumbnail?.proxy_url ?? e.thumbnail?.proxyURL ?? e.video.url;
-            add(proxy ? e.video.url : e.url ?? e.video.url, e.title, { preview });
+            add(proxy ? e.video.url : e.url ?? e.video.url, e.title, {
+                preview, format: proxy ? 2 : 1, width: e.video.width, height: e.video.height,
+            });
             continue;
         }
         for (const image of Array.isArray(e.images) && e.images.length ? e.images : [e.image]) {
             if (!image?.url || image.animated || /\.gif(?:[?#]|$)/i.test(image.url)) continue;
-            add(image.url, e.title, { preview: image.proxy_url ?? image.proxyURL });
+            add(image.url, e.title, {
+                preview: image.proxy_url ?? image.proxyURL, format: 1, width: image.width, height: image.height,
+            });
         }
     }
     for (const sticker of msg.sticker_items ?? msg.stickers ?? []) {
@@ -167,8 +242,13 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
         for (const c of nodes) {
             if (!c || typeof c !== "object") continue;
             // Components V2 File (type 13) / Media Gallery (type 12)
-            if (c.file?.url) add(c.file.url, c.name || c.file.filename, { size: c.size, contentType: c.file.content_type });
-            if (c.media?.url) add(c.media.url, c.description);
+            if (c.file?.url) add(c.file.url, c.name || c.file.filename, {
+                attachmentId: c.id, size: c.size, contentType: c.file.content_type, description: c.description,
+            });
+            if (c.media?.url) add(c.media.url, c.description, {
+                preview: c.media.proxy_url, width: c.media.width, height: c.media.height,
+                format: c.media.content_type?.startsWith("video/") ? 2 : 1,
+            });
             if (Array.isArray(c.items)) visitComponents(c.items);
             if (Array.isArray(c.components)) visitComponents(c.components);
         }
@@ -178,18 +258,72 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
     return found;
 }
 
-function toggleFavorites(items: FavoriteEntry[], messageId?: string): void {
+let changes = Promise.resolve();
+
+function toggleFavorites(items: FavoriteEntry[], messageId?: string) {
     if (!items.length) return;
-    const ids = new Set(items.map(entryKey));
-    if ([...ids].every(id => favorites.some(f => entryKey(f) === id))) {
-        favorites = favorites.filter(f => !ids.has(entryKey(f)));
-    } else {
+    const run = currentRunId;
+    changes = changes.then(async () => {
+        if (!active || run !== currentRunId) return;
+        const existing = new Map(favorites.map(entry => [entryKey(entry), entry]));
+        const remove = items.every(item => existing.has(entryKey(item)));
         for (const item of items) {
-            if (!favorites.some(f => entryKey(f) === entryKey(item))) favorites.push(item);
+            let local = false;
+            const key = entryKey(item);
+            const previous = existing.get(key);
+            if (previous && !remove) continue;
+            const url = URL.parse(item.url);
+            if (remove && previous?.syncedUrl) {
+                await FrecencyStore.setFavoriteGif({ url: previous.syncedUrl, src: "", width: 0, height: 0, format: 0, favorite: false });
+            } else if (!remove && item.format && url?.protocol === "https:") {
+                await FrecencyStore.setFavoriteGif({
+                    url: item.url, src: item.preview || item.url, format: item.format,
+                    width: item.width || 160, height: item.height || 55, favorite: true,
+                });
+                item.syncedUrl = item.url;
+            } else if (!remove && item.attachmentId && url?.protocol === "https:" && DISCORD_CDN_HOSTS.has(url.host)
+                && /^\/(?:ephemeral-)?attachments\//.test(url.pathname)) {
+                const name = (item.title?.trim() || item.filename).slice(0, 50);
+                const size = fileSize(item.size);
+                let thumbnail;
+                if (!settings.store.localThumbnails) {
+                    const base = new URL("https://placeholder.nin0.dev/image");
+                    base.searchParams.set("name", name);
+                    base.searchParams.set("subtitle", size);
+                    const result = await RestAPI.post({ url: "/unfurler/embed-urls", body: { urls: [base.href] } }).catch(() => null);
+                    const proxy = result?.body?.embeds?.[0]?.thumbnail?.proxy_url;
+                    if (typeof proxy === "string" && proxy.startsWith("https://")) thumbnail = proxy.split("#")[0];
+                }
+                if (!thumbnail) {
+                    const text = name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+                    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="110"><rect width="100%" height="100%" rx="10" fill="#242429"/><g font-family="sans-serif"><text x="16" y="48" fill="white" font-size="18">${text}</text><text x="16" y="78" fill="#bbb" font-size="14">${size}</text></g></svg>`;
+                    thumbnail = "data:image/svg+xml," + encodeURIComponent(svg);
+                }
+                const fields = [item.attachmentId, item.filename, item.size ?? 0, url.pathname, item.contentType ?? "", item.title, item.description];
+                const data = new TextEncoder().encode(JSON.stringify([0, fields]));
+                if (data.length > 16384) throw new Error("File metadata too large.");
+                const hash = deflateSync(data).toBase64().replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+                if (!active || run !== currentRunId) return;
+                await FrecencyStore.setFavoriteGif({
+                    url: item.url, src: thumbnail + "#" + hash, width: 160, height: 55, format: 0, favorite: true,
+                });
+                item.syncedUrl = item.url;
+                item.kind = "file";
+                item.preview = thumbnail;
+            } else {
+                local = true;
+            }
+            if (!active || run !== currentRunId) return;
+            favorites = favorites.filter(f => entryKey(f) !== key);
+            if (!remove) favorites.unshift(item);
+            if (local) persistFavorites();
+            else publishFavorites();
         }
-    }
-    persistFavorites();
-    refreshMessageAccessories(messageId);
+        refreshMessageAccessories(messageId);
+    }).catch(() => {
+        if (active && run === currentRunId) showToast?.("Could not update favorites.", "critical");
+    });
+    return changes;
 }
 
 function entryKey(entry: FavoriteEntry): string {
@@ -199,7 +333,7 @@ function entryKey(entry: FavoriteEntry): string {
     return url.href;
 }
 
-function entryKind(entry: FavoriteEntry): "emoji" | "sticker" | "gif" {
+function entryKind(entry: FavoriteEntry): "emoji" | "sticker" | "gif" | "file" {
     if (entry.kind) return entry.kind;
     const url = URL.parse(entry.url);
     if (url && DISCORD_CDN_HOSTS.has(url.hostname)) {
@@ -212,6 +346,8 @@ function entryKind(entry: FavoriteEntry): "emoji" | "sticker" | "gif" {
 function previewSource(entry: FavoriteEntry): string | undefined {
     const url = URL.parse(entry.preview ?? entry.url);
     if (!url || url.protocol !== "https:") return;
+    if (entry.format === 2) return;
+    if (entry.syncedUrl && entry.preview) return url.href;
     if (/\.(?:avif|gif|jpe?g|png|webp)$/i.test(url.pathname)
         || (entry.preview === undefined && entry.contentType?.startsWith("image/"))) return url.href;
 }
@@ -220,14 +356,16 @@ function publishFavorites(): void {
     updateExpressionPickerButton(PICKER_ID, {
         items: favorites.map(entry => ({
             id: entryKey(entry),
+            url: entry.url,
             kind: entryKind(entry),
-            label: entry.filename,
+            label: entry.title?.trim() || entry.filename,
+            fileSize: entry.kind === "file" ? fileSize(entry.size) : undefined,
             src: previewSource(entry),
             unicode: entryKind(entry) === "emoji" && !entry.preview && !URL.parse(entry.url) ? entry.url : undefined,
             lottieId: entryKind(entry) === "sticker"
                 ? URL.parse(entry.url)?.pathname.match(/^\/stickers\/(\d+)\.json$/)?.[1]
                 : undefined,
-            video: /\.(?:mp4|webm)(?:[?#]|$)/i.test(entry.preview ?? entry.url) ? entry.preview ?? entry.url : undefined,
+            video: entry.format === 2 || /\.(?:mp4|webm)(?:[?#]|$)/i.test(entry.preview ?? entry.url) ? entry.preview ?? entry.url : undefined,
         })),
     });
 }
@@ -235,6 +373,10 @@ function publishFavorites(): void {
 async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
     const action = event.action ?? "";
     if (action === "open") {
+        const run = currentRunId;
+        const synced = await FrecencyStore.load().catch(() => null);
+        if (!active || run !== currentRunId) return;
+        if (synced) readFavorites(synced);
         const pending = favorites.flatMap(entry => [entry.url, entry.preview].filter((url): url is string => Boolean(url)));
         await refreshDiscordUrls([...new Set(pending)]);
         return;
@@ -245,27 +387,46 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
     const target = favorites.find(entry => entryKey(entry) === id);
     if (!target) return;
     if (action.startsWith("remove:")) {
-        favorites = favorites.filter(entry => entryKey(entry) !== id);
-        persistFavorites();
-        refreshMessageAccessories();
+        await toggleFavorites([target]);
     } else if (action.startsWith("pick:") && event.channelId && event.channelId !== "0") {
         const channel = ChannelStore.getChannel(event.channelId);
-        if (!channel || !(channel.type === 1 || channel.type === 3 || PermissionStore.can(PermissionsBits.ATTACH_FILES, channel) || PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel))) return;
+        if (!channel) return;
+        const dm = channel.type === 1 || channel.type === 3;
+        const canUpload = dm || PermissionStore.can(PermissionsBits.ATTACH_FILES, channel);
+        if (target.kind === "file" ? !canUpload : !dm && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return;
         try {
-            await sendFavorite(event.channelId, target);
+            await sendFavorite(event.channelId, target, canUpload);
         } catch {
             showToast?.(`Couldn't upload ${target.filename}`, "critical");
         }
     }
 }
 
-async function sendFavorite(channelId: string, target: FavoriteEntry): Promise<void> {
+async function sendFavorite(channelId: string, target: FavoriteEntry, canUpload: boolean): Promise<void> {
     const kind = entryKind(target);
     const url = URL.parse(target.url);
     const stickerId = target.stickerId ?? (kind === "sticker" ? url?.pathname.match(/^\/stickers\/(\d+)/)?.[1] : undefined);
     const runId = currentRunId;
     if (!stickerId) await refreshDiscordUrls([target.url]);
     if (!active || runId !== currentRunId || !favorites.includes(target)) return;
+    if (kind === "file" || (settings.store.uploadMedia && kind === "gif" && canUpload && url && DISCORD_CDN_HOSTS.has(url.host))) {
+        if (!url || url.protocol !== "https:" || !DISCORD_CDN_HOSTS.has(url.host)) return;
+        const response = await fetch(target.url);
+        if (!response.ok) throw new Error("Could not download favorite.");
+        const bytes = await response.bytes();
+        if (!active || runId !== currentRunId || !favorites.includes(target) || SelectedChannelStore.getChannelId() !== channelId) return;
+        const ext = target.filename.lastIndexOf(".");
+        const name = target.title == null ? target.filename : target.title + (ext > 0 ? target.filename.slice(ext) : "");
+        const filename = name.replace(/[\\/"\r\n]/g, "_") || "file";
+        const contentType = response.headers.get("content-type")?.split(";")[0] || target.contentType || "application/octet-stream";
+        const attachments = [{ id: 0, filename, description: target.description }];
+        await RestAPI.post({
+            url: `/channels/${channelId}/messages`,
+            body: { payload_json: JSON.stringify({ attachments }) },
+            file: { field: "files[0]", filename, contentType, bytes },
+        });
+        return;
+    }
     const res = await RestAPI.post({
         url: `/channels/${channelId}/messages`,
         body: stickerId ? { sticker_ids: [stickerId] } : { content: target.url },
@@ -359,7 +520,22 @@ definePlugin({
                 onAction: onPickerAction,
             }),
         );
-        publishFavorites();
+        const synced = FrecencyStore.getCurrentValue();
+        if (synced) readFavorites(synced);
+        else publishFavorites();
+    },
+
+    gateway: {
+        READY() {
+            currentRunId++;
+            favorites = favorites.filter(item => !item.syncedUrl);
+            publishFavorites();
+        },
+        USER_SETTINGS_PROTO_UPDATE(data) {
+            if ((data.settings ?? data).type !== 2) return;
+            const synced = FrecencyStore.getCurrentValue();
+            if (synced) readFavorites(synced);
+        },
     },
 
     stop() {

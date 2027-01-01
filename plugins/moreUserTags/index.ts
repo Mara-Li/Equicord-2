@@ -64,9 +64,10 @@ function refreshTags() {
 
 function updateAppTag() {
     removeStyle?.();
-    removeStyle = settings.store.dontShowBotTag || settings.store.noAppsAllowed
-        ? registerStyle("more-user-tags-app", "#header-app-tag-* { display: none; }")
-        : undefined;
+    const selector = settings.store.dontShowBotTag
+        ? "#header-app-tag-*, #reply-app-tag-*, #system-app-tag-*, #app-tag"
+        : settings.store.noAppsAllowed ? "#header-app-tag-*" : "";
+    removeStyle = selector ? registerStyle("more-user-tags-app", `${selector} { display: none; }`) : undefined;
     refreshTags();
 }
 

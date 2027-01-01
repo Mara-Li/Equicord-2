@@ -24,6 +24,16 @@ const settings = definePluginSettings({
             pendingIdle.timer = setTimeout(pendingIdle.expire, Math.max(0, remaining));
         },
     },
+    offlineTimeout: {
+        description: "Minutes of inactivity before going from idle to invisible (0 to disable)",
+        type: OptionType.SLIDER,
+        markers: [0, 30, 60, 90, 120, 150, 180, 210, 240],
+        default: 0,
+        stickToMarkers: false,
+        onChange(minutes) {
+            updateOfflineTimer(minutes);
+        },
+    },
     remainInIdle: {
         description: "When you come back to Discord, remain idle until you confirm you want to go online",
         type: OptionType.BOOLEAN,
@@ -47,8 +57,51 @@ let manualOnlineConfirmed = false;
 let idleSince: number | null = null;
 let remainNoticeId: string | null = null;
 let pendingIdle: { timer: number; since: number; expire: () => void; } | undefined;
+let inactive: { account: string; since: number; afk: boolean; invisible: boolean; timer?: number; } | undefined;
+
+function clearInactivity() {
+    clearTimeout(inactive?.timer);
+    inactive = undefined;
+}
+
+function updateOfflineTimer(minutes: number) {
+    const idle = inactive;
+    if (!idle) return;
+    clearTimeout(idle.timer);
+    const remaining = minutes * 60_000 - (Date.now() - idle.since);
+    if (idle.invisible && (!minutes || remaining > 0)) {
+        if (UserStore.getCurrentUser()?.id !== idle.account) return;
+        const current = PresenceStore.getStatus();
+        if (current.status !== "idle" && current.status !== "invisible") return;
+        sendGatewayPayload(3, { status: "idle", since: idle.since, afk: idle.afk, activities: current.activities });
+        idle.invisible = false;
+    }
+    if (!minutes || idle.invisible) return;
+    idle.timer = setTimeout(() => {
+        if (inactive !== idle || UserStore.getCurrentUser()?.id !== idle.account) return;
+        const current = PresenceStore.getStatus();
+        if (current.status !== "idle") return;
+        sendGatewayPayload(3, { status: "invisible", since: idle.since, afk: idle.afk, activities: current.activities });
+        idle.invisible = true;
+    }, Math.max(0, remaining));
+}
+
+function trackIdle(since: number, afk: boolean) {
+    idleSince ??= since;
+    manualOnlineConfirmed = false;
+    const account = UserStore.getCurrentUser()?.id;
+    if (!account) return clearInactivity();
+    if (inactive && inactive.account === account && inactive.since === since) {
+        inactive.afk = afk;
+        return;
+    }
+    clearTimeout(inactive?.timer);
+    inactive = { account, since, afk, invisible: false };
+    updateOfflineTimer(settings.store.offlineTimeout);
+}
 
 function resetIdle() {
+    clearInactivity();
     clearTimeout(pendingIdle?.timer);
     pendingIdle = undefined;
     if (remainNoticeId) dismissNotice(remainNoticeId);
@@ -58,6 +111,7 @@ function resetIdle() {
 }
 
 function confirmBackOnline(): void {
+    clearInactivity();
     manualOnlineConfirmed = true;
     idleSince = null;
     if (remainNoticeId) {
@@ -114,6 +168,7 @@ definePlugin({
                 const since = typeof d.since === "number" && d.since > 0 && d.since <= now ? d.since : null;
                 const remaining = since === null ? 0 : since + timeoutMinutes * 60_000 - now;
                 if (!nativeTimeout && since !== null && remaining > 0) {
+                    clearInactivity();
                     const idle = { ...d };
                     const account = UserStore.getCurrentUser()?.id;
                     const expire = () => {
@@ -124,8 +179,7 @@ definePlugin({
                         if (current?.status === "invisible" || current?.status === "dnd") return;
                         try {
                             sendGatewayPayload(3, { ...idle, activities: current?.activities ?? idle.activities });
-                            idleSince = since;
-                            manualOnlineConfirmed = false;
+                            trackIdle(since, idle.afk === true);
                         } catch {}
                     };
                     pendingIdle = { timer: setTimeout(expire, remaining), since, expire };
@@ -133,11 +187,15 @@ definePlugin({
                     d.since = null;
                     return d;
                 }
-                idleSince ??= since ?? now;
-                manualOnlineConfirmed = false;
+                trackIdle(since ?? idleSince ?? now, d.afk === true);
+                if (inactive?.invisible) {
+                    d.status = "invisible";
+                    return d;
+                }
                 return;
             }
 
+            clearInactivity();
             if (idleSince !== null && d.status === "online") {
                 if (!settings.store.remainInIdle) {
                     idleSince = null;

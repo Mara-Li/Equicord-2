@@ -99,7 +99,7 @@ function applyBrandingToEmbeds(embeds: Record<string, any>[], msgKey?: string): 
         const branding = cache.get(videoId);
         if (!branding) continue;
         const key = msgKey && `${msgKey}:${i}:${videoId}`;
-        const state = (key && toggledState.get(key)) || { enabled: true };
+        const state = (key && toggledState.get(key)) || { enabled: settings.store.dearrowByDefault };
         if (!state.enabled || !applyBranding(embed, branding, state)) continue;
         if (key) rememberToggleState(key, state);
         changed = true;
@@ -145,7 +145,7 @@ async function fetchBranding(videoId: string): Promise<Branding | null> {
 }
 
 function applyDearrow(msg: Record<string, any>): boolean {
-    if (!settings.store.dearrowByDefault || !Array.isArray(msg?.embeds)) return false;
+    if (!Array.isArray(msg?.embeds)) return false;
     const { channel_id: channelId, id } = msg;
     return applyBrandingToEmbeds(msg.embeds, channelId && id ? `${channelId}:${id}` : undefined);
 }
@@ -172,7 +172,7 @@ definePlugin({
                 ...embed,
                 thumbnail: embed?.thumbnail ? { ...embed.thumbnail } : embed?.thumbnail,
             }));
-            if (settings.store.dearrowByDefault && applyBrandingToEmbeds(embeds, `${channelId}:${messageId}`)) {
+            if (applyBrandingToEmbeds(embeds, `${channelId}:${messageId}`)) {
                 updateMessage(channelId, messageId, { embeds });
             }
             if (settings.store.hideButton) return null;

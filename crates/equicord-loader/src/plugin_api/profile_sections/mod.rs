@@ -23,7 +23,6 @@ use crate::utils::ops::{Mem, Op, Reg};
 pub(crate) mod leyline;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) mod tabs;
-#[cfg(all(windows, target_arch = "x86_64"))]
 mod themes;
 
 static POPOUT_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -924,16 +923,20 @@ fn visible_profile_sections() -> Vec<crate::plugin_api::extensions::ExtensionEnt
         .collect()
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 static THEME_FIELDS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
 static PROFILE_LIGHT: AtomicUsize = AtomicUsize::new(2);
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 fn theme_fields(image: &Image, body: usize) -> Option<(usize, usize)> {
     use crate::utils::ops::{Operand, Target};
-    let roles = function_using(image, b"pb-roles-last-{}-{}").ok()?;
+    let peer = if image.arm64 {
+        function_using(image, b"profile-banner-host")
+    } else {
+        function_using(image, b"pb-roles-last-{}-{}")
+    }
+    .ok()?;
     let mut common = None::<BTreeSet<_>>;
-    for start in [roles, body] {
+    for start in [peer, body] {
         let (_, end) = image.function_bounds(start)?;
         let mut candidates = BTreeSet::new();
         let mut modes = HashMap::new();
@@ -952,7 +955,7 @@ fn theme_fields(image: &Image, body: usize) -> Option<(usize, usize)> {
                         modes.entry(offset).or_insert_with(BTreeSet::new).insert(value);
                     }
                 }
-                Op::Call(Target::Direct(target)) => {
+                Op::Call(Target::Direct(target) | Target::Slot(target)) => {
                     if let Value::Loaded {
                         from: flow::Holder::Argument(1),
                         offset,
@@ -978,7 +981,7 @@ fn theme_fields(image: &Image, body: usize) -> Option<(usize, usize)> {
     (fields.len() == 1).then_some((rgb, mode))
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+#[cfg(any(test, target_arch = "x86_64"))]
 fn profile_contrast(mode: u8, rgb: u32) -> usize {
     match mode {
         0 => 1,
@@ -1001,7 +1004,6 @@ fn light_profile(user: u64, guild: u64) -> bool {
         1 => return true,
         _ => {}
     }
-    #[cfg(all(windows, target_arch = "x86_64"))]
     if crate::api::state::hide_profile_theme(user) {
         return crate::api::styles::host_light_mode();
     }
@@ -1074,9 +1076,11 @@ extern "C-unwind" fn append_role_control(mut list: usize, add_role: usize) -> us
             "userId": user_id, "guildId": guild,
         });
         let button = Decoration {
+            inline: Vec::new(),
             below_name: false,
             activity_user: None,
             color_dm_name: false,
+            theme_color: None,
             icon: Some(Icon::Native(icon.to_owned())),
             text: None,
             tooltip: Some(short_label(entry, 32)),
@@ -1889,6 +1893,7 @@ pub fn install(image: &Image) -> String {
     };
     CARD_USER.store(hooks.card_user, Ordering::Relaxed);
     CARD_MODE.store(hooks.card_mode, Ordering::Relaxed);
+    themes::install(image, &hooks);
     if let Err(err) = crate::patches::better_blocked_users::install_popout(image, hooks.card_user) {
         crate::log(&format!("BetterBlockedUsers: {err}"));
     }
@@ -1945,7 +1950,6 @@ pub fn install(image: &Image) -> String {
 #[cfg(target_arch = "x86_64")]
 type Body = extern "C-unwind" fn(*mut u8, usize, usize, usize, usize) -> *mut u8;
 
-#[cfg(target_arch = "x86_64")]
 fn card_user(card: usize) -> u64 {
     match CARD_USER.load(Ordering::Relaxed) {
         // SAFETY: `card` is the card Phoenix is rendering, and the offset was located in its footer.
@@ -1962,7 +1966,6 @@ extern "C-unwind" fn popout_detour(out: *mut u8, card: usize, a: usize, b: usize
     // SAFETY: `card` is the card Phoenix is rendering, and the mode offset was located in this body.
     let side_bar = card >= 0x10000 && unsafe { ((card + CARD_MODE.load(Ordering::Relaxed)) as *const u8).read() } == 2;
     SCOPE_SIDE_BAR.store(side_bar, Ordering::Relaxed);
-    #[cfg(windows)]
     if let Some(&(rgb, mode)) = THEME_FIELDS.get()
         && a >= 0x10000
     {
@@ -2079,13 +2082,7 @@ pub fn install(image: &Image) -> String {
     if let Err(err) = crate::patches::better_blocked_users::install_popout(image, bodies.card_user) {
         crate::log(&format!("BetterBlockedUsers: {err}"));
     }
-    #[cfg(windows)]
-    if let Some(fields) = theme_fields(image, bodies.popout_any) {
-        let _ = THEME_FIELDS.set(fields);
-        if let Err(err) = themes::install(image, bodies.card_user, fields) {
-            crate::log(&format!("NoProfileThemes: {err}"));
-        }
-    }
+    themes::install(image, &bodies);
     #[cfg(windows)]
     let activity = activity_call(image, bodies.popout_any);
     // SAFETY: every target starts a builder found by its strings, returns its element in the sret it takes

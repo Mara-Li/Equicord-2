@@ -1,5 +1,5 @@
 import { addChatBarButton, updateChatBarButton } from "@api/ChatButtons";
-import { pickFiles } from "@api/Files";
+import { pickFiles, uploadAttachments } from "@api/Files";
 import { RestAPI } from "@api/RestAPI";
 import { ChannelStore, MessageStore, PermissionStore, UserStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
@@ -7,7 +7,6 @@ import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 type AttachmentFile = { name: string; bytes: Uint8Array; };
-type UploadSlot = { id: string | number; upload_url: string; upload_filename: string; };
 type Message = {
     id: string;
     channel_id: string;
@@ -47,33 +46,10 @@ async function addAttachments(channelId: string, messageId: string, files: Attac
     if (!files.length || !currentAttachments(channelId, messageId, files.length)) return;
     showToast?.("Uploading, this can take a while...");
 
-    const { body } = await RestAPI.post<{ attachments: UploadSlot[]; }>({
-        url: `/channels/${channelId}/attachments`,
-        body: {
-            files: files.map((file, i) => ({
-                filename: file.name,
-                file_size: file.bytes.byteLength,
-                id: String(i),
-                is_clip: false
-            }))
-        }
-    });
-
-    if (session !== generation) return;
-    const slots = new Map(body.attachments.map(slot => [String(slot.id), slot]));
-    const uploads = files.map((file, i) => {
-        const slot = slots.get(String(i));
-        if (!slot?.upload_url || !slot.upload_filename) throw new Error("Missing upload slot");
-        return { file, slot };
-    });
-    const added = await Promise.all(uploads.map(async ({ file, slot }) => {
-        const result = await fetch(slot.upload_url, { method: "PUT", body: file.bytes });
-        if (!result.ok) throw new Error("Upload failed");
-        return { id: String(slot.id), uploaded_filename: slot.upload_filename, filename: file.name };
-    }));
+    const added = await uploadAttachments(channelId, files, () => session === generation);
 
     // Another edit may have changed the list while the uploads were running.
-    if (session !== generation) return;
+    if (!added || session !== generation) return;
     const existing = currentAttachments(channelId, messageId, files.length);
     if (!existing) return;
     await RestAPI.patch({

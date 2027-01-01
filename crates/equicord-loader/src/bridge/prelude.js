@@ -138,7 +138,7 @@
         return false;
     };
 
-    const decorationFields = ["icon", "text", "color", "background", "size", "tooltip", "belowName", "colorDmName"];
+    const decorationFields = ["icon", "text", "inline", "color", "background", "size", "tooltip", "belowName", "colorDmName"];
     const decorationKey = (row, identifier) => `${row.type}:${row.guildId}:${row.channelId}:${row.userId}:${identifier}`;
     const decorate = row => {
         const dm = row.type === "dm";
@@ -194,7 +194,7 @@
     };
 
     const request = method => options => new Promise((resolve, reject) => {
-        const { url, query, body, headers } = typeof options === "string" ? { url: options } : options;
+        const { url, query, body, headers, file } = typeof options === "string" ? { url: options } : options;
         if (typeof url !== "string" || !url.startsWith("/") || url.startsWith("//")) {
             throw new TypeError("url must be an API path like /users/@me");
         }
@@ -203,43 +203,11 @@
             .filter(([, value]) => value != null)
             .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
         if (pairs.length) path += (path.includes("?") ? "&" : "?") + pairs.join("&");
+        const upload = file && { field: file.field, filename: file.filename, contentType: file.contentType, data: file.bytes.toBase64() };
         const id = host.requestId();
         requests.set(id, { resolve, reject });
-        host.request(id, JSON.stringify({ method, path, body, headers }));
+        host.request(id, JSON.stringify({ method, path, body, headers, file: upload }));
     });
-
-    const _b64Table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const bytesToBase64 = bytes => {
-        let out = "";
-        for (let i = 0; i < bytes.length; i += 3) {
-            const b0 = bytes[i];
-            const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
-            const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
-            const n = (b0 << 16) | (b1 << 8) | b2;
-            out += _b64Table[(n >> 18) & 63] + _b64Table[(n >> 12) & 63]
-                + (i + 1 < bytes.length ? _b64Table[(n >> 6) & 63] : "=")
-                + (i + 2 < bytes.length ? _b64Table[n & 63] : "=");
-        }
-        return out;
-    };
-    const base64ToBytes = str => {
-        const clean = String(str).replace(/[^A-Za-z0-9+/=_-]/g, "");
-        const out = [];
-        let buf = 0, bits = 0;
-        for (let i = 0; i < clean.length; i++) {
-            const c = clean[i];
-            if (c === "=") break;
-            const idx = c === "-" ? 62 : c === "_" ? 63 : _b64Table.indexOf(c);
-            if (idx < 0) continue;
-            buf = (buf << 6) | idx;
-            bits += 6;
-            if (bits >= 8) {
-                bits -= 8;
-                out.push((buf >> bits) & 255);
-            }
-        }
-        return new Uint8Array(out);
-    };
 
     const loopbackHttpHost = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?(?:[/?#]|$)/i;
     const isAllowedFetchUrl = url => {
@@ -261,9 +229,9 @@
                 payloadBody = body;
                 if (!hasContentType) reqHeaders["Content-Type"] = "text/plain;charset=UTF-8";
             } else if (body instanceof ArrayBuffer) {
-                bodyBase64 = bytesToBase64(new Uint8Array(body));
+                bodyBase64 = new Uint8Array(body).toBase64();
             } else if (ArrayBuffer.isView(body)) {
-                bodyBase64 = bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+                bodyBase64 = new Uint8Array(body.buffer, body.byteOffset, body.byteLength).toBase64();
             } else if (typeof body.append === "function" && typeof body.entries === "function" && typeof body.toString === "function") {
                 payloadBody = body.toString();
                 if (!hasContentType) reqHeaders["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8";
@@ -1388,7 +1356,10 @@
         composer: Object.freeze({
             getDraft: channelId => native.getDraft?.(String(channelId)) ?? "",
             getDrafts: () => native.getDrafts?.() ?? [],
-            insertText: text => native.insertText?.(String(text)),
+            getChannelId: () => native.getComposerChannelId?.(),
+            insertText: (text, channelId) => channelId === undefined
+                ? native.insertText?.(String(text))
+                : native.insertText?.(String(text), String(channelId)),
             setDraft: text => native.setDraft?.(String(text)),
         }),
         messages: Object.freeze({
@@ -1432,10 +1403,11 @@
         }),
         images: Object.freeze({
             decode: bytes => imageJob("decode", [bytes]),
+            decodeVideo: (bytes, width, height) => imageJob("video", [bytes], width, height),
             thumbnail: (bytes, maxSide) => imageJob("thumbnail", [bytes], maxSide),
-            async text(width, text, { font = "sans-serif", size = 16, padding = 0, color = 0x000000ff, background = 0 } = {}) {
+            async text(width, text, { font = "sans-serif", fontData, size = 16, padding = 0, color = 0x000000ff, background = 0 } = {}) {
                 if (typeof text !== "string" || text.length > 2048) throw new RangeError("Invalid image text.");
-                return (await imageJob("text", [{ text, font, size, padding, color, background }], width))[0];
+                return (await imageJob("text", [{ text, font, fontData, size, padding, color, background }], width))[0];
             },
             async canvas(width, height, layers = []) {
                 return (await imageJob("canvas", layers, width, height))[0];
@@ -1699,10 +1671,11 @@
                 const encodeItem = (item, root) => ({
                     id: String(item.id),
                     label: String(item.label ?? item.id),
-                    ...(root && slot === "window_menu" && item.children?.length ? {
+                    ...(root && (slot === "window_menu" || slot === "user_area") && item.children?.length ? {
                         children: menuItems(item.children).map(child => encodeItem(child, false)),
                     } : {}),
                     ...(typeof item.icon === "string" ? { icon: item.icon } : {}),
+                    ...(slot === "window_menu" && root && item.editRole ? { editRole: item.editRole } : {}),
                     ...(item.danger ? { danger: true } : {}),
                     ...(typeof item.checked === "boolean" ? { checked: item.checked } : {}),
                     ...(item.disabled ? { disabled: true } : {}),
@@ -2295,6 +2268,8 @@
                 const patches = new Set(data.navIds.flatMap(navId => [...navPatches.get(navId) ?? []]));
                 if (!patches.size && !globalPatches.size) return;
                 const context = enrichClick({
+                    pickerOwner: data.pickerOwner,
+                    gif: data.gif,
                     navId: data.navId,
                     isSearchResult: data.isSearchResult,
                     selectedText: data.selectedText,
@@ -2476,6 +2451,10 @@
                 messageAccessories,
                 messagePopover,
                 chatBox: makeSlot("chat_button"),
+                chatPanel: makeSlot("chat_panel"),
+                addFriend: makeSlot("add_friend"),
+                inboxTabs: makeSlot("inbox_tab"),
+                incomingCall: makeSlot("incoming_call"),
                 expressionPicker: makeSlot("expression_picker"),
                 gifPicker: makeSlot("gif_picker"),
                 chatButtons: makeSlot("chat_button"),
@@ -2620,6 +2599,7 @@
                                 id,
                                 native: Boolean(res?.native),
                                 previewPng: bytes => host.modalPreview?.(id, bytes) ?? null,
+                                previewGif: bytes => host.modalPreview?.(id, bytes) ?? null,
                                 update(next = {}) {
                                     const upd = JSON.parse(host.modalOp("updateCustom", JSON.stringify({
                                         id,
@@ -3419,7 +3399,7 @@
                 if (file === "pickFiles" || file === "pickAudio") {
                     return resolve(parsed.cancelled ? null : parsed.files.map(({ bytesBase64, ...picked }) => {
                         if (file === "pickAudio") picked.preview = callbacks => equicord.audio.createAudioPlayer("blob:preview", callbacks, bytesBase64);
-                        return { ...picked, bytes: base64ToBytes(bytesBase64) };
+                        return { ...picked, bytes: Uint8Array.fromBase64(bytesBase64) };
                     }));
                 }
                 if (file === "upload") return resolve({ size: parsed.size, chunk: host.takeUploadChunk(id) });
@@ -3431,7 +3411,7 @@
                 const finalUrl = typeof parsed.url === "string" && parsed.url.length > 0 ? parsed.url : url;
                 const b64 = typeof parsed.bytesBase64 === "string" ? parsed.bytesBase64 : null;
                 const toBytes = () => {
-                    if (b64 !== null) return base64ToBytes(b64);
+                    if (b64 !== null) return Uint8Array.fromBase64(b64);
                     const enc = [];
                     for (let i = 0; i < text.length; i++) enc.push(text.charCodeAt(i) & 0xff);
                     return new Uint8Array(enc);

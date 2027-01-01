@@ -153,9 +153,17 @@ struct ThemeKey {
     flags: [u8; 12],
 }
 
+const STATUS_TOKENS: [&str; 4] = [
+    "icon-status-online",
+    "icon-status-idle",
+    "icon-status-dnd",
+    "icon-status-offline",
+];
+
 struct CachedTheme {
     key: ThemeKey,
     theme: *const ManaTheme,
+    status: [Option<[f32; 4]>; STATUS_TOKENS.len()],
 }
 
 static CACHED: [AtomicPtr<CachedTheme>; 8] = [const { AtomicPtr::new(core::ptr::null_mut()) }; 8];
@@ -169,6 +177,7 @@ static LEAKED_PALETTES: Leaked = Mutex::new(None);
 
 thread_local! {
     static DRAWN_ROOT: Cell<u64> = const { Cell::new(0) };
+    static CURRENT_THEME: Cell<Option<&'static CachedTheme>> = const { Cell::new(None) };
     static IN_OVERLAY: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -1210,6 +1219,11 @@ pub(crate) unsafe fn palette_token(tag: u64, palette: *const Palette, token: &st
     Some([h / 360.0, s, l, f32::from(a) / 255.0])
 }
 
+pub(crate) fn status_color(token: &str) -> Option<[f32; 4]> {
+    let index = STATUS_TOKENS.iter().position(|&name| name == token)?;
+    CURRENT_THEME.get()?.status[index]
+}
+
 fn themed(orig: *const ManaTheme) -> *const ManaTheme {
     if stock_overlay() {
         return orig;
@@ -1234,21 +1248,27 @@ fn themed(orig: *const ManaTheme) -> *const ManaTheme {
             .find_map(|slot| unsafe { slot.load(Ordering::Acquire).as_ref() }.filter(|c| c.key == key))
     };
     let active = match cached() {
-        Some(c) => c.theme,
+        Some(c) => c,
         None => {
             let _guard = REBUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            cached().map_or_else(
-                || {
-                    let theme = rebuild_theme(orig, orig_is_light).cast_const();
-                    let entry = Box::leak(Box::new(CachedTheme { key, theme }));
-                    CACHED[NEXT_CACHED.fetch_add(1, Ordering::Relaxed) % CACHED.len()].store(entry, Ordering::Release);
-                    theme
-                },
-                |c| c.theme,
-            )
+            cached().unwrap_or_else(|| {
+                let theme = rebuild_theme(orig, orig_is_light).cast_const();
+                let palette = if theme.is_null() { orig } else { theme };
+                // SAFETY: the palette belongs to the live host theme or its leaked replacement.
+                let status = unsafe {
+                    STATUS_TOKENS.map(|name| {
+                        let theme = palette.as_ref()?;
+                        palette_token(theme.palette_tag, theme.palette_ptr, name)
+                    })
+                };
+                let entry = Box::leak(Box::new(CachedTheme { key, theme, status }));
+                CACHED[NEXT_CACHED.fetch_add(1, Ordering::Relaxed) % CACHED.len()].store(entry, Ordering::Release);
+                &*entry
+            })
         }
     };
-    if active.is_null() { orig } else { active }
+    CURRENT_THEME.set(Some(active));
+    if active.theme.is_null() { orig } else { active.theme }
 }
 
 fn on_setting_change(key: &str) {
@@ -1813,6 +1833,9 @@ mod tests {
         let targets = locate_theme_engine(&image).expect("theme engine targets");
         let names = locate_token_names(&image, targets.layout.color_count()).expect("design token names");
         assert!(names.is_sorted() && names.iter().any(|name| name == "white"));
+        for token in STATUS_TOKENS {
+            assert!(names.iter().any(|name| name == token), "{token}");
+        }
         locate_view_render(&image, &ROOT_NAMES).expect("root view render");
         assert!(targets.mana_theme_current > image.base);
         assert!(targets.base_palette_for_theme > image.base);
@@ -1872,7 +1895,10 @@ mod tests {
                 "interactive-icon-hover",
                 "user-profile-overlay-background",
                 "user-profile-overlay-background-hover",
-            ] {
+            ]
+            .into_iter()
+            .chain(STATUS_TOKENS)
+            {
                 assert!(names.iter().any(|name| name == token), "{variable}: missing {token}");
             }
             locate_view_render(&image, &ROOT_NAMES).unwrap_or_else(|err| panic!("{variable}: {err}"));

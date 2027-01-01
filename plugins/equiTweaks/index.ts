@@ -336,7 +336,7 @@ definePlugin({
             tooltip: standing.label,
             color: standing.color,
             onClick() {
-                void openAccountStanding();
+                if (!equicord.native.openAccountStanding?.()) void openAccountStanding();
             },
         } : null,
     },

@@ -37,19 +37,15 @@ function readConfiguredChoices(): string[] {
 }
 
 function sendStickers(channelId: string, stickerIds: string[], replyId: string) {
-    const base = `/channels/${channelId}/messages`;
-    if (settings.store.greetMode !== "Message" && stickerIds.length === 1) {
-        return RestAPI.post({ url: `${base}/${replyId}/greet`, body: { sticker_ids: stickerIds } });
-    }
     const guildId = ChannelStore.getChannel(channelId)?.guild_id;
-    return RestAPI.post({
-        url: base,
-        body: {
-            content: "", tts: false, sticker_ids: stickerIds,
-            message_reference: { type: 0, channel_id: channelId, message_id: replyId, ...(guildId ? { guild_id: guildId } : {}) },
-            allowed_mentions: { parse: [], replied_user: true },
-        },
-    });
+    const body = {
+        sticker_ids: stickerIds,
+        message_reference: { type: 0, channel_id: channelId, message_id: replyId, ...(guildId ? { guild_id: guildId } : {}) },
+        allowed_mentions: { parse: [], replied_user: true },
+    };
+    if (settings.store.greetMode === "Greet" && stickerIds.length === 1)
+        return RestAPI.post({ url: `/channels/${channelId}/greet`, body });
+    return RestAPI.post({ url: `/channels/${channelId}/messages`, body: { ...body, content: "", tts: false } });
 }
 
 // Stable 2.0.102170 welcome sticker descriptions in client order.
@@ -70,7 +66,8 @@ function closePicker() {
     current?.modal.close();
 }
 
-function pickGreeting(channelId: string, messageId: string) {
+function pickGreeting({ channelId, messageId }: { channelId?: string; messageId?: string; }) {
+    if (!channelId || !messageId || MessageStore.getMessage(channelId, messageId)?.deleted) return;
     closePicker();
     let multi = !!settings.store.unholyMultiGreetEnabled;
     let choices = readConfiguredChoices().filter(id => welcome.some(s => s.value === id)).slice(0, 3);
@@ -131,13 +128,14 @@ function pickGreeting(channelId: string, messageId: string) {
 
 definePlugin({
     name: "GreetStickerPicker",
-    description: "Choose welcome stickers from the message menu to greet or reply.",
+    description: "Right-click Wave or a message to choose a greeting sticker.",
     tags: ["Emotes", "Customisation"],
     authors: [Devs.Ven],
     isVencord: true,
     settings,
 
     gateway: {
+        "equicord:welcome-context": pickGreeting,
         MESSAGE_DELETE(data: { channel_id: string; id: string }) {
             if (panel && panel.channelId === data.channel_id && panel.messageId === data.id) closePicker();
         },
@@ -155,11 +153,7 @@ definePlugin({
                 render({ channelId, messageId }) {
                     return channelId && messageId && !MessageStore.getMessage(channelId, messageId)?.deleted ? {} : null;
                 },
-                onClick(event) {
-                    const { channelId, messageId } = event;
-                    if (!channelId || !messageId || MessageStore.getMessage(channelId, messageId)?.deleted) return;
-                    pickGreeting(channelId, messageId);
-                },
+                onClick: pickGreeting,
             }),
         );
     },

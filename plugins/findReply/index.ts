@@ -1,4 +1,4 @@
-import { addChannelToolbarButton } from "@api/HeaderBar";
+import { addChatPanel, updateChatPanel } from "@api/ChatButtons";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
@@ -26,80 +26,45 @@ const settings = definePluginSettings({
     },
 });
 
-interface ReplySession {
-    channelId: string;
-    guildId: string | null;
-    replies: Record<string, any>[];
-    index: number;
-}
-
-let session: ReplySession | null = null;
-const barCleanups: (() => void)[] = [];
+let panel: { channelId: string; remove(): void; } | null = null;
 
 function clearNavigator(): void {
-    session = null;
-    while (barCleanups.length) barCleanups.pop()?.();
+    panel?.remove();
+    panel = null;
 }
 
-function jumpToCurrent(): void {
-    if (!session) return;
-    const reply = session.replies[session.index];
-    if (!reply?.id) return;
-    openChannel?.(reply.channel_id || session.channelId, session.guildId, reply.id);
-}
+function mountNavigator(channelId: string, guildId: string | null, replies: Record<string, any>[]): void {
+    let page = 1;
+    function render(): Equicord.UiNode {
+        const first = Math.max(1, Math.min(page - 2, replies.length - 4));
+        return {
+            type: "row", gap: 4, align: "center",
+            children: [
+                { type: "button", id: "prev", label: "‹", tooltip: "Previous reply", action: String(page - 1), disabled: page === 1 },
+                ...Array.from({ length: Math.min(5, replies.length) }, (_, i) => {
+                    const label = String(first + i);
+                    const active = first + i === page;
+                    return { type: "button" as const, id: label, label, action: label, active, variant: active ? "primary" as const : "secondary" as const };
+                }),
+                { type: "button", id: "next", label: "›", tooltip: "Next reply", action: String(page + 1), disabled: page === replies.length },
+                { type: "button", id: "close", label: "", icon: "icons/XSmall.svg", tooltip: "Close reply navigator", action: "dismiss" },
+            ],
+        };
+    }
 
-function mountNavigator(next: ReplySession): void {
-    clearNavigator();
-    session = next;
-    barCleanups.push(
-        addChannelToolbarButton("find-reply-prev", () => {
-            if (!session || session.replies.length <= 1) return null;
-            return {
-                icon: "icons/ChevronSmallLeft.svg",
-                label: "Previous reply",
-                tooltip: "Jump to previous reply",
-                disabled: session.index <= 0,
-                onClick() {
-                    if (!session || session.index <= 0) return;
-                    session.index--;
-                    jumpToCurrent();
-                },
-            };
-        }, 200),
-        addChannelToolbarButton("find-reply-count", () => {
-            if (!session || session.replies.length <= 1) return null;
-            return {
-                icon: "icons/ChatArrowRight.svg",
-                label: `${session.index + 1}/${session.replies.length}`,
-                showLabel: true,
-                tooltip: "Jump to current reply",
-                onClick: jumpToCurrent,
-            };
-        }, 201),
-        addChannelToolbarButton("find-reply-next", () => {
-            if (!session || session.replies.length <= 1) return null;
-            return {
-                icon: "icons/ChevronSmallRight.svg",
-                label: "Next reply",
-                tooltip: "Jump to next reply",
-                disabled: session.index >= session.replies.length - 1,
-                onClick() {
-                    if (!session || session.index >= session.replies.length - 1) return;
-                    session.index++;
-                    jumpToCurrent();
-                },
-            };
-        }, 202),
-        addChannelToolbarButton("find-reply-close", () => {
-            if (!session || session.replies.length <= 1) return null;
-            return {
-                icon: "icons/XSmall.svg",
-                label: "Close reply navigator",
-                tooltip: "Close reply navigator",
-                onClick: clearNavigator,
-            };
-        }, 203),
-    );
+    const remove = addChatPanel("replies", {
+        channelId, node: render(),
+        onAction({ action }) {
+            if (action === "dismiss") return clearNavigator();
+            const next = Number(action);
+            const reply = replies[next - 1];
+            if (!reply) return;
+            page = next;
+            updateChatPanel("replies", { node: render() });
+            openChannel?.(reply.channel_id || channelId, guildId, reply.id);
+        },
+    });
+    panel = { channelId, remove };
 }
 
 function compareSnowflakes(a: string, b: string): number {
@@ -141,7 +106,7 @@ definePlugin({
 
     gateway: {
         "equicord:channel-select"(data: { channelId?: string; }) {
-            if (data?.channelId && data.channelId !== session?.channelId) {
+            if (data?.channelId && data.channelId !== panel?.channelId) {
                 clearNavigator();
             }
         },
@@ -166,7 +131,8 @@ definePlugin({
                     const rawGuild = event.guildId || ChannelStore.getChannel(event.channelId)?.guild_id || null;
                     const guildId = rawGuild === "@me" ? null : rawGuild;
                     if (replies.length > 1) {
-                        mountNavigator({ channelId: event.channelId, guildId, replies, index: 0 });
+                        mountNavigator(event.channelId, guildId, replies);
+                        showToast?.("Use the bottom panel to navigate between replies.");
                     }
                     openChannel?.(replies[0].channel_id || event.channelId, guildId, replies[0].id);
                 },

@@ -313,7 +313,7 @@ fn read(files: Vec<Pasted>) -> std::io::Result<Vec<Json>> {
 }
 
 extern "C-unwind" fn paste_detour(state: *mut c_void, item: *const [usize; 3], cx: *const [u64; 5]) {
-    if super::middle_click_tweaks::should_block_editor_paste() {
+    if super::middle_click_tweaks::should_block_paste(false) {
         return;
     }
     let edit = EDITS

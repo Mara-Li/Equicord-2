@@ -1,8 +1,6 @@
 use std::cell::Cell;
 use std::ffi::c_void;
-#[cfg(target_arch = "x86_64")]
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::locate::functions_referencing;
@@ -19,7 +17,6 @@ static PLATFORM_OPEN_URL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static DISPATCH_EVENT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
 static OPEN_URL_TRAMP: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_arch = "x86_64")]
 static HELD_BUTTONS: AtomicU8 = AtomicU8::new(0);
 
 const MOUSE_DOWN: u32 = 10;
@@ -202,7 +199,14 @@ fn entries(image: &Image) -> Result<(usize, OpenUrl), String> {
     Ok((dispatch_event, open_url))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MouseRelease {
+    pub position: [f32; 2],
+    pub modifiers: [u8; 4],
+}
+
 thread_local! {
+    pub(crate) static MOUSE_RELEASE: Cell<Option<MouseRelease>> = const { Cell::new(None) };
     static MIDDLE_DISPATCH: Cell<bool> = const { Cell::new(false) };
     static LAST_MIDDLE_UP: Cell<Option<Instant>> = const { Cell::new(None) };
 }
@@ -224,7 +228,37 @@ impl Drop for MouseDispatch {
     }
 }
 
-fn is_media_url(url: &str) -> bool {
+fn is_media_url(url: &str, message: u64) -> bool {
+    use serde_json::Value;
+
+    if let Some(channel) = crate::plugin_api::message_decorations::rendered_channel(message)
+        && let Some(json) = crate::api::state::cached_message_json(&channel.to_string(), &message.to_string())
+        && let Ok(row) = serde_json::from_str::<Value>(&json)
+    {
+        let matches = |item: &Value| item["url"] == url || item["proxy_url"] == url;
+        if let Some(mime) = row["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| matches(item))
+            .and_then(|item| item["content_type"].as_str())
+        {
+            return mime.starts_with("image/") || mime.starts_with("video/");
+        }
+        for embed in row["embeds"].as_array().into_iter().flatten() {
+            if ["image", "video", "thumbnail"]
+                .iter()
+                .any(|&field| matches(&embed[field]))
+            {
+                return true;
+            }
+            if matches(embed)
+                && let Some(kind) = embed["type"].as_str()
+            {
+                return matches!(kind, "image" | "video" | "gifv");
+            }
+        }
+    }
     let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
     [
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg", ".mp4", ".webm", ".mov", ".m4v",
@@ -244,7 +278,7 @@ fn blocks_paste(scope: &str, outside_input: bool, elapsed: u64, threshold: u64) 
     elapsed < threshold && (scope == "always" || (scope == "focus" && outside_input))
 }
 
-pub(crate) fn should_block_editor_paste() -> bool {
+pub(crate) fn should_block_paste(outside_input: bool) -> bool {
     if !settings_model::get_or("plugins.MiddleClickTweaks.enabled", false) {
         return false;
     }
@@ -254,7 +288,7 @@ pub(crate) fn should_block_editor_paste() -> bool {
     let scope = settings_model::value("plugins.MiddleClickTweaks.pasteScope");
     blocks_paste(
         scope.as_ref().and_then(|v| v.as_str()).unwrap_or("always"),
-        false,
+        outside_input,
         last.elapsed().as_millis() as u64,
         paste_threshold(),
     )
@@ -278,8 +312,10 @@ fn should_block_url(url_ptr: *const u8, url_len: usize) -> bool {
         .unwrap_or_else(|| "none".to_owned());
     match scope.as_str() {
         "both" => true,
-        "media" => is_media_url(url),
-        "links" => !is_media_url(url),
+        "media" | "links" => {
+            let message = crate::plugin_api::message_decorations::hovered_message_id();
+            is_media_url(url, message) == (scope == "media")
+        }
         _ => false,
     }
 }
@@ -415,7 +451,7 @@ fn text_focus_offset(image: &Image) -> Result<usize, String> {
 
 type DispatchEvent = extern "Rust" fn(*mut c_void, *const u8, *mut c_void) -> (bool, bool);
 
-extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
+extern "Rust" fn dispatch_event_detour<const PASSIVE: bool>(
     window: *mut c_void,
     event: *const u8,
     cx: *mut c_void,
@@ -424,6 +460,20 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
     let original: DispatchEvent = unsafe { std::mem::transmute(DISPATCH_EVENT_TRAMP.load(Ordering::Acquire)) };
     // SAFETY: the validated dispatch entry receives a PlatformInput with its discriminant at zero.
     let kind = unsafe { event.cast::<u32>().read() };
+    struct Restore(Option<MouseRelease>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MOUSE_RELEASE.set(self.0);
+        }
+    }
+    // SAFETY: mouse_up carries the position at 0x08 and the four modifiers just after the button.
+    let release = (kind == MOUSE_UP).then(|| unsafe {
+        MouseRelease {
+            position: event.add(0x08).cast::<[f32; 2]>().read_unaligned(),
+            modifiers: event.add(BUTTON + 1).cast::<[u8; 4]>().read_unaligned(),
+        }
+    });
+    let _restore = Restore(MOUSE_RELEASE.replace(release));
     if matches!(kind, MOUSE_DOWN | MOUSE_UP | MOUSE_MOVE) {
         let at = if kind == MOUSE_MOVE { 0x04 } else { 0x08 };
         // SAFETY: a mouse_move keeps its window position in logical pixels at 0x04, a mouse_down or mouse_up at 0x08 and
@@ -436,14 +486,23 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
         };
         crate::plugin_api::badges::full_profile::mouse_input(position, released);
     }
-    if KEYBOARD_ONLY {
+    let dispatch = || {
+        let result = original(window, event, cx);
+        // SAFETY: dispatch still owns the live Window and App after the event returns.
+        unsafe {
+            super::instant_screenshare::dispatch(window, cx);
+            super::open_channel::dispatch_favorites(window, cx);
+        }
+        result
+    };
+    if PASSIVE && !matches!(kind, MOUSE_DOWN | MOUSE_UP) {
         let name = match kind {
             KEY_DOWN => "equicord:keydown",
             KEY_UP => "equicord:keyup",
-            _ => return original(window, event, cx),
+            _ => return dispatch(),
         };
         if !crate::api::gateway::has_after(name) {
-            return original(window, event, cx);
+            return dispatch();
         }
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -559,13 +618,19 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
                 gateway::emit("equicord:keyup", &data.to_string());
                 return false;
             }
+            let paste = !PASSIVE
+                && data["alt"] == false
+                && data["meta"] == false
+                && ((data["ctrl"] == true && key.eq_ignore_ascii_case("v"))
+                    || (data["ctrl"] == false && data["shift"] == true && key.eq_ignore_ascii_case("insert")))
+                && should_block_paste(data["textInputFocused"] == false);
             data["repeat"] = (event.add(0x40).read() != 0).into();
             #[cfg(windows)]
             if let Some(code) = numpad_code(key, crate::plugin_api::extensions::key_held) {
                 data["code"] = code.into();
             }
             let data = data.to_string();
-            if KEYBOARD_ONLY
+            if PASSIVE
                 && !(key.eq_ignore_ascii_case("f1") && settings_model::get_or("plugins.NoF1.enabled", false))
             {
                 gateway::emit("equicord:keydown", &data);
@@ -573,7 +638,7 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
             }
             let verdict = gateway::local("equicord:keydown", data.clone());
             gateway::emit("equicord:keydown", &data);
-            matches!(verdict, Some(Verdict::Drop))
+            paste || matches!(verdict, Some(Verdict::Drop))
         })
         .unwrap_or(false);
         // The key strings of a prevented event are never freed, a few bytes per press.
@@ -597,12 +662,10 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
         };
         crate::api::gateway::emit("equicord:wheel", &data.to_string());
     }
-    #[cfg(target_arch = "x86_64")]
     // SAFETY: a mouse_down or mouse_up keeps its button at BUTTON.
     let mouse_button = matches!(kind, MOUSE_DOWN | MOUSE_UP).then(|| unsafe { event.add(BUTTON).read() });
     #[cfg(target_arch = "x86_64")]
-    let _dispatch = MouseDispatch::new(mouse_button == Some(MIDDLE), kind == MOUSE_UP);
-    #[cfg(target_arch = "x86_64")]
+    let _dispatch = (!PASSIVE).then(|| MouseDispatch::new(mouse_button == Some(MIDDLE), kind == MOUSE_UP));
     if let Some(button) = mouse_button {
         use crate::api::gateway::{self, Verdict};
 
@@ -615,13 +678,15 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
         } else {
             let held = HELD_BUTTONS.fetch_and(!bit, Ordering::AcqRel) & !bit;
             let aux = button != 2;
-            let listens = |event: &str| gateway::has_before(event) || gateway::has_after(event);
-            if listens("equicord:mouseup") || aux && listens("equicord:auxclick") {
-                // SAFETY: a mouse_up keeps its window position in logical pixels at 0x08, its click count at 0x10
-                // and its modifiers right after the button.
+            let listens = |event: &str| gateway::has_after(event) || !PASSIVE && gateway::has_before(event);
+            if let Some(MouseRelease {
+                position,
+                modifiers: flags,
+            }) = release
+                && (listens("equicord:mouseup") || aux && listens("equicord:auxclick"))
+            {
+                // SAFETY: a mouse_up keeps its click count at 0x10.
                 let data = unsafe {
-                    let position = event.add(0x08).cast::<[f32; 2]>().read_unaligned();
-                    let flags = event.add(BUTTON + 1).cast::<[u8; 4]>().read_unaligned();
                     serde_json::json!({
                         "button": ([3, 4, 0, 2, 1][button]),
                         "buttons": held,
@@ -632,11 +697,14 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
                     })
                     .to_string()
                 };
-                let mut prevented = matches!(gateway::local("equicord:mouseup", data.clone()), Some(Verdict::Drop));
-                gateway::emit("equicord:mouseup", &data);
+                let emit = |event: &str| {
+                    let prevented = !PASSIVE && matches!(gateway::local(event, data.clone()), Some(Verdict::Drop));
+                    gateway::emit(event, &data);
+                    prevented
+                };
+                let mut prevented = emit("equicord:mouseup");
                 if aux {
-                    prevented |= matches!(gateway::local("equicord:auxclick", data.clone()), Some(Verdict::Drop));
-                    gateway::emit("equicord:auxclick", &data);
+                    prevented |= emit("equicord:auxclick");
                 }
                 if prevented {
                     return (false, true);
@@ -652,13 +720,7 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
             return crate::components::gpui::release_user_area_drag(window, || original(window, event, cx));
         }
     }
-    let result = original(window, event, cx);
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    // SAFETY: dispatch still owns the live Window and App after the event returns.
-    unsafe {
-        super::instant_screenshare::dispatch(window, cx)
-    };
-    result
+    dispatch()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -919,6 +981,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn passive_dispatch_reports_mouse_releases_without_preventing_them() {
+        use crate::api::gateway::{self, Owner, Verdict};
+        use std::ptr::null_mut;
+
+        extern "Rust" fn original(_: *mut c_void, event: *const u8, _: *mut c_void) -> (bool, bool) {
+            let up = unsafe { event.cast::<u32>().read() } == MOUSE_UP;
+            assert_eq!(
+                MOUSE_RELEASE.get(),
+                up.then_some(MouseRelease {
+                    position: [37.5, 82.0],
+                    modifiers: [0, 0, 1, 0]
+                })
+            );
+            (true, false)
+        }
+
+        let owner = Owner::new();
+        let (send, receive) = std::sync::mpsc::channel();
+        let before = gateway::before(owner, "equicord:mouseup", |_, _| Verdict::Drop);
+        let after = gateway::after(owner, "equicord:mouseup", move |_, data| {
+            send.send(data.to_owned()).unwrap()
+        });
+        let previous = DISPATCH_EVENT_TRAMP.swap(original as *const () as usize, Ordering::AcqRel);
+        let mut event = [0_u32; 18];
+        event[2] = 37.5f32.to_bits();
+        event[3] = 82f32.to_bits();
+        event[4] = 1;
+        let mut results = Vec::new();
+        for (kind, button) in [(MOUSE_DOWN, RIGHT), (MOUSE_DOWN, 2), (MOUSE_UP, 2), (MOUSE_UP, RIGHT)] {
+            event[0] = kind;
+            event[6] = u32::from_ne_bytes([button, 0, 0, 1]);
+            results.push(dispatch_event_detour::<true>(
+                null_mut(),
+                event.as_ptr().cast(),
+                null_mut(),
+            ));
+        }
+        DISPATCH_EVENT_TRAMP.store(previous, Ordering::Release);
+        gateway::remove(before);
+        gateway::remove(after);
+        let releases: Vec<serde_json::Value> = receive
+            .try_iter()
+            .map(|data| serde_json::from_str(&data).unwrap())
+            .collect();
+        assert_eq!(results, [(true, false); 4]);
+        assert_eq!(MOUSE_RELEASE.get(), None);
+        assert_eq!(releases.len(), 2);
+        assert_eq!(
+            releases[0],
+            serde_json::json!({
+                "button": 0, "buttons": 2, "clientX": 37.5, "clientY": 82.0, "detail": 1,
+                "ctrl": false, "alt": false, "shift": true, "meta": false
+            })
+        );
+        assert_eq!(releases[1]["button"], 2);
+        assert_eq!(releases[1]["buttons"], 0);
+    }
+
+    #[test]
     fn appkit_keyboard_distinguishes_right_modifiers_and_keypad_events() {
         use serde_json::json;
         for (left, right, flag) in [
@@ -965,6 +1086,45 @@ mod tests {
     }
 
     #[test]
+    fn middle_click_uses_the_hovered_messages_media_type_before_the_extension() {
+        use crate::api::state;
+        use crate::plugin_api::message_decorations::remember_rendered;
+
+        let _lock = settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let channel = 123456789012345678;
+        let message = 234567890123456789;
+        state::reset();
+        state::ingest("MESSAGE_CREATE", &serde_json::json!({
+            "channel_id": channel.to_string(), "id": message.to_string(),
+            "attachments": [
+                {"url":"https://cdn.example/photo", "proxy_url":"https://media.example/photo", "content_type":"image/png"},
+                {"url":"https://cdn.example/file.png", "content_type":"text/plain"}
+            ],
+            "embeds":[
+                {"type":"video","url":"https://example/video", "video":{"proxy_url":"https://media.example/movie"}},
+                {"type":"link","url":"https://example/page", "thumbnail":{"url":"https://example/thumb"}}
+            ]
+        }).to_string());
+        remember_rendered(channel, message);
+        for url in [
+            "https://cdn.example/photo",
+            "https://media.example/photo",
+            "https://example/video",
+            "https://media.example/movie",
+            "https://example/thumb",
+        ] {
+            assert!(is_media_url(url, message), "{url}");
+            assert!(!is_media_url(url, message + 1));
+        }
+        assert!(!is_media_url("https://example/page", message));
+        assert!(!is_media_url("https://cdn.example/file.png", message));
+        assert!(is_media_url("https://example/other.GIF?size=32", message));
+        state::reset();
+    }
+
+    #[test]
     fn middle_click_scopes_url_opens_to_dispatch_and_times_paste_from_release() {
         let keys = [
             "plugins.MiddleClickTweaks.enabled",
@@ -982,7 +1142,7 @@ mod tests {
         LAST_MIDDLE_UP.set(None);
         {
             let _press = MouseDispatch::new(true, false);
-            assert!(!should_block_editor_paste());
+            assert!(!should_block_paste(false));
             assert!(blocked(image));
             assert!(!blocked("https://cdn.discordapp.com/attachments/1/file.txt"));
             assert!(!blocked("https://example.org/?redirect=cdn.discordapp.com/photo.png"));
@@ -990,9 +1150,10 @@ mod tests {
         }
         {
             let _release = MouseDispatch::new(true, true);
-            assert!(should_block_editor_paste());
+            assert!(should_block_paste(false));
             settings_model::put(keys[2], serde_json::json!("focus"));
-            assert!(!should_block_editor_paste());
+            assert!(!should_block_paste(false));
+            assert!(should_block_paste(true));
             {
                 let _other = MouseDispatch::new(false, true);
                 assert!(!blocked(image));
@@ -1011,6 +1172,60 @@ mod tests {
     }
 
     #[test]
+    fn middle_click_only_suppresses_paste_shortcuts_after_release() {
+        use std::ptr::null_mut;
+
+        extern "Rust" fn original(_: *mut c_void, _: *const u8, _: *mut c_void) -> (bool, bool) {
+            (true, false)
+        }
+
+        let _lock = settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let keys = [
+            "plugins.MiddleClickTweaks.enabled",
+            "plugins.MiddleClickTweaks.pasteScope",
+            "plugins.MiddleClickTweaks.pasteThreshold",
+        ];
+        let previous = keys.map(settings_model::value);
+        settings_model::set(keys[0], true);
+        settings_model::put(keys[1], serde_json::json!("always"));
+        settings_model::put(keys[2], serde_json::json!(60000));
+        let old = DISPATCH_EVENT_TRAMP.swap(original as *const () as usize, Ordering::AcqRel);
+        let key = |key: &str, modifiers: [u8; 4]| {
+            let mut event = [0usize; 9];
+            event[0] = KEY_DOWN as usize;
+            event[1] = key.len();
+            event[2] = key.as_ptr() as usize;
+            event[3] = key.len();
+            event[7] = u32::from_ne_bytes(modifiers) as usize;
+            dispatch_event_detour::<false>(null_mut(), event.as_ptr().cast(), null_mut()).1
+        };
+        LAST_MIDDLE_UP.set(None);
+        let ctrl = [1, 0, 0, 0];
+        let before = key("v", ctrl);
+        let _release = MouseDispatch::new(true, true);
+        let after = [
+            key("v", ctrl),
+            key("V", [1, 0, 1, 0]),
+            key("insert", [0, 0, 1, 0]),
+            key("v", [0; 4]),
+            key("v", [1, 1, 0, 0]),
+            key("c", ctrl),
+        ];
+        settings_model::put(keys[1], serde_json::json!("focus"));
+        let unknown = key("v", ctrl);
+        DISPATCH_EVENT_TRAMP.store(old, Ordering::Release);
+        LAST_MIDDLE_UP.set(None);
+        for (key, value) in keys.into_iter().zip(previous) {
+            settings_model::write_quiet(key, value);
+        }
+        assert!(!before);
+        assert_eq!(after, [true, true, true, false, false, false]);
+        assert!(!unknown);
+    }
+
+    #[test]
     fn middle_click_paste_respects_input_focus_and_the_time_limit() {
         assert!(blocks_paste("always", false, 99, 100));
         assert!(blocks_paste("focus", true, 0, 1));
@@ -1026,6 +1241,29 @@ mod tests {
         };
         let entry = passive_keyboard_entry(&image).unwrap();
         crate::utils::pins::Pins::open(&image, "mac_keyboard").address("dispatch_event", entry);
+        if image.arm64 {
+            use crate::utils::arm64::{self, Ins};
+            let (_, end) = image.function_bounds(entry).unwrap();
+            let code = (entry..end)
+                .step_by(4)
+                .map(|at| arm64::decode(crate::patches::locate::read_u32(&image, at).unwrap(), at));
+            let input = code
+                .clone()
+                .take(24)
+                .find_map(|ins| match ins {
+                    Ins::MovReg { rd, rm: 1 } if (19..=28).contains(&rd) => Some(rd),
+                    _ => None,
+                })
+                .unwrap();
+            for (offset, size) in [(8, 8), (16, 8), (BUTTON, 1), (BUTTON + 1, 4)] {
+                assert!(
+                    code.clone()
+                        .any(|ins| matches!(ins, Ins::Load { rn, offset: at, size: width, .. }
+                        if rn == input && at == offset as i64 && width == size)),
+                    "missing mouse field at {offset}"
+                );
+            }
+        }
     }
 
     #[test]

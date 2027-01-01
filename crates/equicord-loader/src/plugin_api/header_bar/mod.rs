@@ -7,6 +7,7 @@
 //! a horizontal `flex` row and prepends Phoenix's own toolbar buttons whose
 //! clicks dispatch `equicord:extension-click`.
 
+mod add_friend;
 pub mod registry;
 pub mod title_bar;
 
@@ -25,10 +26,11 @@ use crate::plugin_api::extensions::ExtensionEntry;
 use crate::plugin_api::header_bar::registry::{HeaderBarButton, Placement};
 use crate::utils::arguments;
 use crate::utils::flow::{self, Value};
-use crate::utils::image::{Callees, Image};
+use crate::utils::image::{Callees, Image, X86Jumps};
 use crate::utils::ops::{self, Op, Operand, Reg};
 
 static HEADER_TRAMP: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static FRIENDS_APPEND: OnceLock<extern "C-unwind" fn(usize, usize) -> usize> = OnceLock::new();
 static FACTORIES_ASKED: Mutex<Option<Instant>> = Mutex::new(None);
 const FACTORY_GAP: Duration = Duration::from_secs(1);
 static TOOLBAR: OnceLock<Toolbar> = OnceLock::new();
@@ -219,6 +221,46 @@ fn locate_toolbar(image: &Image) -> Result<Toolbar, String> {
     Ok(toolbar)
 }
 
+fn friends_toolbar(image: &Image) -> Result<(usize, usize), String> {
+    let labels = image.find(b"friends-header-toolbar");
+    let mut children = Callees::CODE_CALLS;
+    children.x86.jumps = X86Jumps::Any;
+    let mut sites = BTreeSet::new();
+    for header in functions_referencing(image, b"friends-header-bar") {
+        let Some((start, end)) = image.function_bounds(header) else {
+            continue;
+        };
+        let Some((label, _)) = flow::addresses(image, start, end)
+            .into_iter()
+            .find(|(_, addr)| labels.contains(addr))
+        else {
+            continue;
+        };
+        let calls = image.branches(start, end, Callees::CODE_CALLS);
+        flow::walk::<()>(image, start, end, |ins, state| {
+            if ins.at > label
+                && matches!(ins.op, Op::Call(_))
+                && let Value::Returned(Some(append)) = state.argument(0)
+                && let Value::Returned(Some(toolbar)) = state.argument(1)
+                && calls.contains(&(ins.at, append))
+                && calls
+                    .iter()
+                    .any(|&(at, target)| at > label && at < ins.at && target == toolbar)
+                && image.callees(toolbar, children).contains(&append)
+            {
+                sites.insert((ins.at, append));
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    if sites.len() != 1 {
+        return Err(format!("expected one Friends toolbar append, found {}", sites.len()));
+    }
+    let (site, append) = sites.pop_first().unwrap();
+    crate::patches::leyline::verify_append(image, append)?;
+    Ok((site, append))
+}
+
 fn entry(image: &Image) -> Result<usize, String> {
     let target = locate_header_bar_render(image)?;
     if !image.arm64 {
@@ -290,8 +332,27 @@ enum Button {
     Native(&'static str, HeaderBarButton),
 }
 
+pub(crate) fn placement_of(entry: &ExtensionEntry) -> Placement {
+    match entry.meta["location"].as_str() {
+        Some("channeltoolbar") => Placement::ChannelToolbar,
+        Some("friendstoolbar") => Placement::FriendsToolbar,
+        Some("dmheader") => Placement::DmHeader,
+        _ => Placement::HeaderBar,
+    }
+}
+
+pub(crate) unsafe fn append_dm_header(div: *mut Div, app: usize) {
+    gpui::render_with_app(app as *mut _, || {
+        let g = Gpui;
+        if let Some(buttons) = render(&g, Placement::DmHeader, || g.flex(g.div())) {
+            // SAFETY: layout lends the DM header Div until the caller resumes its native layout.
+            unsafe { div.write(g.child(div.read(), buttons)) };
+        }
+    });
+}
+
 pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) -> Option<Div> {
-    let channel_toolbar = placement == Placement::ChannelToolbar;
+    let channel_toolbar = matches!(placement, Placement::ChannelToolbar | Placement::FriendsToolbar);
     let entries = crate::plugin_api::extensions::visible_for_slot("header_bar");
     if entries.iter().any(|entry| entry.meta["render"] == true) {
         let mut asked = FACTORIES_ASKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -302,7 +363,7 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
     }
     let mut buttons: Vec<(f64, Button)> = entries
         .into_iter()
-        .filter(|entry| (entry.meta["location"].as_str() == Some("channeltoolbar")) == channel_toolbar)
+        .filter(|entry| placement_of(entry) == placement)
         .filter(|entry| entry.meta["visible"] != false)
         .map(|entry| (entry.meta["priority"].as_f64().unwrap_or(0.0), Button::Js(entry)))
         .collect();
@@ -351,7 +412,25 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
             } else {
                 (20.0, 16.0, 0.0)
             };
-            if disabled {
+            if placement == Placement::DmHeader {
+                let tooltip = short_label(&entry, 32);
+                let mut tint = color;
+                if disabled {
+                    tint[3] *= 0.5;
+                }
+                g.slot_icon_button(
+                    arg,
+                    &tooltip,
+                    icon_path,
+                    box_size,
+                    14.0,
+                    radius,
+                    tint,
+                    if disabled { tint } else { hover },
+                    bg,
+                    if disabled { |_| {} } else { on_header_button_click },
+                )
+            } else if disabled {
                 fallback(&entry, "it is disabled");
                 let [h, s, l, a] = color;
                 let area = g.style(g.flex(g.div()), |style| {
@@ -385,7 +464,9 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
                     let app = APP.load(Ordering::Relaxed);
                     match TOOLBAR.get() {
                         None => Err("the toolbar button builder was not found"),
-                        Some(_) if app == 0 => Err("the toolbar renderer gave no App"),
+                        Some(_) if placement == Placement::FriendsToolbar || app == 0 => {
+                            Err("the toolbar renderer gave no App")
+                        }
                         Some(toolbar) => Ok((
                             toolbar.button,
                             toolbar.click,
@@ -683,8 +764,24 @@ pub fn install(image: &Image) -> String {
         }
         Err(err) => format!(", {err}"),
     };
+    let friends = friends_toolbar(image).and_then(|(site, append)| {
+        let detour = crate::plugin_api::message_decorations::append_friends_toolbar as *const () as usize;
+        crate::utils::hook::replace_direct_call(image, site, append, detour, || {
+            // SAFETY: friends_toolbar verifies the two owned boxes and the parent returned by the append call.
+            let append = unsafe { std::mem::transmute::<usize, extern "C-unwind" fn(usize, usize) -> usize>(append) };
+            FRIENDS_APPEND
+                .set(append)
+                .map_err(|_| "Friends toolbar already installed")
+        })
+    });
+    let friends = friends
+        .err()
+        .map_or_else(|| "Friends toolbar".to_owned(), |err| format!("Friends toolbar: {err}"));
+    let form = add_friend::install(image)
+        .err()
+        .map_or_else(|| "Add Friend form".to_owned(), |err| format!("Add Friend form: {err}"));
     format!(
-        "header_bar: hooked channel header toolbar at {:#x}{toolbar}",
+        "header_bar: hooked channel header toolbar at {:#x}{toolbar}, {friends}, {form}",
         target - image.base
     )
 }
@@ -695,6 +792,26 @@ mod tests {
     use crate::utils::pins::{Address, Offset, Pins, Size};
 
     #[test]
+    fn dm_header_contains_the_direct_messages_label_and_create_button() {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+            let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+                continue;
+            };
+            let headers = super::functions_referencing(&image, b"dm-header");
+            let labels = super::functions_referencing(&image, b"DIRECT_MESSAGES");
+            let create = super::functions_referencing(&image, b"CREATE_MESSAGE");
+            assert_eq!(
+                headers
+                    .iter()
+                    .filter(|start| labels.contains(start) && create.contains(start))
+                    .count(),
+                1,
+                "{variable}"
+            );
+        }
+    }
+
+    #[test]
     fn locates_header_bar_hook() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = load(variable) else {
@@ -703,6 +820,9 @@ mod tests {
             let found = super::entry(&image).ok().map(|at| Address(at - image.base));
             let mut pins = Pins::open(&image, "header_bar");
             pins.pin("renderer", found);
+            let (site, append) = super::friends_toolbar(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            pins.address("friends_toolbar", site);
+            pins.address("friends_append", append);
             let toolbar = super::locate_toolbar(&image).expect("toolbar button");
             pins.address("toolbar_button", toolbar.button);
             pins.address("clickable_into_any", toolbar.into_any);

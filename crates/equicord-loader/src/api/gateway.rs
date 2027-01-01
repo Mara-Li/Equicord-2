@@ -198,6 +198,13 @@ pub const LOCAL_EVENTS: [&str; 11] = [
     "CALL_UPDATE",
 ];
 pub(crate) const LOCAL_QUEUE: usize = 64;
+const DISPLAY_QUEUE: usize = 256;
+
+pub(crate) enum PatchMode {
+    Display,
+    Cached,
+    Refresh,
+}
 
 enum LocalEvent {
     Gateway(&'static str, String),
@@ -206,8 +213,22 @@ enum LocalEvent {
         message_id: String,
         guild_id: Option<String>,
         fields: Map<String, Value>,
-        refresh_accessories: bool,
+        mode: PatchMode,
     },
+}
+
+impl LocalEvent {
+    fn display_target(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::MessagePatch {
+                channel_id,
+                message_id,
+                mode: PatchMode::Display,
+                ..
+            } => Some((channel_id, message_id)),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct LocalFrame {
@@ -256,8 +277,19 @@ fn enqueue_local_event(event: LocalEvent) -> Result<(), String> {
     if !LOCAL_READY.load(Ordering::Acquire) {
         return Err("local events are not available".to_owned());
     }
-    if local.len() >= LOCAL_QUEUE {
-        return Err(format!("{LOCAL_QUEUE} local events are already waiting"));
+    let display = event.display_target();
+    if let Some(target) = display {
+        local.retain(|queued| queued.display_target() != Some(target));
+    }
+    let limit = if display.is_some() { DISPLAY_QUEUE } else { LOCAL_QUEUE };
+    if local.len() >= limit
+        && local
+            .iter()
+            .filter(|e| e.display_target().is_some() == display.is_some())
+            .count()
+            >= limit
+    {
+        return Err(format!("{limit} local events are already waiting"));
     }
     local.push_back(event);
     LOCAL_PENDING.store(true, Ordering::Release);
@@ -273,7 +305,7 @@ pub fn queue_message_patch(
     message_id: &str,
     guild_id: Option<&str>,
     fields: &Map<String, Value>,
-    refresh_accessories: bool,
+    mode: PatchMode,
 ) -> bool {
     if !LOCAL_READY.load(Ordering::Acquire)
         || ![channel_id, message_id]
@@ -293,7 +325,7 @@ pub fn queue_message_patch(
             message_id: message_id.to_owned(),
             guild_id: guild_id.map(str::to_owned),
             fields,
-            refresh_accessories,
+            mode,
         })
         .is_ok()
 }
@@ -339,7 +371,7 @@ pub(crate) fn next_local_frame() -> Option<LocalFrame> {
             message_id,
             guild_id,
             mut fields,
-            refresh_accessories,
+            mode,
         } => {
             fields.insert("channel_id".into(), Value::String(channel_id.clone()));
             fields.insert("id".into(), Value::String(message_id.clone()));
@@ -352,7 +384,7 @@ pub(crate) fn next_local_frame() -> Option<LocalFrame> {
                 Some(LocalMessageUpdate {
                     channel_id,
                     message_id,
-                    refresh_accessories,
+                    refresh_accessories: matches!(mode, PatchMode::Refresh),
                 }),
             )
         }
@@ -498,13 +530,14 @@ fn peek_top_level_event(frame: &[u8]) -> Option<Option<&str>> {
 // original frame goes through untouched.
 pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
     let entries_empty = ENTRIES_COUNT.load(Ordering::Acquire) == 0;
+    let filters_typing = |event: &str| event == "TYPING_START" && has_before("equicord:typing-display");
     if let Some(peeked) = peek_top_level_event(frame) {
         let ev = peeked?;
         let ingest_state = crate::api::state::interested(ev);
         if !ingest_state && entries_empty {
             return None;
         }
-        if !ingest_state && handlers(ev).is_empty() {
+        if !ingest_state && handlers(ev).is_empty() && !filters_typing(ev) {
             return None;
         }
     }
@@ -512,12 +545,14 @@ pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
     let event: String = serde_json::from_str(envelope.get("t")?.get()).ok()?;
     let ingest_state = crate::api::state::interested(&event);
     let handlers = if entries_empty { Vec::new() } else { handlers(&event) };
-    if handlers.is_empty() && !ingest_state {
+    let filter_typing = filters_typing(&event);
+    if handlers.is_empty() && !ingest_state && !filter_typing {
         return None;
     }
 
     let original = *envelope.get("d")?;
     let mut data = original.get().to_owned();
+    let mut dropped = false;
     let mut changed = false;
     let mut after = Vec::new();
     for handler in handlers {
@@ -531,35 +566,33 @@ pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
                 }
                 Verdict::Replace(_) => log(&format!("gateway: a handler returned invalid JSON for {event}")),
                 Verdict::Drop => {
-                    // Keep the sequence number, Phoenix needs it to resume.
-                    let dropped = RawValue::from_string("\"EQUICORD_DROPPED\"".to_owned()).ok()?;
-                    let empty = RawValue::from_string("{}".to_owned()).ok()?;
-                    envelope.insert("t", &dropped);
-                    envelope.insert("d", &empty);
-                    let frame = serde_json::to_vec(&envelope).ok();
-                    return Some(Dispatch {
-                        event,
-                        data,
-                        after: Vec::new(),
-                        ingest_state: false,
-                        frame,
-                    });
+                    dropped = true;
+                    after.clear();
+                    break;
                 }
             },
         }
     }
-    let frame = if changed {
-        let raw = RawValue::from_string(data.clone()).ok()?;
-        envelope.insert("d", &raw);
-        serde_json::to_vec(&envelope).ok()
-    } else {
-        None
-    };
+    let frame =
+        if dropped || filter_typing && matches!(local("equicord:typing-display", data.clone()), Some(Verdict::Drop)) {
+            // Keep the sequence number, Phoenix needs it to resume.
+            let hidden = RawValue::from_string("\"EQUICORD_DROPPED\"".to_owned()).ok()?;
+            let empty = RawValue::from_string("{}".to_owned()).ok()?;
+            envelope.insert("t", &hidden);
+            envelope.insert("d", &empty);
+            serde_json::to_vec(&envelope).ok()
+        } else if changed {
+            let raw = RawValue::from_string(data.clone()).ok()?;
+            envelope.insert("d", &raw);
+            serde_json::to_vec(&envelope).ok()
+        } else {
+            None
+        };
     Some(Dispatch {
         event,
         data,
         after,
-        ingest_state,
+        ingest_state: ingest_state && !dropped,
         frame,
     })
 }
@@ -797,6 +830,36 @@ mod tests {
         dispatch.finish();
         assert_eq!(*seen.lock().unwrap(), r#"{"n":3}"#);
         ids.into_iter().for_each(remove);
+    }
+
+    #[test]
+    fn hiding_a_typing_indicator_preserves_observers_but_respects_a_block() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let frame = br#"{"t":"TYPING_START","s":8,"op":0,"d":{"user_id":"1","channel_id":"10"}}"#;
+        let owner = Owner::new();
+        let hide = before(owner, "equicord:typing-display", |_, _| Verdict::Drop);
+        let hidden = inbound(frame).unwrap();
+        let wire: Value = serde_json::from_slice(hidden.frame.as_ref().unwrap()).unwrap();
+        assert_eq!(wire, json!({"t":"EQUICORD_DROPPED","s":8,"op":0,"d":{}}));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let out = seen.clone();
+        let observer = after(owner, "TYPING_START", move |_, data| {
+            out.lock().unwrap().push(data.to_owned())
+        });
+        let edit = before(owner, "TYPING_START", |_, _| {
+            Verdict::Replace(r#"{"user_id":"2","channel_id":"10"}"#.into())
+        });
+        inbound(frame).unwrap().finish();
+        assert_eq!(*seen.lock().unwrap(), [r#"{"user_id":"2","channel_id":"10"}"#]);
+        let block = before(owner, "TYPING_START", |_, _| Verdict::Drop);
+        inbound(frame).unwrap().finish();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        [block, hide, edit].into_iter().for_each(remove);
+        let native = inbound(frame).unwrap();
+        assert!(native.frame.is_none());
+        native.finish();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        remove(observer);
     }
 
     #[test]

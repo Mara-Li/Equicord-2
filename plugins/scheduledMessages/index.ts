@@ -1,5 +1,6 @@
 import { addChatBarButton, updateChatBarButton } from "@api/ChatButtons";
 import { sendBotMessage } from "@api/Commands";
+import { pickFiles, uploadAttachments } from "@api/Files";
 import { dispatchGatewayEvent } from "@api/Gateway";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
@@ -7,7 +8,7 @@ import * as Storage from "@api/Storage";
 import { ChannelStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { confirmAction, openModal, showAlert } from "@utils/modal";
+import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { DISCORD_EPOCH } from "../shared/snowflake";
@@ -15,7 +16,10 @@ import { DISCORD_EPOCH } from "../shared/snowflake";
 interface ScheduledItem {
     id: string;
     channelId: string;
+    authorId?: string;
     content: string;
+    attachments?: Equicord.SendMessageOptions["uploads"];
+    failedStatus?: number;
     sendAt: number;
     createdAt?: number;
     reactions?: ScheduledReaction[];
@@ -31,6 +35,7 @@ const STORAGE_KEY = "scheduledQueue";
 let running = false;
 let timerId: number | null = null;
 let isProcessing = false;
+let refreshScheduled: (() => void) | undefined;
 let scheduleMode = false;
 const phantomMessageMap = new Map<string, { scheduledTime: number; itemId: string; channelId: string; }>();
 const pendingRecreations = new Map<string, number>();
@@ -50,6 +55,15 @@ function loadQueue(): ScheduledItem[] {
         (x): x is ScheduledItem =>
             Boolean(x && typeof x.id === "string" && typeof x.channelId === "string" && typeof x.content === "string" && typeof x.sendAt === "number"),
     );
+}
+
+function forCurrentUser(item: ScheduledItem) {
+    return item.authorId === undefined || item.authorId === UserStore.getCurrentUser()?.id;
+}
+
+function preview({ content, attachments }: ScheduledItem, limit?: number) {
+    if (limit && content.length > limit) content = content.slice(0, limit) + "...";
+    return [content, ...(attachments ?? []).map(file => file.filename)].filter(Boolean).join("\n");
 }
 
 function saveQueue(items: ScheduledItem[]): void {
@@ -106,10 +120,10 @@ function getChannelLabel(channelId: string): string {
 function createPhantomMessage(item: ScheduledItem, id?: string): void {
     if (!settings.store.showPhantomMessages) return;
     const me = UserStore.getCurrentUser();
-    if (!me) return;
+    if (!me || !forCurrentUser(item)) return;
     const message = sendBotMessage(item.channelId, {
         ...(id ? { id } : {}),
-        content: item.content,
+        content: preview(item),
         flags: 0,
         author: { id: me.id, username: me.username, discriminator: me.discriminator || "0", avatar: me.avatar ?? null, global_name: me.global_name ?? null, bot: false },
         reactions: (item.reactions ?? []).map(r => ({
@@ -156,7 +170,7 @@ function modifyReaction(messageId: string, emojiPath: string, delta: number): vo
     if (!phantom) return;
     const queue = loadQueue();
     const item = queue.find(m => m.id === phantom.itemId);
-    if (!item) return;
+    if (!item || !forCurrentUser(item)) return;
     let raw: string;
     try {
         raw = decodeURIComponent(emojiPath);
@@ -214,12 +228,12 @@ async function addReactionsToMessage(channelId: string, messageId: string, react
     }
 }
 
-function scheduleMessage(channelId: string, content: string, sendAt: number): { ok: boolean; error?: string; item?: ScheduledItem; } {
+function scheduleMessage(channelId: string, content: string, sendAt: number, authorId: string, attachments: Equicord.SendMessageOptions["uploads"]) {
     const maxPerMin = Math.max(1, Number(settings.store.maxMessagesPerMinute) || 3);
     const minuteStart = Math.floor(sendAt / 60_000) * 60_000;
     const queue = loadQueue();
     const bucketCount = queue.filter(
-        m => m.channelId === channelId && m.sendAt >= minuteStart && m.sendAt < minuteStart + 60_000,
+        m => m.channelId === channelId && forCurrentUser(m) && m.sendAt >= minuteStart && m.sendAt < minuteStart + 60_000,
     ).length;
     if (bucketCount >= maxPerMin) {
         return { ok: false, error: `Maximum of ${maxPerMin} messages per channel per minute reached.` };
@@ -228,6 +242,8 @@ function scheduleMessage(channelId: string, content: string, sendAt: number): { 
     const item: ScheduledItem = {
         id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         channelId,
+        authorId,
+        attachments: attachments.length ? attachments : undefined,
         content: content.trim(),
         sendAt,
         createdAt: Date.now(),
@@ -242,19 +258,29 @@ async function sendItem(item: ScheduledItem): Promise<boolean> {
     try {
         const { body } = await RestAPI.post({
             url: `/channels/${item.channelId}/messages`,
-            body: { content: item.content, nonce: createNonce() },
+            body: { content: item.content, nonce: createNonce(), ...(item.attachments && { attachments: [...item.attachments] }) },
         });
         removePhantomMessage(item.id);
+        if (!forCurrentUser(item)) return true;
         if (item.reactions?.length && body?.id) void addReactionsToMessage(item.channelId, String(body.id), item.reactions);
         if (settings.store.showNotifications) {
             showToast?.(
-                `Scheduled message sent to ${getChannelLabel(item.channelId)}: ${item.content.slice(0, 60)}`,
+                `Scheduled message sent to ${getChannelLabel(item.channelId)}: ${preview(item).slice(0, 60)}`,
                 "success",
             );
         }
         return true;
-    } catch {
-        if (settings.store.showNotifications) {
+    } catch (error) {
+        const status = (error as { status?: number } | null)?.status;
+        if (status && [400, 403, 404, 413].includes(status)) {
+            const queue = loadQueue();
+            const failed = queue.find(m => m.id === item.id);
+            if (failed) {
+                failed.failedStatus = status;
+                saveQueue(queue);
+            }
+        }
+        if (forCurrentUser(item) && settings.store.showNotifications) {
             showToast?.(`Failed to send scheduled message to ${getChannelLabel(item.channelId)}`, "danger");
         }
         return false;
@@ -274,7 +300,7 @@ async function checkDueMessages(): Promise<void> {
         const due: ScheduledItem[] = [];
 
         for (const item of queue) {
-            if (item.sendAt > now || inFlightIds.has(item.id)) continue;
+            if (item.failedStatus || item.sendAt > now || inFlightIds.has(item.id) || !forCurrentUser(item)) continue;
             const recentCount = (sentTimestamps.get(item.channelId) ?? []).filter(t => now - t < 60_000).length;
             const planned = plannedPerChannel.get(item.channelId) ?? 0;
             if (recentCount + planned >= maxPerMin) continue;
@@ -284,8 +310,9 @@ async function checkDueMessages(): Promise<void> {
 
         for (const item of due) {
             if (!running) break;
-            if (inFlightIds.has(item.id)) continue;
+            if (inFlightIds.has(item.id) || !forCurrentUser(item) || !loadQueue().some(current => current.id === item.id)) continue;
             inFlightIds.add(item.id);
+            refreshScheduled?.();
             let sent = false;
             try {
                 sent = await sendItem(item);
@@ -299,6 +326,7 @@ async function checkDueMessages(): Promise<void> {
                 sentTimestamps.set(item.channelId, recent);
                 saveQueue(loadQueue().filter(m => m.id !== item.id));
             }
+            refreshScheduled?.();
         }
     } finally {
         isProcessing = false;
@@ -316,27 +344,133 @@ function restartScheduler(): void {
 }
 
 function openViewScheduledModal(): void {
-    const queue = loadQueue();
-    if (!queue.length) {
-        showAlert(
-            "Scheduled Messages",
-            "No scheduled messages pending.",
-        );
-        return;
+    let pending: Set<string> | undefined;
+
+    function view() {
+        const queue = loadQueue().filter(forCurrentUser);
+        const body: Equicord.UiNode = queue.length ? {
+            type: "scroll", id: "scheduled-list", maxHeight: 480, gap: 12,
+            children: queue.map(item => ({
+                type: "row", align: "center", gap: 8, children: [
+                    {
+                        type: "stack", flexGrow: 1, minWidth: 0, gap: 2,
+                        children: [
+                            { type: "text", text: getChannelLabel(item.channelId), weight: 600 },
+                            {
+                                type: "text", size: 12, color: item.failedStatus ? "danger" : "muted",
+                                text: item.failedStatus ? `Send failed (HTTP ${item.failedStatus})` : safeFormatDateTime(item.sendAt) + formatRemaining(item.sendAt),
+                            },
+                            { type: "text", text: preview(item, 200) },
+                        ],
+                    },
+                    ...(item.failedStatus && item.attachments?.length ? [{
+                        type: "button" as const, id: "reattach-" + item.id, action: "reattach:" + item.id,
+                        label: "Reattach", variant: "secondary" as const, size: "small" as const, disabled: inFlightIds.has(item.id),
+                    }] : []),
+                    ...(item.failedStatus ? [{
+                        type: "button" as const, id: "retry-" + item.id, action: "retry:" + item.id, disabled: inFlightIds.has(item.id),
+                        label: "Retry", variant: "secondary" as const, size: "small" as const,
+                    }] : []),
+                    {
+                        type: "button", id: "delete-" + item.id, action: "delete:" + item.id, label: "Delete",
+                        size: "small", variant: "danger", disabled: inFlightIds.has(item.id),
+                    },
+                ],
+            })),
+        } : { type: "text", text: "No scheduled messages pending." };
+        const footer: Equicord.CustomModalFooterButton[] = [];
+        if (queue.some(item => !inFlightIds.has(item.id))) footer.push({ label: "Clear All", variant: "danger", action: "clear" });
+        footer.push({ label: "Close", variant: "secondary", action: "close" });
+        return { title: `Scheduled Messages (${queue.length})`, body, footer };
     }
-    const lines = queue.map(item =>
-        `• [${item.id}] ${getChannelLabel(item.channelId)} @ ${safeFormatDateTime(item.sendAt)}${formatRemaining(item.sendAt)}\n  ${item.content.slice(0, 120)}`,
-    );
-    confirmAction({
-        title: `Scheduled Messages (${queue.length})`,
-        body: lines.join("\n\n"),
-        confirmText: "Clear All",
-        onConfirm() {
-            cleanupAllPhantomMessages();
-            saveQueue([]);
-            showToast?.("Cleared all scheduled messages.", "info");
+
+    function refresh() {
+        if (!pending) modal.update(view());
+    }
+
+    const modal = openModal({
+        ...view(),
+        onClose() {
+            if (refreshScheduled === refresh) refreshScheduled = undefined;
+        },
+        async onAction(action) {
+            if (!running || refreshScheduled !== refresh) return;
+            if (action === "close") {
+                refreshScheduled = undefined;
+                modal.close();
+                return;
+            }
+            const queue = loadQueue();
+            if (pending) {
+                if (action === "confirm") {
+                    const remove = pending;
+                    saveQueue(queue.filter(item => !remove.has(item.id) || inFlightIds.has(item.id) || !forCurrentUser(item)));
+                    for (const id of remove) if (!inFlightIds.has(id)) removePhantomMessage(id);
+                } else if (action !== "cancel") return;
+                pending = undefined;
+            } else if (action === "clear") {
+                pending = new Set(queue.filter(item => forCurrentUser(item) && !inFlightIds.has(item.id)).map(item => item.id));
+                modal.update({
+                    title: "Clear scheduled messages?",
+                    body: { type: "text", text: `Delete all pending messages (${pending.size})?` },
+                    footer: [
+                        { label: "Cancel", variant: "secondary", action: "cancel" },
+                        { label: "Clear All", variant: "danger", action: "confirm" },
+                    ],
+                });
+                return;
+            } else if (action.startsWith("reattach:")) {
+                const item = queue.find(m => m.id === action.slice(9));
+                if (!item?.failedStatus || !item.attachments?.length || !forCurrentUser(item) || inFlightIds.has(item.id)) return;
+                const files = item.attachments;
+                const active = () => running && refreshScheduled === refresh && forCurrentUser(item);
+                inFlightIds.add(item.id);
+                try {
+                    refresh();
+                    const picked = await pickFiles({ multiple: true });
+                    if (!picked?.length || !active()) return;
+                    const ordered = [];
+                    for (const { filename } of files) {
+                        const index = picked.findIndex(file => file.name === filename || "SPOILER_" + file.name === filename);
+                        if (index < 0) break;
+                        ordered.push({ name: filename, bytes: picked.splice(index, 1)[0].bytes });
+                    }
+                    if (picked.length || ordered.length !== files.length) {
+                        showToast?.("Choose the files listed in this message.", "warning");
+                        return;
+                    }
+                    const uploaded = await uploadAttachments(item.channelId, ordered, active);
+                    if (!uploaded || !active()) return;
+                    const latest = loadQueue();
+                    const current = latest.find(m => m.id === item.id);
+                    if (!current?.failedStatus || !forCurrentUser(current)) return;
+                    current.attachments = files.map((file, i) => ({ ...file, uploaded_filename: uploaded[i].uploaded_filename }));
+                    saveQueue(latest);
+                    showToast?.("Files replaced. Select Retry to send.", "success");
+                } catch {
+                    if (active()) showToast?.("Could not replace the attachments.", "danger");
+                } finally {
+                    inFlightIds.delete(item.id);
+                    if (active()) refresh();
+                }
+                return;
+            } else if (action.startsWith("retry:")) {
+                const item = queue.find(m => m.id === action.slice(6));
+                if (!item?.failedStatus || !forCurrentUser(item) || inFlightIds.has(item.id)) return;
+                delete item.failedStatus;
+                saveQueue(queue);
+                void checkDueMessages();
+            } else if (action.startsWith("delete:")) {
+                const id = action.slice(7);
+                if (inFlightIds.has(id) || !queue.some(item => item.id === id && forCurrentUser(item))) return;
+                saveQueue(queue.filter(item => item.id !== id));
+                removePhantomMessage(id);
+                showToast?.("Scheduled message removed.", "success");
+            } else return;
+            refresh();
         },
     });
+    refreshScheduled = modal.native ? refresh : undefined;
 }
 
 function updateChatButton() {
@@ -382,13 +516,13 @@ function parseScheduleTime(spec: string): number | null {
     return null;
 }
 
-function openScheduleModal(channelId: string, content: string): void {
+function openScheduleModal(channelId: string, content: string, authorId: string, attachments: Equicord.SendMessageOptions["uploads"]): void {
     let type = "delay";
     let delay = "5";
     let time = "";
     let scheduled = false;
     const keepText = () => {
-        if (scheduled) return;
+        if (scheduled || !content || authorId !== UserStore.getCurrentUser()?.id) return;
         copyToClipboard?.(content);
         showToast?.("Not scheduled, the message was copied to your clipboard.", "info");
     };
@@ -396,7 +530,8 @@ function openScheduleModal(channelId: string, content: string): void {
         type: "stack",
         gap: 8,
         children: [
-            { type: "text", text: `Scheduling for: ${getChannelLabel(channelId)}` },
+            { type: "text", text: getChannelLabel(channelId) },
+            ...attachments.map(file => ({ type: "text" as const, text: file.filename, size: 12 })),
             {
                 type: "select",
                 id: "schedule-type",
@@ -431,7 +566,8 @@ function openScheduleModal(channelId: string, content: string): void {
                     showToast?.("Enter a valid time.", "warning");
                     return;
                 }
-                const res = scheduleMessage(channelId, content, sendAt);
+                if (!running || scheduled || authorId !== UserStore.getCurrentUser()?.id) return;
+                const res = scheduleMessage(channelId, content, sendAt, authorId, attachments);
                 if (!res.ok) {
                     showToast?.(res.error || "Could not schedule message.", "danger");
                     return;
@@ -528,6 +664,7 @@ definePlugin({
             timerId = null;
         }
         scheduleMode = false;
+        refreshScheduled = undefined;
         sentTimestamps.clear();
         inFlightIds.clear();
         cleanupAllPhantomMessages();
@@ -556,14 +693,19 @@ definePlugin({
         return { cancel: true };
     },
 
-    onBeforeMessageSend(channelId, message) {
+    onBeforeMessageSend(channelId, message, { uploads }) {
         if (!scheduleMode) return;
-        const content = message.content?.trim();
-        if (!content || content.startsWith("/")) return;
+        const content = message.content?.trim() ?? "";
+        if ((!content && !uploads.length) || content.startsWith("/")) return;
         scheduleMode = false;
         updateChatButton();
 
-        openScheduleModal(channelId, content);
+        const authorId = UserStore.getCurrentUser()?.id;
+        if (!authorId || uploads.some(file => !file?.filename || !file.uploaded_filename || file.id == null)) {
+            showToast?.("Could not schedule this message. Check your account and wait for uploads to finish.", "danger");
+            return { cancel: true };
+        }
+        openScheduleModal(channelId, content, authorId, uploads);
         return { cancel: true };
     },
 });

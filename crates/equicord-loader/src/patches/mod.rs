@@ -85,8 +85,8 @@ pub mod gateway;
 pub mod gif_paste;
 #[cfg(any(test, target_os = "linux"))]
 pub mod global_shortcuts;
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod instant_screenshare;
+pub mod invite_defaults;
 #[cfg(windows)]
 pub mod krisp;
 pub(crate) mod leyline;
@@ -101,12 +101,12 @@ pub mod message_alerts;
 pub mod messages;
 pub mod mic_loopback_tester;
 pub mod middle_click_tweaks;
+pub mod more_user_tags;
 pub mod native_audio;
 pub mod never_pause_previews;
 pub mod no_mosaic;
 pub mod no_onboarding_delay;
 pub mod no_pending_count;
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod no_reply_mention;
 pub mod no_role_headers;
 pub mod no_rpc;
@@ -115,9 +115,7 @@ pub mod no_system_badge;
 pub mod no_typing_animation;
 pub mod no_unblock_to_jump;
 pub mod normalize_message_links;
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub mod notification_title;
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub mod one_ping_per_dm;
 pub mod open_channel;
 pub(crate) mod open_in_app;
@@ -146,7 +144,6 @@ pub mod vc_panel_settings;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod voice_messages_in_background;
 pub mod volume_booster;
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod whitelisted_emojis;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod whos_watching;

@@ -191,7 +191,7 @@ pub(in crate::components::gpui) struct PointerSites {
     pub(in crate::components::gpui) up: usize,
     pub(in crate::components::gpui) movement: usize,
     pub(in crate::components::gpui) exit: usize,
-    grow: usize,
+    pub(in crate::components::gpui) grow: usize,
     pub(in crate::components::gpui) event: MouseEventLayout,
 }
 

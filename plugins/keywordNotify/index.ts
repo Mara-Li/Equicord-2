@@ -21,7 +21,9 @@ interface KeywordEntry {
 interface LoggedMessage {
     id: string;
     author: string;
+    authorId?: string;
     content: string;
+    highlight?: string;
     channelId: string;
     guildId?: string;
     timestamp: string;
@@ -106,6 +108,7 @@ function saveLog(entries: LoggedMessage[]): void {
     entries.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
     if (entries.length > limit) entries.length = limit;
     Storage.set(LOG_KEY, entries as unknown as Equicord.Json);
+    equicord.ui.inboxTabs.update("keywords", { node: renderInbox(entries) });
 }
 
 function validateRegex(regex: string): string | null {
@@ -118,7 +121,7 @@ function validateRegex(regex: string): string | null {
     }
 }
 
-function findMatch(msg: Record<string, any>, entries: KeywordEntry[]): string | undefined {
+function findMatch(msg: Record<string, any>, entries: KeywordEntry[]) {
     if (entries.length === 0) return;
 
     const guildId = resolveGuildId(msg);
@@ -158,8 +161,11 @@ function findMatch(msg: Record<string, any>, entries: KeywordEntry[]): string | 
 
         try {
             const regex = new RegExp(entry.regex, entry.ignoreCase ? "i" : "");
-            const match = texts.find(text => typeof text === "string" && regex.test(text));
-            if (match !== undefined) return match;
+            for (const text of texts) {
+                if (typeof text !== "string") continue;
+                const match = regex.exec(text);
+                if (match) return { text, highlight: match[0] || undefined };
+            }
         } catch {
             continue;
         }
@@ -186,14 +192,16 @@ function processIncomingMessage(data: Record<string, any>, history?: { entries: 
     if (!currentUserId || authorId !== currentUserId) {
         const author = authorObj?.global_name || authorObj?.username || "Unknown";
         const content = typeof data.content === "string" ? data.content : cached?.content ?? "";
-        const preview = content && match !== content ? `${content}\n${match}` : match;
+        const preview = content && match.text !== content ? `${content}\n${match.text}` : match.text;
         const logs = history?.logs ?? loadLog();
         const msgId = String(data.id ?? Date.now());
         if (!logs.some(l => l.id === msgId)) {
             logs.unshift({
                 id: msgId,
                 author,
+                authorId: authorId || undefined,
                 content: preview,
+                highlight: match.highlight,
                 channelId: String(data.channel_id ?? ""),
                 guildId: resolveGuildId(data),
                 timestamp: String(data.timestamp ?? cached?.timestamp ?? new Date().toISOString()),
@@ -363,6 +371,12 @@ function renderKeywordsUi(): Equicord.UiNode {
         ],
     });
 
+    children.push(...renderLog(logs));
+    return { type: "stack", gap: 10, children };
+}
+
+function renderLog(logs: LoggedMessage[]): Equicord.UiNode[] {
+    const children: Equicord.UiNode[] = [];
     logPage = Math.min(logPage, Math.max(0, Math.ceil(logs.length / PAGE_SIZE) - 1));
     if (logs.length > 0) {
         children.push({ type: "divider" });
@@ -377,6 +391,7 @@ function renderKeywordsUi(): Equicord.UiNode {
             });
         }
         for (const item of logs.slice(start, start + PAGE_SIZE)) {
+            const seconds = Math.floor(Date.parse(item.timestamp) / 1000);
             children.push({
                 type: "card",
                 gap: 4,
@@ -388,7 +403,8 @@ function renderKeywordsUi(): Equicord.UiNode {
                         gap: 8,
                         justify: "between",
                         children: [
-                            { type: "text", text: item.author, size: 12, weight: 700, color: "text" },
+                            ...(item.authorId ? [{ type: "avatar" as const, userId: item.authorId, name: item.author, size: 24 }] : []),
+                            { type: "text", text: item.author, size: 12, weight: 700, color: "text", flexGrow: 1 },
                             {
                                 type: "row",
                                 gap: 4,
@@ -417,18 +433,31 @@ function renderKeywordsUi(): Equicord.UiNode {
                             },
                         ],
                     },
-                    { type: "markdown", text: item.content || "(embed match)", size: 12, color: "muted" },
+                    { type: "markdown", text: item.content || "(embed match)", highlight: item.highlight, size: 13 },
+                    ...(Number.isFinite(seconds) ? [{ type: "markdown" as const, text: `<t:${seconds}:f>`, size: 12, color: "muted" }] : []),
                 ],
             });
         }
     }
 
-    return { type: "stack", gap: 10, children };
+    return children;
+}
+
+function renderInbox(logs: LoggedMessage[]): Equicord.UiNode {
+    if (!logs.length) return { type: "text", text: "No matches", color: "muted" };
+    return {
+        type: "scroll", id: "keyword-matches", gap: 8, maxHeight: 360, padding: 8,
+        children: [
+            { type: "button", id: "kw-inbox-clear", label: "Clear Log", variant: "danger_secondary", size: "small", action: "clearLog" },
+            ...renderLog(logs),
+        ],
+    };
 }
 
 function handleAction(action: string, value?: string): void {
     if (action === "newer" || action === "older") {
         logPage = Math.max(0, logPage + (action === "older" ? 1 : -1));
+        equicord.ui.inboxTabs.update("keywords", { node: renderInbox(loadLog()) });
         return;
     }
     if (action === "clearLog") {
@@ -531,6 +560,13 @@ definePlugin({
     settings,
 
     start() {
+        equicord.ui.inboxTabs.add("keywords", {
+            label: "Keywords",
+            node: renderInbox(loadLog()),
+            onAction({ action }) {
+                if (action) handleAction(action);
+            },
+        });
         const me = UserStore.getCurrentUser();
         if (me?.id) selfId = String(me.id);
         for (const ch of ChannelStore.getChannels()) {
@@ -541,6 +577,7 @@ definePlugin({
     },
 
     stop() {
+        equicord.ui.inboxTabs.remove("keywords");
         selfId = null;
         logPage = 0;
         channelGuilds.clear();

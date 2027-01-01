@@ -1,3 +1,4 @@
+import { openContextMenu } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { connectWs } from "@api/LocalSocket";
 import { definePluginSettings } from "@api/Settings";
@@ -6,7 +7,7 @@ import { PresenceStore } from "@api/Stores";
 import { registerStyle, setStyleEnabled } from "@api/Styles";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { getSpotifyState, openExternal, setExternalMusicState, setMusicLyrics, showToast } from "@utils/native";
+import { getSpotifyState, openExternal, seekSpotify, setExternalMusicState, setMusicLyrics, setSpotifyVolume, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const CACHE_KEY = "lyricsCache";
@@ -206,8 +207,9 @@ let tidalRepeat: 0 | 1 | 2 = 0;
 let tidalShuffle = false;
 let tidalVolume: number | undefined;
 let trackInfo: Equicord.CustomModalHandle | undefined;
+let volumeTimer: number | undefined;
 let removeHoverStyle: (() => void) | null = null;
-let overrideProvider: ProviderKey | null = null;
+let overrideProvider: { id: string; provider: ProviderKey; } | null = null;
 let lyricsSyncTimer: number | undefined;
 let loadedLyricsTrackId: string | null = null;
 let loadedLyricsLines: SyncedLyric[] | null = null;
@@ -387,6 +389,7 @@ const settings = definePluginSettings({
             { value: "Romanized", label: "Romanize" },
         ],
         onChange() {
+            overrideProvider = null;
             invalidateLoadedLyrics();
         },
     },
@@ -600,7 +603,12 @@ async function convertLyrics(lyrics: SyncedLyric[], targetLang: string, romanize
     return lyrics.map(l => ({ ...l, text: l.text ? (mapped.get(l.text) ?? l.text) : null }));
 }
 
-async function getTrackLyrics(track: ActiveTrack, forcedProvider?: ProviderKey | null): Promise<SyncedLyric[] | null> {
+function selectedProvider(id: string): ProviderKey {
+    if (overrideProvider?.id === id) return overrideProvider.provider;
+    return settings.store.lyricsConversion === "None" ? "Lyrica" : settings.store.lyricsConversion;
+}
+
+async function getTrackLyrics(track: ActiveTrack): Promise<SyncedLyric[] | null> {
     const cache = (await DataStore.get<Record<string, LyricsData | null>>(DATASTORE_LYRICS_KEY)) ?? {};
     if (tidalDestroyed) return null;
     let entry = cache[track.id] ?? null;
@@ -620,7 +628,7 @@ async function getTrackLyrics(track: ActiveTrack, forcedProvider?: ProviderKey |
         await DataStore.set(DATASTORE_LYRICS_KEY, { ...cache, [track.id]: entry });
     }
 
-    const conversion = forcedProvider ?? overrideProvider ?? settings.store.lyricsConversion;
+    const conversion = selectedProvider(track.id);
     const baseLines = entry.lyricsVersions.Lyrica;
     if (conversion === "Translated" && baseLines) {
         if (!entry.lyricsVersions.Translated) {
@@ -656,6 +664,11 @@ function currentTrackPositionSec(track: ActiveTrack): number {
 
 function currentLyricPositionSec(track: ActiveTrack): number {
     return currentTrackPositionSec(track) + (Number(settings.store.lyricDelay) || 0) / 1000;
+}
+
+function currentLyric(track: ActiveTrack) {
+    const position = currentLyricPositionSec(track);
+    return loadedLyricsLines?.findLast(line => line.time <= position);
 }
 
 function syncExternalPlayerState(): void {
@@ -714,13 +727,7 @@ function tickLyricsSync(): void {
         setMusicLyrics?.(null);
         return;
     }
-    const posSec = currentLyricPositionSec(track);
-    let activeIdx = -1;
-    for (let i = 0; i < loadedLyricsLines.length; i++) {
-        if (loadedLyricsLines[i].time <= posSec) activeIdx = i;
-        else break;
-    }
-    const line = activeIdx >= 0 ? (loadedLyricsLines[activeIdx]?.text ?? "") : "";
+    const line = currentLyric(track)?.text;
     setMusicLyrics?.(line ? { trackId: track.id, line } : null);
 }
 
@@ -758,6 +765,7 @@ definePlugin({
 
     stop() {
         tidalDestroyed = true;
+        clearTimeout(volumeTimer);
         trackInfo?.close();
         trackInfo = undefined;
         if (lyricsSyncTimer !== undefined) {
@@ -781,6 +789,94 @@ definePlugin({
         READY() { syncExternalPlayerState(); },
         SESSIONS_REPLACE() { syncExternalPlayerState(); },
         PRESENCE_UPDATE() { syncExternalPlayerState(); },
+        async "equicord:music-lyrics"({ trackId, pointer }: { trackId: string; pointer?: { clientX: number; clientY: number; }; }) {
+            const track = getActiveTrack();
+            if (tidalDestroyed || !track || track.id !== trackId || loadedLyricsTrackId !== trackId) return;
+            if (!pointer) {
+                const lines = loadedLyricsLines ?? [];
+                const artist = track.artist;
+                if (!lines.length) return;
+                const canSeek = track.service === "Tidal" ? tidalConnected
+                    : track.service === "Spotify" && seekSpotify && getSpotifyState?.()?.id === trackId;
+                const current = currentLyric(track);
+                const pageSize = 24;
+                let page = current ? Math.floor(lines.indexOf(current) / pageSize) : 0;
+                function body(): Equicord.UiNode {
+                    const start = page * pageSize;
+                    const rows = lines.slice(start, start + pageSize).map(({ time, text }, i): Equicord.UiNode => {
+                        const stamp = Math.floor(time / 60) + ":" + String(Math.floor(time % 60)).padStart(2, "0");
+                        const action = "seek:" + (start + i);
+                        return {
+                            type: "row", align: "center", gap: 8, children: [
+                                canSeek
+                                    ? { type: "button", id: action, label: stamp, action, size: "small" }
+                                    : { type: "text", text: stamp, color: "muted" },
+                                { type: "text", text: text || "♪", flexGrow: 1, weight: lines[start + i] === current ? 700 : 400 },
+                            ],
+                        };
+                    });
+                    const children: Equicord.UiNode[] = [
+                        { type: "text", text: artist, color: "muted" },
+                        { type: "scroll", id: "lyrics-" + page, maxHeight: 390, gap: 6, children: rows },
+                    ];
+                    if (lines.length > pageSize) children.push({
+                        type: "row", gap: 8, children: [
+                            { type: "button", id: "prev", label: "Previous", action: "prev", disabled: !page },
+                            { type: "text", text: `${page + 1} / ${Math.ceil(lines.length / pageSize)}` },
+                            { type: "button", id: "next", label: "Next", action: "next", disabled: start + pageSize >= lines.length },
+                        ],
+                    });
+                    return { type: "stack", gap: 8, children };
+                }
+                trackInfo?.close();
+                const modal = trackInfo = openModal({
+                    title: track.name, body: body(),
+                    onAction(action) {
+                        if (modal !== trackInfo || getActiveTrack()?.id !== trackId) return;
+                        if (action === "prev" && page) page--;
+                        else if (action === "next" && (page + 1) * pageSize < lines.length) page++;
+                        else if (canSeek && action.startsWith("seek:")) {
+                            const time = lines[Number(action.slice(5))]?.time;
+                            if (!Number.isFinite(time) || time < 0 || time * 1000 > track.durationMs) return;
+                            if (track.service === "Tidal") sendTidalAction({ action: "seek", time: Math.round(time) });
+                            else if (track.durationMs) seekSpotify?.(trackId, time * 1000 / track.durationMs);
+                            return;
+                        } else return;
+                        modal.update({ body: body() });
+                    },
+                    onClose() { if (trackInfo === modal) trackInfo = undefined; },
+                });
+                return;
+            }
+            const line = currentLyric(track)?.text;
+            const items: Equicord.UiMenuItem[] = [];
+            if (line) items.push({
+                id: "copy-lyric", label: "Copy current lyric",
+                action() {
+                    if (equicord.native.copyToClipboard?.(line)) showToast?.("Lyric copied", "success");
+                },
+            });
+            if (track.service === "Spotify") {
+                const cache = await DataStore.get<Record<string, LyricsData | null>>(DATASTORE_LYRICS_KEY);
+                if (tidalDestroyed || getActiveTrack()?.id !== trackId) return;
+                const versions = cache?.[trackId]?.lyricsVersions;
+                const providers = ["Lyrica", "Translated", "Romanized"] as const;
+                items.push({
+                    id: "lyrics-provider", label: "Lyrics Provider",
+                    children: providers.map(provider => ({
+                        id: "provider-" + provider, label: provider + (versions?.[provider] ? " (saved)" : ""),
+                        checked: provider === selectedProvider(trackId),
+                        disabled: provider !== "Lyrica" && !versions?.Lyrica?.length,
+                        action() {
+                            if (tidalDestroyed || getActiveTrack()?.id !== trackId) return;
+                            overrideProvider = { id: trackId, provider };
+                            invalidateLoadedLyrics();
+                        },
+                    })),
+                });
+            }
+            if (items.length) openContextMenu(pointer, "music-lyrics", items);
+        },
         "equicord:music-info"(data: { service: string; title: string; artist?: string; album?: string; link?: string; cover?: string; }) {
             if (tidalDestroyed || !data.title) return;
             const children: Equicord.UiNode[] = [];
@@ -812,9 +908,12 @@ definePlugin({
                     ],
                 });
             }
-            if (data.service === "Tidal" && tidalConnected && tidalVolume !== undefined) {
+            const spotify = data.service === "Spotify" && setSpotifyVolume ? getSpotifyState?.() : null;
+            const level = data.service === "Tidal" && tidalConnected ? tidalVolume
+                : data.link && spotify?.link === data.link ? spotify.volume : undefined;
+            if (level != null && level >= 0 && level <= 100) {
                 children.push({ type: "text", text: "Volume" }, {
-                    type: "slider", id: "volume", action: "volume", value: tidalVolume,
+                    type: "slider", id: "volume", action: "volume", value: level,
                     markers: [0, 25, 50, 75, 100], stickToMarkers: false,
                 });
             }
@@ -823,10 +922,15 @@ definePlugin({
                 title: "Now Playing", size: "sm", body: { type: "stack", gap: 8, children },
                 onAction(action, value) {
                     if (modal !== trackInfo) return;
-                    if (action === "volume" && data.service === "Tidal") {
+                    if (action === "volume" && level != null) {
                         const volume = Number(value);
-                        if (Number.isFinite(volume) && volume >= 0 && volume <= 100 && sendTidalAction({ action: "volume", volume }))
+                        if (!Number.isFinite(volume) || volume < 0 || volume > 100) return;
+                        if (spotify) {
+                            clearTimeout(volumeTimer);
+                            volumeTimer = setTimeout(() => setSpotifyVolume?.(spotify.id, Math.round(volume)), 100);
+                        } else if (tidalConnected && sendTidalAction({ action: "volume", volume })) {
                             tidalVolume = volume;
+                        }
                         return;
                     }
                     const link = links.get(action);

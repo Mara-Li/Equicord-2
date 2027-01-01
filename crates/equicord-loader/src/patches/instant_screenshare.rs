@@ -118,11 +118,12 @@ fn instant_screenshare_rechecks_voice_before_opening_once() {
 
 #[test]
 fn instant_screenshare_locates_go_live() {
-    use crate::utils::pins::{Address, Pins};
-    let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-        return;
-    };
-    let target = locate(&image).unwrap();
-    let mut pins = Pins::open(&image, "instant_screenshare");
-    pins.pin("open_go_live", Some(Address(target - image.base)));
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            continue;
+        };
+        let target = locate(&image).unwrap_or_else(|error| panic!("{variable}: {error}"));
+        let mut pins = crate::utils::pins::Pins::open(&image, "instant_screenshare");
+        pins.address("open_go_live", target);
+    }
 }

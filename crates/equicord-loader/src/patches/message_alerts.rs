@@ -16,7 +16,6 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static APP_API: AtomicUsize = AtomicUsize::new(0);
 static FOCUSED: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(super) mod current {
     use crate::api::gateway::{self, Verdict};
     use serde_json::{Value, json};
@@ -54,13 +53,13 @@ pub(super) mod current {
 }
 
 #[derive(Debug, PartialEq)]
-struct Found {
-    alert: usize,
+pub(super) struct Found {
+    pub(super) alert: usize,
     app_api: usize,
     focused: usize,
 }
 
-fn locate(image: &Image) -> Result<Found, String> {
+pub(super) fn locate(image: &Image) -> Result<Found, String> {
     let alerts: Vec<usize> = functions_referencing(image, b"message alert").into_iter().collect();
     let [alert] = alerts[..] else {
         return Err(format!("message alert not unique ({} matches)", alerts.len()));
@@ -165,7 +164,6 @@ extern "C-unwind" fn detour(
     // SAFETY: set before the entry is patched.
     let original: Alert = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
     let result = {
-        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
         let _scope = current::Scope::enter(channel, message);
         original(out, channel, message, notify, session, app)
     };
@@ -190,7 +188,10 @@ extern "C-unwind" fn detour(
 ) -> bool {
     // SAFETY: set before the entry is patched.
     let original: Alert = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
-    let shown = original(channel, message, outcome, settings, session, app);
+    let shown = {
+        let _scope = current::Scope::enter(channel, message);
+        original(channel, message, outcome, settings, session, app)
+    };
     if shown {
         announce(channel, message, session, app);
     }

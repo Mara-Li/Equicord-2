@@ -5,6 +5,7 @@ import { draw, viewport } from "@api/Overlay";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
+import { avatarUrlFor } from "@utils/mentionAccessory";
 import { getDebugInfo, openChannel, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -137,7 +138,7 @@ function stepCycle(direction: 1 | -1 | 0) {
         showNotification({
             body: `Switching to: ${getDisplayName(targetId)}`,
             noPersist: true,
-            toast: { timeout: settings.store.toastDurationMs },
+            toast: { position: "bottom-center", timeout: settings.store.toastDurationMs },
         });
     }
     if (settings.store.visualStyle !== "overlay") return;
@@ -156,16 +157,15 @@ function stepCycle(direction: 1 | -1 | 0) {
         items.push({ x, y, size, color: "#202225" });
         const channel = ChannelStore.getChannel(id);
         const recipient = channel?.recipients?.[0] ?? channel?.recipient_ids?.[0];
-        const user = typeof recipient === "string" ? UserStore.getUser(recipient) : recipient;
-        const url = channel?.type === 3
+        const userId = typeof recipient === "string" ? recipient : recipient?.id;
+        const url = settings.store.overlayShowAvatars && (channel?.type === 3
             ? channel.icon && `https://cdn.discordapp.com/channel-icons/${id}/${channel.icon}.png?size=128`
-            : user?.avatar && `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=128`;
-        const avatar = settings.store.overlayShowAvatars && url;
-        if (avatar) items.push({
+            : userId && avatarUrlFor(userId, recipient).url);
+        if (url) items.push({
             x: x + size / 4, y: y + size / 8, size: size / 2,
             sprite: { url, columns: 1, rows: 1, column: 0, row: 0 },
         });
-        items.push({ x: x + 5, y: y + size * (avatar ? 0.72 : 0.4), size: 12, text: getDisplayName(id).slice(0, Math.floor((size - 10) / 8)) });
+        items.push({ x: x + 5, y: y + size * (url ? 0.72 : 0.4), size: 12, text: getDisplayName(id).slice(0, Math.floor((size - 10) / 8)) });
     }
     const pages = Math.ceil(total / length);
     if (pages > 1 && settings.store.overlayMode === "row") {

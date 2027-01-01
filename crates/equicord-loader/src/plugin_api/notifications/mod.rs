@@ -364,6 +364,7 @@ pub fn show_clicking(data: &Value, click: card::Click) -> Option<u64> {
         corner: match data["toast"]["position"].as_str() {
             Some("top-left") => card::Corner::TopLeft,
             Some("top-right") => card::Corner::TopRight,
+            Some("bottom-center") => card::Corner::BottomCenter,
             Some("bottom-right") => card::Corner::BottomRight,
             _ => card::Corner::BottomLeft,
         },

@@ -31,13 +31,15 @@ function imageTitle(src?: string, filename?: string) {
     }
 }
 
-function imageTitles(message: Record<string, any>) {
+function imageTitles(message: Record<string, any>, mediaTooltips?: Record<string, string>) {
     const images = new Map<string, string>();
     for (const file of message.attachments ?? []) {
         if (file.spoiler) continue;
         const src = file.url ?? file.proxy_url;
         const title = imageTitle(src, file.filename);
-        if (title) images.set(src, title);
+        if (!title) continue;
+        images.set(src, title);
+        if (mediaTooltips && /^\d+$/.test(file.id)) mediaTooltips[file.id] = title;
     }
     if (message.content?.includes("||")) return images;
     for (const embed of message.embeds ?? []) {
@@ -59,7 +61,7 @@ function imageTitles(message: Record<string, any>) {
 
 definePlugin({
     name: "ImageFilename",
-    description: "Show image filenames and GIF links in the message hover menu.",
+    description: "Show image filenames and GIF links on hover.",
     tags: ["Media", "Utility"],
     authors: [Devs.Ven],
     isVencord: true,
@@ -105,10 +107,13 @@ definePlugin({
 
     renderMessageAccessory({ message }) {
         if (!message) return null;
-        const images = imageTitles(message);
+        const mediaTooltips: Record<string, string> = {};
+        const images = imageTitles(message, mediaTooltips);
         if (!images.size) return null;
+        if (!message.attachments?.length && message.embeds?.length === 1 && images.size === 1)
+            mediaTooltips.embed = images.values().next().value!;
         return {
-            type: "row", gap: 6, wrap: true,
+            type: "row", gap: 6, wrap: true, mediaTooltips,
             children: [...images.values()].slice(0, 10).map((tooltip, i): Equicord.UiNode => ({
                 type: "text", color: "muted", text: images.size === 1 ? "Image" : "Image " + (i + 1), tooltip,
             })),

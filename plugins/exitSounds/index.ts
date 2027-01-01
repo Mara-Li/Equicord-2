@@ -14,6 +14,27 @@ let selfDeaf = false;
 let serverDeaf = false;
 let disconnect: { sent: boolean; } | undefined;
 
+type Sound = { sound_id?: string; guild_id?: string };
+type SoundList = { id?: string; guild_id?: string; soundboard_sounds?: Sound[] };
+const guildSounds = new Map<string, Set<string>>();
+
+function recordSounds(data: SoundList) {
+    const guild = data.guild_id ?? data.id;
+    if (!guild || !Array.isArray(data.soundboard_sounds)) return;
+    const ids = new Set<string>();
+    for (const sound of data.soundboard_sounds) {
+        if (sound?.sound_id) ids.add(sound.sound_id);
+    }
+    guildSounds.set(guild, ids);
+}
+
+function recordSound({ guild_id, sound_id }: Sound) {
+    if (!guild_id || !sound_id) return;
+    const sounds = guildSounds.get(guild_id) ?? new Set<string>();
+    sounds.add(sound_id);
+    guildSounds.set(guild_id, sounds);
+}
+
 function previewExitSound(): void {
     const id = settings.store.soundId.trim();
     if (!id) return;
@@ -265,6 +286,11 @@ definePlugin({
                         return;
                     }
                     settings.store.soundId = soundId;
+                    for (const [guild, sounds] of guildSounds) {
+                        if (!sounds.has(soundId)) continue;
+                        settings.store.soundGuildId = guild;
+                        return;
+                    }
                     settings.store.soundGuildId = guildId;
                 },
             }]);
@@ -283,6 +309,7 @@ definePlugin({
     },
 
     stop() {
+        guildSounds.clear();
         disconnect = undefined;
         selfId = null;
         currentVoiceChannel = null;
@@ -319,7 +346,20 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { user?: { id?: string; }; }) {
+        GUILD_CREATE: recordSounds,
+        SOUNDBOARD_SOUNDS: recordSounds,
+        GUILD_SOUNDBOARD_SOUNDS_UPDATE: recordSounds,
+        GUILD_SOUNDBOARD_SOUND_CREATE: recordSound,
+        GUILD_SOUNDBOARD_SOUND_UPDATE: recordSound,
+        GUILD_SOUNDBOARD_SOUND_DELETE({ guild_id, sound_id }: Sound) {
+            if (guild_id && sound_id) guildSounds.get(guild_id)?.delete(sound_id);
+        },
+        GUILD_DELETE({ id }: { id: string }) {
+            guildSounds.delete(id);
+        },
+        READY(data: { user?: { id?: string; }; guilds?: SoundList[]; }) {
+            guildSounds.clear();
+            for (const guild of data.guilds ?? []) recordSounds(guild);
             disconnect = undefined;
             if (typeof data?.user?.id === "string") {
                 selfId = data.user.id;

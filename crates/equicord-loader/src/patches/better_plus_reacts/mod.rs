@@ -14,10 +14,10 @@ static EMOJI: OnceLock<Emoji> = OnceLock::new();
 
 #[derive(Default)]
 struct Emoji {
-    #[cfg(all(windows, target_arch = "x86_64"))]
     entries: HashMap<usize, String>,
     by_name: HashMap<String, String>,
     by_char: HashMap<String, String>,
+    categories: [Vec<usize>; 8],
 }
 
 impl Emoji {
@@ -67,8 +67,13 @@ fn parse_table(image: &Image, start: usize) -> Result<Emoji, String> {
     let mut table = Emoji::default();
     for at in (start..).step_by(ENTRY).take(8192) {
         let Some(emoji) = text(image, at) else { break };
-        #[cfg(all(windows, target_arch = "x86_64"))]
         table.entries.insert(at, emoji.to_owned());
+        if image.read_uint(at + 40, 1) == Some(0)
+            && let Some(index) = image.read_uint(at + 38, 1)
+            && let Some(category) = table.categories.get_mut(index)
+        {
+            category.push(at);
+        }
         let Some(aliases) = image.read_uint(at + 16, 8) else {
             break;
         };
@@ -116,7 +121,6 @@ fn emoji_table() -> Option<&'static Emoji> {
     }))
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) fn unicode(entry: usize) -> Option<(&'static str, &'static str)> {
     let table = emoji_table()?;
     let emoji = table.entries.get(&entry)?;
@@ -158,6 +162,19 @@ pub fn install(image: &Image) -> String {
         let name = args[0].as_str().and_then(|emoji| emoji_table()?.by_char.get(emoji));
         Ok(serde_json::json!(name))
     });
+    natives::register("emojiCategory", |args| {
+        let Some(table) = emoji_table() else {
+            return Ok(serde_json::json!([]));
+        };
+        let entries = args[0].as_u64().and_then(|index| table.categories.get(index as usize));
+        Ok(serde_json::json!(
+            entries
+                .into_iter()
+                .flatten()
+                .map(|at| &table.entries[at])
+                .collect::<Vec<_>>()
+        ))
+    });
     natives::register("searchEmoji", |args| {
         let query = args[0].as_str().unwrap_or_default();
         Ok(serde_json::json!(emoji_table().map(|table| table.search(query))))
@@ -197,6 +214,17 @@ mod tests {
             assert_eq!(names["smile"], "😄");
             assert_eq!(names["fire"], "🔥");
             assert_eq!(table.search("fire")[0], "🔥");
+            let first = table
+                .categories
+                .each_ref()
+                .map(|group| table.entries[&group[0]].as_str());
+            assert_eq!(first, ["😀", "🐶", "🍏", "⚽", "🚗", "⌚", "🩷", "🏳️"]);
+            for group in &table.categories {
+                assert!(group.len() > 100);
+                for at in group {
+                    assert!(!table.entries[at].chars().any(|c| ('🏻'..='🏿').contains(&c)));
+                }
+            }
             let mut pins = Pins::open(&image, "better_plus_reacts");
             pins.address("emoji_table", start);
             pins.pin("names", Count(names.len()));

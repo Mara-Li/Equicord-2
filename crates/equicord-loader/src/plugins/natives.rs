@@ -757,6 +757,7 @@ try {
     register("copyToClipboard", copy_to_clipboard);
     register("readClipboard", read_clipboard);
     register("getDebugInfo", get_debug_info);
+    register("setUwuLabels", super::more_commands::set_labels);
     register("relaunch", relaunch);
     register("listPluginSettings", list_plugin_settings);
     register("openSettingsFolder", |_| {
@@ -778,8 +779,17 @@ try {
     register("resolveTimeZone", resolve_time_zone);
     register("listTimeZones", list_time_zones);
     register("getSpotifyState", get_spotify_state);
+    #[cfg(target_os = "macos")]
+    register("setSpotifyVolume", crate::plugin_api::user_area::set_spotify_volume);
+    #[cfg(target_os = "macos")]
+    register("seekSpotify", |args| {
+        let track = args[0].as_str().ok_or("Missing Spotify track")?;
+        let fraction = args[1].as_f64().ok_or("Missing track position")?;
+        Ok(crate::plugin_api::user_area::seek_spotify(Some(track), fraction).into())
+    });
     register("setContentWarnings", crate::plugin_api::content_warning::set);
     register("setUserAvatars", crate::plugin_api::user_avatars::set);
+    register("setEditUserImages", crate::patches::decor::set_edited_images);
     register("cacheMentionUser", crate::api::state::cache_mention_user);
     register("setLocalActivity", crate::plugin_api::local_activity::set);
     register("isLocalActivity", crate::plugin_api::local_activity::contains);

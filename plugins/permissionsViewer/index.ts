@@ -1,10 +1,11 @@
 import { findGroupChildrenByChildId, NavContextMenuPatchCallback, openContextMenu } from "@api/ContextMenu";
+import { addGatewayListener, sendGatewayPayload } from "@api/Gateway";
 import { addProfileSection } from "@api/ProfileSections";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, PermissionStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
-import { Devs } from "@utils/constants";
+import { Devs, PermissionsBits } from "@utils/constants";
 import { openModal, showAlert } from "@utils/modal";
 import { formatRoleColor, getRoleMemberIds, viewRoleIcon } from "@utils/roleContext";
 import definePlugin, { OptionType } from "@utils/types";
@@ -155,8 +156,10 @@ function sortPermissionOverwrites(overwrites: Overwrite[], roles: Role[]): Overw
     });
 }
 
-function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: string, guildId: string): void {
+function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: string, guildId: string, missing = new Map<string, PermissionEntry>()): void {
     let selectedIndex = 0;
+    let unsubscribe: (() => void) | undefined;
+    let timer: number | undefined;
 
     const buildBody = (): Equicord.UiNode => {
         const selected = entries[selectedIndex];
@@ -271,6 +274,10 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
         title: `${header} Permissions`,
         size: "xl",
         body: buildBody(),
+        onClose() {
+            unsubscribe?.();
+            clearTimeout(timer);
+        },
         onAction(action, _, pointer) {
             if (pointer && action.startsWith("context:")) {
                 const entry = entries[Number(action.slice(8))];
@@ -278,6 +285,10 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
                 if (!id) return;
                 const { role } = entry;
                 const items: Equicord.UiMenuItem[] = [];
+                if (role && PermissionStore.can(PermissionsBits.MANAGE_ROLES, GuildStore.getGuild(guildId))) items.push({
+                    id: `vc-edit-role:${guildId}:${id}`, label: "Edit Role", icon: "icons/Pencil.svg",
+                    editRole: { guildId, roleId: id },
+                });
                 const color = role && formatRoleColor(role);
                 if (color && copyToClipboard) items.push({
                     id: "vc-copy-role-color", label: "Copy Role Color", icon: "icons/PaintPalette.svg",
@@ -329,6 +340,35 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
             }
         },
     });
+
+    if (!modal.native || !missing.size) return;
+    unsubscribe = addGatewayListener("GUILD_MEMBERS_CHUNK", ({ guild_id, members }) => {
+        if (guild_id !== guildId || !Array.isArray(members)) return;
+        let changed = false;
+        for (const member of members) {
+            const id = member.user?.id ?? member.user_id;
+            const entry = missing.get(id);
+            const name = member.user?.username || member.nick;
+            if (!entry || !name) continue;
+            missing.delete(id);
+            entry.name = name;
+            changed = true;
+        }
+        if (changed) modal.update({ body: buildBody() });
+        if (!missing.size) unsubscribe?.();
+    });
+    const ids = [...missing.keys()];
+    function requestMembers() {
+        const user_ids = ids.splice(0, 100).filter(id => missing.has(id));
+        try {
+            if (user_ids.length) sendGatewayPayload(8, { guild_id: guildId, user_ids });
+        } catch {
+            unsubscribe?.();
+            return;
+        }
+        if (ids.length && missing.size) timer = setTimeout(requestMembers, 1000);
+    }
+    requestMembers();
 }
 
 function openUserPermissionsModal(memberRoles: Role[], isOwner: boolean, entries: PermissionEntry[], header: string, guildId: string): void {
@@ -423,6 +463,9 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
         : [];
 
     if (scope === "channel") {
+        const missing = new Map<string, PermissionEntry>();
+        const members = new Map<string, Record<string, any>>();
+        for (const member of cachedGuild?.members ?? []) members.set(member.user?.id ?? member.user_id, member);
         const entries: PermissionEntry[] = overwrites.map(item => {
             if (item.type === 0) {
                 const role = roles.find(r => r.id === item.id);
@@ -437,12 +480,12 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
                     overwriteDeny: bits(item.deny),
                 };
             }
-            const cachedMember = guild?.members?.find((m: any) => m?.user?.id === item.id || m?.user_id === item.id);
+            const cachedMember = members.get(item.id);
             const u = UserStore.getUser(item.id) ?? cachedMember?.user;
             const label = u?.username
                 ?? cachedMember?.nick
                 ?? "Unknown User";
-            return {
+            const entry: PermissionEntry = {
                 kind: "member",
                 id: item.id,
                 name: label,
@@ -450,8 +493,10 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
                 overwriteAllow: bits(item.allow),
                 overwriteDeny: bits(item.deny),
             };
+            if (!cachedMember && /^\d+$/.test(item.id)) missing.set(item.id, entry);
+            return entry;
         });
-        openRolesAndUsersPermissionsModal(entries, channel?.name || event.channelId || guildId, guildId);
+        openRolesAndUsersPermissionsModal(entries, channel?.name || event.channelId || guildId, guildId, missing);
         return;
     }
 

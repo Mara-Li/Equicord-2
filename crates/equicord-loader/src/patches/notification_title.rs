@@ -18,25 +18,20 @@ fn locate(image: &Image) -> Option<(usize, usize)> {
     if both.next().is_some() || crate::utils::arguments::forwards(image, formatter, 5).is_err() {
         return None;
     }
+    let output_reg = flow::output_register(crate::utils::arguments::abi(image).ok()?);
     let mut absent = false;
     let mut content = false;
-    flow::walk::<()>(image, formatter, image.function_bounds(formatter)?.1, |i, state| {
-        if let Op::Store {
-            mem,
-            size: 8,
-            src: Operand::Imm(-1),
-            ..
-        } = i.op
-        {
-            absent |= state.address(mem, 0) == Value::Argument(0);
+    flow::walk_with_output::<()>(image, formatter, image.function_bounds(formatter)?.1, |i, state| {
+        if let Op::Store { mem, size: 8, src, .. } = i.op {
+            absent |= state.address(mem, 0) == Value::Output && state.operand(src) == Value::Constant(u64::MAX);
         }
         content |= matches!(i.op, Op::Call(_))
-            && state.argument(0) == Value::Argument(0)
+            && state.argument(0) == Value::Output
             && matches!(state.argument(1), Value::Stack(_))
             && state.argument(2) == Value::Constant(CONTENT_SIZE);
         ControlFlow::Continue(())
     });
-    if !absent || !content {
+    if !absent || (!image.arm64 && !content) {
         return None;
     }
     let mut sites = functions_referencing(image, b"MISSED_CALL_NOTIFICATION")
@@ -49,13 +44,48 @@ fn locate(image: &Image) -> Option<(usize, usize)> {
     }
     let (start, end) = image.function_bounds(site)?;
     let mut output = None;
+    let mut capacity = None;
     let mut checked = false;
+    let mut copied = [false; CONTENT_SIZE as usize / 16];
     flow::walk(image, start, end, |i, state| {
         if i.at == site
-            && let Value::Stack(out) = state.argument(0)
+            && let Value::Stack(out) = state.value(output_reg)
         {
-            output = Some(Value::Stack(out));
+            output = Some(out);
         } else if let Some(out) = output {
+            if image.arm64 {
+                if let Op::Load { dst, mem, size: 8, .. } = i.op
+                    && state.address(mem, 0) == Value::Stack(out)
+                {
+                    capacity = Some((i.at + 4, dst));
+                }
+                if let Op::Compare {
+                    lhs: Operand::Reg(reg),
+                    rhs: Operand::Imm(-1),
+                } = i.op
+                {
+                    checked |= capacity == Some((i.at, reg));
+                }
+                if checked
+                    && let Op::Load {
+                        mem, size: 16, pair, ..
+                    } = i.op
+                {
+                    for extra in [0, 16].into_iter().take(1 + usize::from(pair.is_some())) {
+                        if let Value::Stack(at) = state.address(mem, extra)
+                            && (at - out) % 16 == 0
+                            && let Some(chunk) = copied.get_mut(((at - out) / 16) as usize)
+                        {
+                            *chunk = true;
+                        }
+                    }
+                }
+                if matches!(i.op, Op::Call(_)) {
+                    return ControlFlow::Break(copied.iter().all(|&chunk| chunk));
+                }
+                return ControlFlow::Continue(());
+            }
+            let out = Value::Stack(out);
             match i.op {
                 Op::Compare {
                     lhs: Operand::Mem(mem),
@@ -84,10 +114,10 @@ extern "C-unwind" fn format(
     flags: u32,
 ) -> *mut [usize; 3] {
     // SAFETY: install saves the verified five-argument formatter before replacing its call.
-    let original: Format = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+    let original: Format = unsafe { std::mem::transmute(crate::plugin_api::sret_target!(ORIGINAL)) };
     let result = original(out, state, message, context, flags);
     let _ = std::panic::catch_unwind(|| {
-        if out.is_null() || result != out {
+        if out.is_null() || (cfg!(target_arch = "x86_64") && result != out) {
             return;
         }
         // SAFETY: only the first word is initialized when the formatter returns None.
@@ -116,10 +146,16 @@ pub(crate) fn install(image: &Image) -> String {
     let Some((site, formatter)) = locate(image) else {
         return "notification_title: message formatter not found".into();
     };
-    match crate::utils::hook::replace_direct_call(image, site, formatter, format as *const () as usize, || {
-        ORIGINAL.store(formatter, Ordering::Release);
-        Ok(())
-    }) {
+    match crate::utils::hook::replace_direct_call(
+        image,
+        site,
+        formatter,
+        crate::plugin_api::sret_entry!(format),
+        || {
+            ORIGINAL.store(formatter, Ordering::Release);
+            Ok(())
+        },
+    ) {
         Ok(()) => format!("notification_title: hooked at {site:#x}"),
         Err(err) => format!("notification_title: {err}"),
     }
@@ -146,7 +182,7 @@ fn notification_title_only_uses_the_current_message_alert() {
         send.send(serde_json::from_str::<Json>(data).unwrap()).unwrap();
         Verdict::Pass
     });
-    ORIGINAL.store(original as *const () as usize, Ordering::Release);
+    ORIGINAL.store(crate::plugin_api::sret_entry!(original), Ordering::Release);
     let mut title = [0, 1, 0];
     let out = &raw mut title;
     assert_eq!(format(out, 1, 2, 3, 4), out);
@@ -176,7 +212,7 @@ fn notification_title_only_uses_the_current_message_alert() {
 
 #[test]
 fn locates_notification_title_formatter() {
-    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
         let Some((_mem, image)) = crate::utils::image::testing::load(variable) else {
             continue;
         };

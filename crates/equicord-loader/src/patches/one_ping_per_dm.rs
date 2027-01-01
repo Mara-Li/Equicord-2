@@ -25,35 +25,36 @@ struct Plan {
 }
 
 fn locate(image: &Image) -> Option<(usize, usize)> {
-    let alerts = functions_referencing(image, b"message alert");
+    let alert = super::message_alerts::locate(image).ok()?.alert;
     let players = functions_referencing(image, b"notification sound: playing");
-    let [alert] = alerts.into_iter().collect::<Vec<_>>()[..] else {
-        return None;
-    };
     let [player] = players.into_iter().collect::<Vec<_>>()[..] else {
         return None;
     };
     let mut fields = BTreeSet::new();
     let mut missing = false;
     flow::walk::<()>(image, player, image.function_bounds(player)?.1, |i, state| {
-        if let Op::Compare {
-            lhs: Operand::Mem(mem),
-            rhs: Operand::Imm(-1),
-        } = i.op
-        {
-            missing |= state.address(mem, 0)
-                == Value::Offset {
+        missing |= matches!(
+            state.test(i),
+            Some(flow::Test {
+                lhs: Value::Loaded {
                     from: Holder::Argument(0),
                     offset: 24,
-                };
-        }
-        if let Op::Load { mem, size, .. } = i.op
+                    size: 8
+                },
+                rhs: Value::Constant(u64::MAX),
+                ..
+            })
+        );
+        if let Op::Load { mem, size, pair, .. } = i.op
             && let Value::Offset {
                 from: Holder::Argument(0),
                 offset,
             } = state.address(mem, 0)
         {
             fields.insert((offset, size));
+            if pair.is_some() {
+                fields.insert((offset + i64::from(size), size));
+            }
         }
         ControlFlow::Continue(())
     });
@@ -72,54 +73,74 @@ fn locate(image: &Image) -> Option<(usize, usize)> {
     if routes.next().is_some() || crate::utils::arguments::forwards(image, route, 4).is_err() {
         return None;
     }
-    let mut plan = None;
     let mut checked = false;
+    let mut plan = None;
+    let output = flow::output_register(crate::utils::arguments::abi(image).ok()?);
     flow::walk::<()>(image, alert, image.function_bounds(alert)?.1, |i, state| {
-        if i.at == site
-            && matches!(state.argument(0), Value::Stack(_))
-            && let Value::Stack(input) = state.argument(1)
-            && matches!(
-                state.argument(2),
-                Value::Loaded {
-                    from: Holder::Stack,
-                    size: 1,
-                    ..
-                }
-            )
-            && state.argument(3) == Value::Argument(5)
-        {
-            plan = Some(input);
+        if i.at == site && matches!(state.value(output), Value::Stack(_)) {
+            if image.arm64
+                && state.argument(0) == Value::Argument(2)
+                && state.argument(1)
+                    == (Value::Loaded {
+                        from: Holder::Argument(3),
+                        offset: 35,
+                        size: 1,
+                    })
+                && state.argument(2) == Value::Argument(5)
+            {
+                plan = Some(Value::Offset {
+                    from: Holder::Argument(2),
+                    offset: 63,
+                });
+            } else if !image.arm64
+                && let Value::Stack(input) = state.argument(1)
+                && matches!(
+                    state.argument(2),
+                    Value::Loaded {
+                        from: Holder::Stack,
+                        size: 1,
+                        ..
+                    }
+                )
+                && state.argument(3) == Value::Argument(5)
+            {
+                plan = Some(Value::Stack(input + 63));
+            }
         }
-        if let Some(input) = plan
+        if let Some(flag) = plan
             && let Op::Compare {
                 lhs: Operand::Mem(mem), ..
-            } = i.op
+            }
+            | Op::Load { mem, size: 1, .. } = i.op
         {
-            checked |= state.address(mem, 0) == Value::Stack(input + 63);
+            checked |= state.address(mem, 0) == flag;
         }
         ControlFlow::Continue(())
     });
-    let mut output = false;
+    if !checked {
+        return None;
+    }
+    let mut wrote = false;
     let mut returned = false;
-    flow::walk::<()>(image, route, image.function_bounds(route)?.1, |i, state| {
+    flow::walk_with_output::<()>(image, route, image.function_bounds(route)?.1, |i, state| {
         if let Op::Store { mem, size: 1, .. } = i.op {
-            output |= state.address(mem, 0)
+            wrote |= state.address(mem, 0)
                 == Value::Offset {
-                    from: Holder::Argument(0),
+                    from: Holder::Output,
                     offset: 24,
                 };
         }
-        returned |= matches!(i.op, Op::Return) && state.value(Reg(0)) == Value::Argument(0);
+        returned |= matches!(i.op, Op::Return) && (image.arm64 || state.value(Reg(0)) == Value::Output);
         ControlFlow::Continue(())
     });
-    (checked && output && returned).then_some((site, route))
+    (wrote && returned).then_some((site, route))
 }
 
 type Route = extern "C-unwind" fn(*mut u8, *const Plan, u8, usize) -> *mut u8;
 
 extern "C-unwind" fn route(out: *mut u8, input: *const Plan, desktop: u8, app: usize) -> *mut u8 {
     // SAFETY: install publishes the four-argument alert router before replacing its call.
-    let original: Route = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+    let original: Route = unsafe { std::mem::transmute(crate::plugin_api::sret_target!(ORIGINAL)) };
     let decision = std::panic::catch_unwind(|| current::request(EVENT)?["play"].as_bool()).unwrap_or(None);
     let Some(play) = decision.filter(|_| !input.is_null() && input.is_aligned()) else {
         return original(out, input, desktop, app);
@@ -147,7 +168,7 @@ pub fn install(image: &Image) -> String {
     let Some((site, target)) = locate(image) else {
         return "one_ping_per_dm: message sound router not found".into();
     };
-    match crate::utils::hook::replace_direct_call(image, site, target, route as *const () as usize, || {
+    match crate::utils::hook::replace_direct_call(image, site, target, crate::plugin_api::sret_entry!(route), || {
         ORIGINAL.store(target, Ordering::Release);
         Ok(())
     }) {
@@ -190,7 +211,7 @@ fn sound_overrides_preserve_the_visual_alert_and_original_plan() {
         let data: Json = serde_json::from_str(raw).unwrap();
         Verdict::Replace(json!({"play":data["messageId"]=="20"}).to_string())
     });
-    ORIGINAL.store(original as *const () as usize, Ordering::Release);
+    ORIGINAL.store(crate::plugin_api::sret_entry!(original), Ordering::Release);
     let mut plan = Plan {
         visual: MaybeUninit::new([1, 2, 3]),
         capacity: usize::MAX,
@@ -221,7 +242,7 @@ fn sound_overrides_preserve_the_visual_alert_and_original_plan() {
 
 #[test]
 fn locates_the_message_sound_router() {
-    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
         let Some((_mem, image)) = crate::utils::image::testing::load(variable) else {
             continue;
         };

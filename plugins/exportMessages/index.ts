@@ -71,9 +71,9 @@ function syncExportContactsButton(enabled: boolean): void {
     if (!enabled) return;
 
     removeContactsBtn = addHeaderBarButton("export-contacts", {
-        location: "channeltoolbar",
-        icon: "icons/Contacts.svg",
-        label: "Export Contacts",
+        location: "friendstoolbar",
+        showLabel: true,
+        label: "Export",
         tooltip: "Export Contacts to Clipboard",
         onClick() {
             const contacts = [
@@ -107,7 +107,7 @@ const settings = definePluginSettings({
     },
     exportContacts: {
         type: OptionType.BOOLEAN,
-        description: "Show Export Contacts in the channel toolbar",
+        description: "Show Export on the Friends toolbar",
         default: false,
         onChange: syncExportContactsButton,
     },

@@ -3,6 +3,7 @@ import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { messageMarkdown } from "@utils/inlineMarkdown";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -94,7 +95,6 @@ interface CachedTranslation {
 }
 
 const MAX_CACHE = 200;
-const MAX_REPLACEMENTS = 32;
 
 const messageCache = new Map<string, CachedTranslation>();
 const inProgress = new Map<string, { text: string; }>();
@@ -103,7 +103,6 @@ let running = false;
 
 function display(messageId: string, entry: CachedTranslation, replace: boolean) {
     if (entry.replaced === replace) return;
-    if (replace && [...messageCache.values()].filter(item => item.replaced).length >= MAX_REPLACEMENTS) return;
     const text = replace ? entry.translated : entry.original;
     if (updateMessage(entry.channelId, messageId, { __equicordDisplayContent: { original: entry.original, text } })) {
         entry.replaced = replace;
@@ -262,7 +261,7 @@ definePlugin({
 
     start() {
         running = true;
-        addMessageAccessory("MessageTranslate", ({ message }) => {
+        addMessageAccessory("MessageTranslate", ({ message, channel }) => {
             const cached = messageCache.get(message.id);
             if (!shouldAutoTranslate(message)) {
                 if (cached) display(message.id, cached, false);
@@ -277,18 +276,19 @@ definePlugin({
             display(message.id, cached, mode !== "trans-in-subtext");
             const nodes: Equicord.UiNode[] = [];
             const text = (cached.replaced ? cached.original : cached.translated).replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]");
+            const guildId = channel?.guild_id ?? message.guild_id;
             if (mode === "trans-in-subtext") {
                 nodes.push({
                     type: "row", gap: 4, align: "center",
                     children: [
                         { type: "icon", icon: "icons/Language.svg", size: 16, color: "muted" },
-                        { type: "text", text, size: 13, color: "muted" },
+                        messageMarkdown(text, guildId, message.mentions, 13, "muted"),
                     ],
                 });
             } else if (mode === "orig-in-subtext" && cached.replaced) {
-                nodes.push({ type: "text", text, size: 13, color: "muted" });
+                nodes.push(messageMarkdown(text, guildId, message.mentions, 13, "muted"));
             } else if (!cached.replaced) {
-                nodes.push({ type: "text", text });
+                nodes.push(messageMarkdown(text, guildId, message.mentions, 14));
             }
             if (settings.store.showIndicator) nodes.push({ type: "text", text: `translated from ${cached.sourceLang}`, size: 11, color: "muted" });
             return nodes.length ? nodes : null;

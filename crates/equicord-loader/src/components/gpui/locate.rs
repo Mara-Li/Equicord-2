@@ -164,9 +164,7 @@ pub struct Raster {
 }
 
 fn raster_object_fit(image: &Image, construct: usize, extent: usize) -> Option<usize> {
-    if image.arm64 {
-        return None;
-    }
+    let input = argument_after_output(image, 1).ok()?;
     let (_, end) = image.function_bounds(construct)?;
     // The Img constructor initializes the adjacent Contain and grayscale fields with one store.
     let (mut fits, mut finalize) = (Vec::new(), None);
@@ -178,7 +176,7 @@ fn raster_object_fit(image: &Image, construct: usize, extent: usize) -> Option<u
                 fits.push(state.address(mem, 0));
             }
             Op::Call(target) if fits.len() == 1 && finalize.is_none() => {
-                finalize = Some((target, fits[0], state.argument(2)));
+                finalize = Some((target, fits[0], state.value(input)));
             }
             _ => {}
         }

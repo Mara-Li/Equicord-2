@@ -297,6 +297,50 @@ fn render_actions(g: &Gpui, row: Div, entries: &[ExtensionEntry]) -> Div {
     add_buttons(g, wrapper, std::slice::from_ref(restore))
 }
 
+fn dismiss_panels(_: *mut c_void) {
+    for panel in extensions::visible_for_slot("chat_panel") {
+        crate::bridge::dispatch_event(
+            "equicord:extension-action",
+            json!({"slot":"chat_panel","owner":panel.owner,"id":panel.id,"action":"dismiss"}),
+        );
+    }
+}
+
+fn finish_row(g: &Gpui, row: Div, wrappers: &[ExtensionEntry]) -> Div {
+    let row = add_buttons(g, row, wrappers);
+    let channel = COMPOSER_CHANNEL.load(Ordering::Relaxed);
+    let [panels] = extensions::visible_matching(["chat_panel"], |entry| {
+        entry.meta["channelId"].as_str().and_then(|id| id.parse().ok()) == Some(channel)
+            && entry.meta["node"].is_object()
+    });
+    if panels.is_empty() {
+        return row;
+    }
+    let mut layer = g.style(g.flex_col(g.flex(g.div())), |style| {
+        style.put(style.layout.position, 1u8);
+        style.px::<1>(style.layout.inset + 8, 0.0);
+        style.px::<1>(style.layout.inset + 16, 44.0);
+        style.px::<4>(style.layout.padding, 6.0);
+        style.px::<4>(style.layout.corner_radii, 8.0);
+        style.background(if crate::api::styles::host_light_mode() {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            [0.65, 0.05, 0.13, 1.0]
+        });
+    });
+    for panel in panels {
+        let node = crate::components::settings::tabs::plugins::render_extension_node(
+            g,
+            "chat_panel",
+            &panel.owner,
+            &panel.id,
+            &panel.meta["node"],
+        );
+        layer = g.child(layer, node);
+    }
+    g.deferred_overlay(row, layer, Some(dismiss_panels))
+}
+
 fn composer_entries() -> Vec<ExtensionEntry> {
     let main_channel = MAIN_CHANNEL.load(Ordering::Relaxed);
     let main = main_channel == 0 || COMPOSER_CHANNEL.load(Ordering::Relaxed) == main_channel;
@@ -1305,7 +1349,7 @@ unsafe extern "C-unwind" fn send_row(input: *mut Div, state: *const *const u8) -
         }
         Some(buttons) => g.child(render_actions(&g, g.flex(g.div()), &buttons), row),
     };
-    add_buttons(&g, row, &wrappers)
+    finish_row(&g, row, &wrappers)
 }
 
 type Append = unsafe extern "C-unwind" fn(*mut Div, *const [usize; 3]) -> Div;
@@ -1333,7 +1377,7 @@ unsafe extern "C-unwind" fn append(parent: *mut Div, list: *const [usize; 3]) ->
         let mut hidden = g.style(g.div(), |style| style.put(style.layout.display, 3u8));
         // SAFETY: the native append moves out of `hidden`, so the initialized parent is still ours to move.
         let row = unsafe { g.child(parent.read(), original(&mut hidden, list)) };
-        return add_buttons(&g, row, &wrappers);
+        return finish_row(&g, row, &wrappers);
     };
     let collapse = cfg!(windows)
         && buttons
@@ -1351,7 +1395,7 @@ unsafe extern "C-unwind" fn append(parent: *mut Div, list: *const [usize; 3]) ->
     } else {
         row
     };
-    add_buttons(&g, row, &wrappers)
+    finish_row(&g, row, &wrappers)
 }
 
 pub fn install(image: &Image) -> String {

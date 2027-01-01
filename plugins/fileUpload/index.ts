@@ -1,5 +1,6 @@
 import { findGroupChildrenByChildId } from "@api/ContextMenu";
 import { pickFiles, pickJson } from "@api/Files";
+import { decode, encodeGif } from "@api/Images";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, MessageStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
@@ -236,13 +237,30 @@ function remoteFilename(url: string): string {
 
 let generation = 0;
 
+async function prepareFile(name: string, bytes: Uint8Array, contentType?: string | null): Promise<UploadFile> {
+    name = uploadName(name, bytes, contentType);
+    if (!settings.store.apngToGif || !name.endsWith(".apng")) return { name, bytes };
+    const session = generation;
+    try {
+        const frames = await decode(bytes);
+        if (session === generation) {
+            bytes = await encodeGif(frames);
+            name = name.slice(0, -5) + ".gif";
+        }
+    } catch {
+        if (session === generation) showToast?.("APNG to GIF conversion failed, uploading as APNG", "critical");
+    }
+    if (session !== generation) throw new Error("Upload canceled");
+    return { name, bytes };
+}
+
 async function fileFromUrl(url: string): Promise<UploadFile> {
     const session = generation;
     const response = await fetch(url);
     if (!response.ok) throw new Error("Could not download the selected attachment");
     const bytes = await response.bytes();
     if (generation !== session) throw new Error("Upload canceled");
-    return { name: uploadName(remoteFilename(url), bytes, response.headers?.get("content-type")), bytes };
+    return prepareFile(remoteFilename(url), bytes, response.headers?.get("content-type"));
 }
 
 function required(value: string, label: string) {
@@ -492,7 +510,7 @@ async function upload(source: UploadSource): Promise<string | null> {
         showToast?.(getServiceLabel(selected) + " is not available in Phoenix yet.", "critical");
         return null;
     }
-    if (typeof source !== "string") source = { ...source, name: uploadName(source.name, source.bytes) };
+    if (typeof source !== "string") source = await prepareFile(source.name, source.bytes);
     const candidates = new Set([selected]);
     if (!settings.store.disableFallbacks && (selected === "catbox" || selected === "litterbox")) {
         for (const name of (settings.store.fallbackOrder || DEFAULT_FALLBACK_ORDER).split(/[\n,]/)) {
@@ -505,6 +523,9 @@ async function upload(source: UploadSource): Promise<string | null> {
     for (const svc of candidates) {
         let out: string;
         try {
+            if (typeof source === "string" && settings.store.apngToGif && (svc === "catbox" || svc === "litterbox")) {
+                source = await fileFromUrl(source);
+            }
             const result = await tryUploadViaService(svc, source);
             if (generation !== session) return null;
             const markdown = svc === "webdav" && settings.store.webdavShareType === "markdown" && result.startsWith("[");

@@ -47,6 +47,7 @@ pub enum Corner {
     TopLeft,
     TopRight,
     BottomLeft,
+    BottomCenter,
     BottomRight,
 }
 
@@ -538,6 +539,7 @@ pub fn overlay() -> Vec<[u64; 4]> {
         Corner::TopLeft,
         Corner::TopRight,
         Corner::BottomLeft,
+        Corner::BottomCenter,
         Corner::BottomRight,
     ] {
         let top = matches!(corner, Corner::TopLeft | Corner::TopRight);
@@ -559,18 +561,22 @@ pub fn overlay() -> Vec<[u64; 4]> {
         if top {
             frames.reverse();
         }
-        let height = window_size().filter(|_| !top).map(|[_, height]| height);
+        let viewport = window_size().filter(|_| !top);
         let column = g.style(g.stack(12.0), |style| {
             style.put(style.layout.position, 1u8);
             style.px::<1>(style.layout.inset, 0.0);
-            if matches!(corner, Corner::TopLeft | Corner::BottomLeft) {
-                style.px::<1>(style.layout.inset + 24, 0.0);
-            } else {
-                style.px::<1>(style.layout.inset + 8, -CAPTIONS);
+            let width = WIDTH + 32.0;
+            match corner {
+                Corner::TopLeft | Corner::BottomLeft => style.px::<1>(style.layout.inset + 24, 0.0),
+                Corner::BottomCenter => {
+                    let left = viewport.map_or(0.0, |[w, _]| ((w - width) / 2.0).max(0.0));
+                    style.px::<1>(style.layout.inset + 24, left);
+                }
+                Corner::TopRight | Corner::BottomRight => style.px::<1>(style.layout.inset + 8, -CAPTIONS),
             }
-            style.px::<1>(style.layout.size, WIDTH + 32.0);
+            style.px::<1>(style.layout.size, width);
             style.px::<4>(style.layout.padding, 16.0);
-            if let Some(height) = height {
+            if let Some([_, height]) = viewport {
                 style.px::<1>(style.layout.size + 8, height);
                 style.put(style.layout.justify_content, 3u8);
             } else {

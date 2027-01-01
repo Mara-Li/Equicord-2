@@ -5,6 +5,8 @@ import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, MessageStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { EmojiPicker } from "@utils/emojiPicker";
+import { messageMarkdown } from "@utils/inlineMarkdown";
 import { confirmAction, openModal, showAlert } from "@utils/modal";
 import { openExternal, openUserProfile, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -399,6 +401,8 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
     const viewer = currentUserId();
     let draft = "";
     let pickingEmoji = false;
+    const picker = new EmojiPicker();
+    const visibleEmoji = new Set<string>();
     const emojis = ["😀", "😂", "🥹", "😍", "😭", "🤔", "👍", "❤️", "🔥", "🎉"];
     let busy = false;
     let closed = false;
@@ -406,12 +410,22 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
     let data: Awaited<ReturnType<typeof fetchReviews>>;
     let nextOffset = REVIEWS_PER_PAGE;
     const expanded = new Set<number>();
-    let pending: { review: Review; action: string } | undefined;
+    let pending: { review: Review; action: string } | string | undefined;
+
+    function prompt(title: string, text: string, label: string) {
+        modal?.update({
+            title, size: "sm", body: { type: "text", text },
+            footer: [
+                { label: "Cancel", variant: "secondary", action: "cancel" },
+                { label, variant: typeof pending === "string" ? "primary" : "danger", action: "confirm" },
+            ],
+        });
+    }
 
     function actions(review: Review) {
         const author = review.sender?.discordID;
         const options: string[] = [];
-        if (!viewer || !author || review.type === ReviewType.System) return options;
+        if (!viewer || !author || !review.id || review.type === ReviewType.System) return options;
         if (author !== viewer) {
             options.push("Report");
             if (viewer === targetId) options.push(data.blocked.has(author) ? "Unblock" : "Block");
@@ -428,8 +442,9 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
             const system = review.type === ReviewType.System;
             const name = sender?.username || "Anonymous";
             const own = !system && viewer && sender?.discordID === viewer;
+            const profile = !system && sender?.discordID ? `profile:${review.id}` : undefined;
             const meta: Equicord.UiNode[] = [{
-                type: "row", action: !system && sender?.discordID ? `profile:${review.id}` : undefined,
+                type: "row", action: profile,
                 children: [{ type: "text", text: name, size: 12, color: "muted" }],
             }];
             if (system) meta.push({ type: "badge", text: "SYSTEM", color: "#ffffff", bg: "brand" });
@@ -448,25 +463,20 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 type: "button", id: `${label}-${review.id}`, label, action: `${label}:${review.id}`,
                 size: "small", variant: label === "Delete" ? "danger" : "secondary",
             }));
-            if (pending?.review === review) {
-                controls.length = 0;
-                controls.push(
-                    { type: "text", text: pending.action === "Block" ? "Prevent future reviews on your profile?" : `${pending.action}?`, size: 12 },
-                    { type: "button", id: "cancel", action: "cancel", label: "Cancel", size: "small", variant: "secondary" },
-                    { type: "button", id: "confirm", action: "confirm", label: pending.action, size: "small", variant: "danger" },
-                );
-            }
             const collapsed = review.comment?.length > 200 && !expanded.has(review.id);
             const children: Equicord.UiNode[] = [
                 {
-                    type: "avatar", userId: sender?.discordID, src: sender?.profilePhoto, size: 36,
-                    name: system ? "✓" : name, fallbackColor: system ? "#146321" : undefined,
+                    type: "row", action: profile, flexShrink: 0,
+                    children: [{
+                        type: "avatar", userId: sender?.discordID, src: sender?.profilePhoto, size: 36,
+                        name: system ? "✓" : name, fallbackColor: system ? "#146321" : undefined,
+                    }],
                 },
                 {
                     type: "stack", gap: 0, flexGrow: 1, minWidth: 0,
                     children: [
                         { type: "row", gap: 4, align: "center", wrap: true, children: meta },
-                        { type: "text", text: collapsed ? review.comment.slice(0, 200) + "..." : review.comment || "", size: 13 },
+                        messageMarkdown(collapsed ? review.comment.slice(0, 200) + "..." : review.comment || "", undefined, [], 13),
                         ...(collapsed ? [{
                             type: "row" as const, action: `expand:${review.id}`,
                             children: [{ type: "text" as const, text: "Read more", color: "link", size: 13 }],
@@ -475,7 +485,7 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                     ],
                 },
             ];
-            if (!system) {
+            if (!system && review.id) {
                 children.push(
                     { type: "text", text: String(score), weight: 600, size: 14, color: score > 0 ? "positive" : score < 0 ? "danger" : "muted" },
                     {
@@ -496,13 +506,20 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
         if (!data.reviews.length) rows.push({ type: "text", text: "No reviews yet.", color: "muted" });
         const editing = footer.length > 0;
         const target = type === ReviewType.User ? "@" + displayName : displayName;
-        if (pickingEmoji) footer.push({
-            type: "row", gap: 6, wrap: true,
-            children: emojis.map(emoji => ({
-                type: "row", action: "emoji:" + emoji, padding: 4, radius: 4,
-                children: [{ type: "text", text: emoji, size: 18 }],
-            })),
-        });
+        visibleEmoji.clear();
+        if (pickingEmoji) {
+            const { items, controls } = picker.render("review-emoji", emojis);
+            footer.push(...controls, {
+                type: "row", gap: 6, wrap: true,
+                children: items.map(([, { text, label }]) => {
+                    visibleEmoji.add(text);
+                    return {
+                        type: "row", action: "emoji:" + text, padding: 4, radius: 4, tooltip: label,
+                        children: [messageMarkdown(text, undefined, [], 18)],
+                    };
+                }),
+            });
+        }
         footer.push({
             type: "row", gap: 8, align: "center",
             children: [
@@ -518,16 +535,17 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
         const body: Equicord.UiNode = {
             type: "stack", width: 552, gap: 10, flexShrink: 1,
             children: [
-                { type: "scroll", id: "rdb-reviews-scroll", height: 720, reservedHeight: (editing ? 310 : 210) + (pickingEmoji ? 48 : 0), gap: 2, children: rows },
+                { type: "scroll", id: "rdb-reviews-scroll", height: 720, reservedHeight: (editing ? 310 : 210) + (pickingEmoji ? 168 : 0), gap: 2, children: rows },
                 { type: "stack", borderTop: true, paddingY: 10, gap: 8, children: footer },
             ],
         };
-        if (modal) modal.update({ title, body });
+        if (modal) modal.update({ title, size: "lg", body, footer: [] });
         else modal = openModal({ title, size: "lg", body, onAction, onClose() { closed = true; } });
     }
 
     async function onAction(action: string, value?: string) {
         if (!running || closed || viewer !== currentUserId()) return;
+        if (pending && action !== "cancel" && action !== "confirm") return;
         if (action === "draft") {
             draft = value ?? "";
             return;
@@ -537,6 +555,12 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
         try {
             if (action === "confirm") {
                 if (!pending) return;
+                if (typeof pending === "string") {
+                    openExternal?.(pending);
+                    pending = undefined;
+                    render();
+                    return;
+                }
                 const { review, action: operation } = pending;
                 const author = review.sender?.discordID;
                 if (!author || !data.reviews.includes(review) || !actions(review).includes(operation)) return;
@@ -550,20 +574,21 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                     data.reviewCount = Math.max(0, data.reviewCount - 1);
                     if (data.hasNextPage) nextOffset--;
                 } else {
-                    const block = operation === "Block";
-                    await setBlocked(viewer, author, block);
-                    if (block) data.blocked.add(author);
-                    else data.blocked.delete(author);
-                    if (block && settings.store.hideBlockedUsers) data.reviews = data.reviews.filter(item => item.sender?.discordID !== author);
+                    await setBlocked(viewer, author, true);
+                    data.blocked.add(author);
+                    if (settings.store.hideBlockedUsers) data.reviews = data.reviews.filter(item => item.sender?.discordID !== author);
                 }
                 pending = undefined;
             } else if (action === "cancel") {
                 pending = undefined;
             } else if (action === "emojis") {
                 pickingEmoji = !pickingEmoji;
+                if (pickingEmoji) picker.navigate("category");
+            } else if (pickingEmoji && ["search", "category", "next", "previous"].includes(action)) {
+                picker.navigate(action, value);
             } else if (action.startsWith("emoji:")) {
                 const emoji = action.slice(6);
-                if (!emojis.includes(emoji)) return;
+                if (!pickingEmoji || !visibleEmoji.has(emoji)) return;
                 draft += emoji;
                 pickingEmoji = false;
             } else if (action === "more") {
@@ -591,12 +616,8 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 if (direction === "badge") {
                     const url = badgeLink(review?.sender?.badges?.[Number(index)]);
                     if (!url) return;
-                    confirmAction({
-                        title: "Open external link?",
-                        body: url,
-                        confirmText: "Open Link",
-                        onConfirm: () => openExternal?.(url),
-                    });
+                    pending = url;
+                    prompt("Open external link?", url, "Open Link");
                     return;
                 }
                 if (!review || review.type === ReviewType.System) return;
@@ -607,11 +628,26 @@ function openReviews(targetId: string, displayName: string, type: ReviewType) {
                 }
                 if (author && actions(review).includes(direction)) {
                     if (!getToken()) throw new Error("Authorize ReviewDB in the plugin settings first.");
+                    if (direction === "Unblock") {
+                        await setBlocked(viewer, author, false);
+                        data.blocked.delete(author);
+                        if (running && !closed && viewer === currentUserId()) render();
+                        return;
+                    }
                     pending = { review, action: direction };
-                    render();
+                    const name = review.sender?.username || author;
+                    const text = direction === "Block"
+                        ? `Block ${name} from leaving reviews on your profile? You can unblock them in ReviewDB settings.`
+                        : `${direction} the review by ${name}?`;
+                    prompt(direction === "Block" ? "Block user" : `${direction} review`, text, direction);
+;
                     return;
                 }
-                if (!["up", "down"].includes(direction)) return;
+                if (!review.id || !["up", "down"].includes(direction)) return;
+                if (author === viewer) {
+                    showToast?.("You cannot vote on your own review.", "danger");
+                    return;
+                }
                 const isUpvote = direction === "up";
                 const remove = review.userVote === isUpvote;
                 await reviewRequest("/reviews/" + review.id + "/vote", remove ? "DELETE" : "POST", remove ? undefined : { isUpvote });
@@ -684,13 +720,13 @@ definePlugin({
             const viewer = currentUserId();
             const data = await fetchReviews(user.id, { limit: 4 }).catch(() => undefined);
             if (!running || viewer !== currentUserId()) return null;
-            const visible = data?.reviews.filter(r => r.type !== ReviewType.System) ?? [];
+            const visible = data?.reviews.filter(r => r.id !== 0 && r.type !== ReviewType.System) ?? [];
             const node: Equicord.UiNode | null = !data || data.hasOptedOut || !visible.length ? null : {
                 type: "profile_collection",
                 label: "User Reviews",
                 action: user.id,
                 count: data.reviewCount,
-                previews: visible.slice(0, 3).map(({ sender }) => {
+                previews: visible.slice(0, 4).map(({ sender }) => {
                     const id = sender?.discordID;
                     const avatar = id && UserStore.getUser(id)?.avatar;
                     return {

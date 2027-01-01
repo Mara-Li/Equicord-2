@@ -3,7 +3,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::Delay;
 use serde_json::{Value, json};
 
-const BYTES: usize = 5 << 20;
+pub(super) const BYTES: usize = 5 << 20;
 
 fn number(value: &Value) -> Result<u32, &'static str> {
     value
@@ -39,6 +39,7 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
     let slot = Slot::acquire()?;
     let job = match (op, items) {
         ("decode", [data]) => Job::Decode(bytes(data)?),
+        ("video", [data]) => Job::Video(bytes(data)?, width, height),
         ("thumbnail", [data]) => Job::Thumbnail(bytes(data)?, width),
         ("text", [options]) => {
             size(width, 1)?;
@@ -53,8 +54,20 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
             {
                 return Err("Invalid text length, font size or padding.".into());
             }
+            let font_data = options
+                .get("fontData")
+                .filter(|value| !value.is_null())
+                .map(bytes)
+                .transpose()?;
+            if font_data
+                .as_ref()
+                .is_some_and(|data| data.is_empty() || data.len() > 4 << 20)
+            {
+                return Err("Invalid font buffer length.".into());
+            }
             Job::Text {
                 text: text.to_owned(),
+                font_data,
                 width,
                 font: match options["font"].as_str() {
                     Some("sans-serif") => 0,
