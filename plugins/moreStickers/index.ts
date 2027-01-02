@@ -434,21 +434,27 @@ definePlugin({
                     return;
                 }
                 let packId = options[0].value;
-                let stickers = packId === "recent" ? recent : (await DataStore.get<StickerPack>(packId))?.stickers ?? [];
+                let selected = packId === "recent" ? recent : (await DataStore.get<StickerPack>(packId))?.stickers ?? [];
                 if (!current()) return;
+                let stickers = selected;
+                let all: Sticker[] | undefined;
+                let query = "";
+                let revision = 0;
+                let prefix = "sticker-";
                 let page = 0;
                 let busy = false;
                 function body(): Equicord.UiNode {
                     const children: Equicord.UiNode[] = [
-                        { type: "select", id: "pack", value: packId, options, action: "pack" },
+                        { type: "input", id: "search", value: query, placeholder: "Search stickers", action: "search" },
                     ];
+                    if (!query) children.push({ type: "select", id: "pack", value: packId, options, action: "pack" });
                     const visible = stickers.slice(page * 20, page * 20 + 20);
-                    if (!visible.length) children.push({ type: "text", text: "No stickers in this pack." });
+                    if (!visible.length) children.push({ type: "text", text: query ? "No matching stickers." : "No stickers in this pack." });
                     for (let i = 0; i < visible.length; i += 5) {
                         children.push({
                             type: "row", gap: 6, wrap: true,
                             children: visible.slice(i, i + 5).map((sticker, j) => {
-                                const id = "sticker-" + (page * 20 + i + j);
+                                const id = prefix + (page * 20 + i + j);
                                 return {
                                     type: "button", id, action: id, label: String(page * 20 + i + j + 1), tooltip: sticker.title,
                                     image: sticker.image, imageSize: 64,
@@ -477,14 +483,27 @@ definePlugin({
                         if (!current() || busy) return;
                         busy = true;
                         try {
-                            if (action === "pack" && value && options.some(option => option.value === value)) {
+                            if (action === "search") {
+                                const next = value ?? "";
+                                if (next && !all) {
+                                    const packs = await DataStore.getMany<StickerPack>(stickerPackMetas.map(pack => pack.id));
+                                    all = recent.concat(packs.flatMap(pack => pack?.stickers ?? []));
+                                }
+                                query = next;
+                                const term = query.toLowerCase();
+                                stickers = term && all ? all.filter(sticker => sticker.title?.toLowerCase().includes(term)) : selected;
+                                prefix = `result-${++revision}-`;
+                                page = 0;
+                            } else if (action === "pack" && !query && value && options.some(option => option.value === value)) {
                                 packId = value;
-                                stickers = packId === "recent" ? recent : (await DataStore.get<StickerPack>(packId))?.stickers ?? [];
+                                selected = packId === "recent" ? recent : (await DataStore.get<StickerPack>(packId))?.stickers ?? [];
+                                stickers = selected;
+                                prefix = `result-${++revision}-`;
                                 page = 0;
                             } else if (action === "prev" && page) page--;
                             else if (action === "next" && (page + 1) * 20 < stickers.length) page++;
-                            else if (action.startsWith("sticker-")) {
-                                const sticker = stickers[Number(action.slice(8))];
+                            else if (action.startsWith(prefix)) {
+                                const sticker = stickers[Number(action.slice(prefix.length))];
                                 if (!sticker || !/^https:\/\/[^\s<>]+$/i.test(sticker.image))
                                     throw new Error("Invalid sticker link.");
                                 if (pointer?.shiftKey) {

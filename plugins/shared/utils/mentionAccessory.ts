@@ -3,6 +3,7 @@ import { isPluginEnabled } from "@api/PluginManager";
 import { Settings } from "@api/Settings";
 import { ChannelStore, GuildStore, UserStore } from "@api/Stores";
 import { getCachedUser } from "@api/Users";
+import { memberRoles } from "@utils/memberRoles";
 import { openUserProfile } from "@utils/native";
 
 interface Role {
@@ -19,7 +20,8 @@ function roleColor(role?: Role) {
     if (value && Number.isInteger(value) && value > 0 && value <= 0xffffff) return "#" + value.toString(16).padStart(6, "0");
 }
 
-export function defaultAvatarIndex(userId: string): number {
+export function defaultAvatarIndex(userId: string, discriminator?: string): number {
+    if (discriminator && /^\d{4}$/.test(discriminator) && discriminator !== "0000") return Number(discriminator) % 5;
     if (!/^\d+$/.test(userId)) return 0;
     try {
         return Number((BigInt(userId) >> 22n) % 6n);
@@ -28,7 +30,7 @@ export function defaultAvatarIndex(userId: string): number {
     }
 }
 
-export function avatarUrlFor(userId: string, mentionObj?: Record<string, any>, guildId?: string): { name: string; url: string } {
+export function avatarUrlFor(userId: string, mentionObj?: Record<string, any>, guildId?: string, preferCached = false): { name: string; url: string } {
     const cached = UserStore.getUser(userId);
     const nativeUser = getCachedUser(userId);
     const name = String(
@@ -48,12 +50,12 @@ export function avatarUrlFor(userId: string, mentionObj?: Record<string, any>, g
             url: `https://cdn.discordapp.com/guilds/${guildId}/users/${userId}/avatars/${guildAvatar}.${guildAvatar.startsWith("a_") ? "gif" : "png"}?size=256`,
         };
     }
-    const hash = mentionObj?.avatar
-        ? String(mentionObj.avatar)
-        : (cached?.avatar ? String(cached.avatar) : (nativeUser?.avatar ?? null));
-    const url = hash
+    const hash = preferCached && cached?.avatar !== undefined
+        ? cached.avatar
+        : mentionObj?.avatar || cached?.avatar || nativeUser?.avatar;
+    const url = typeof hash === "string" && hash
         ? `https://cdn.discordapp.com/avatars/${userId}/${hash}.${hash.startsWith("a_") ? "gif" : "png"}?size=256`
-        : `https://cdn.discordapp.com/embed/avatars/${defaultAvatarIndex(userId)}.png`;
+        : `https://cdn.discordapp.com/embed/avatars/${defaultAvatarIndex(userId, mentionObj?.discriminator ?? cached?.discriminator)}.png`;
     return { name, url };
 }
 
@@ -84,7 +86,8 @@ export function addMentionAccessory(owner: "MentionAvatars" | "RoleColorEverywhe
             const user = member ? { ...member.user, ...mention, member: { ...member, ...mention?.member } } : mention;
             let top = role ? roles.find(r => r.id === id) : undefined;
             if (!role && colors) {
-                const ids = user?.member?.roles;
+                const current = memberRoles.get(guildId + ":" + id);
+                const ids = current === undefined ? user?.member?.roles : current;
                 if (Array.isArray(ids)) {
                     for (const r of roles) {
                         if (r.id !== guildId && ids.includes(r.id) && roleColor(r) && (!top || r.position > top.position)) top = r;
@@ -96,7 +99,7 @@ export function addMentionAccessory(owner: "MentionAvatars" | "RoleColorEverywhe
             if (!avatars && !color) continue;
             const { name, url } = role
                 ? { name: top?.name || id, url: top?.icon && `https://cdn.discordapp.com/role-icons/${id}/${top.icon}.webp?size=24&quality=lossless` }
-                : avatarUrlFor(id, user, guildId);
+                : avatarUrlFor(id, user, guildId, avatars);
             const prefix = role || !hideAt ? "@" : "";
             const parts: Equicord.UiNode[] = [];
             if (avatars) {

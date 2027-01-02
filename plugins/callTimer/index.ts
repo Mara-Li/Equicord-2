@@ -3,6 +3,7 @@ import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, PermissionStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { addUserAreaButton, updateUserAreaButton } from "@api/UserArea";
 import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
+import { memberRoleEvents, memberRoles, updateMember, updateMembers } from "@utils/memberRoles";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -62,16 +63,17 @@ const buttonId = "call-timer";
 let removeButton: (() => void) | undefined;
 let tick: number | undefined;
 let lastLabel = "";
-const rendered = new Map<string, { start: number; text: string; }>();
+const rendered = new Map<string, { channel: string; start: number; text: string; }>();
 
 function duration(start: number, seconds: boolean): string {
     const elapsed = Math.max(0, Math.floor((Date.now() - start) / 1000));
     const values = [Math.floor(elapsed / 86400), Math.floor(elapsed / 3600) % 24, Math.floor(elapsed / 60) % 60, elapsed % 60];
-    const first = values[0] ? 0 : values[1] || !seconds ? 1 : 2;
     const human = settings.store.format === "human";
-    return values.slice(first, seconds ? 4 : 3).map((value, i) =>
-        String(value).padStart(2, "0") + (human ? "dhms"[first + i] : "")
-    ).join(human ? " " : ":");
+    const first = values[0] ? 0 : values[1] || !seconds ? 1 : human && !values[2] ? 3 : 2;
+    return values.slice(first, seconds ? 4 : 3).map((value, i) => {
+        if (human) return value + "dhms"[first + i];
+        return first + i === 0 ? String(value) : String(value).padStart(2, "0");
+    }).join(human ? " " : ":");
 }
 
 function visibleSession(userId: string) {
@@ -92,7 +94,7 @@ function clearButton() {
 }
 
 let readySelf: string | undefined;
-let session: { channel: string; start: number; exact: boolean } | null | undefined;
+let session: { channel: string; guild?: string; start: number; exact: boolean } | null | undefined;
 
 function connectedAt(value?: number) {
     if (!value || value < 0) return;
@@ -100,10 +102,10 @@ function connectedAt(value?: number) {
     if (time <= Date.now()) return time;
 }
 
-function updateSession(channel?: string, connected?: number) {
+function updateSession(channel?: string, connected?: number, guild?: string) {
     const time = connectedAt(connected);
     if (!channel) session = null;
-    else if (time || session?.channel !== channel) session = { channel, start: time ?? Date.now(), exact: !!time };
+    else if (time || session?.channel !== channel) session = { channel, guild, start: time ?? Date.now(), exact: !!time };
     refreshSelf();
 }
 
@@ -122,6 +124,42 @@ function refreshSelf() {
     else removeButton = addUserAreaButton(buttonId, meta);
 }
 
+const roleEvents = memberRoleEvents(refreshMemberListDecorators);
+
+function refreshGuild(data: Record<string, any>, event: string) {
+    roleEvents[event](data, event);
+    if (data.id) refreshConnection(data.id);
+}
+
+function passiveUpdate(data: Record<string, any>, event: string) {
+    if (!data.guild_id) return;
+    const snapshot = event === "PASSIVE_UPDATE_V1";
+    const voices = snapshot ? data.voice_states : data.updated_voice_states;
+    const rolesChanged = updateMembers(data.guild_id, snapshot ? data.members : data.updated_members, voices);
+    const voiceChanged = snapshot || voices?.length || data.removed_voice_states?.length;
+    if (settings.store.allCallTimers && (rolesChanged || voiceChanged)) refreshMemberListDecorators();
+    if (voiceChanged) refreshConnection(data.guild_id);
+}
+
+function refreshConnection(guildId: string) {
+    if (session && !session.guild) return;
+    const id = readySelf ?? UserStore.getCurrentUser()?.id;
+    if (!id) return;
+    if (session !== undefined && session?.guild !== guildId && VoiceStateStore.getVoiceStateForUser(id)?.guild_id !== guildId) return;
+    session = undefined;
+    refreshSelf();
+}
+
+function endChannel(channel: string) {
+    if (session?.channel === channel) updateSession();
+    else if (session === undefined) refreshSelf();
+    for (const [id, timer] of rendered) {
+        if (timer.channel !== channel) continue;
+        rendered.delete(id);
+        refreshMemberListDecorators(id);
+    }
+}
+
 function refreshTimers() {
     refreshSelf();
     for (const [id, previous] of rendered) {
@@ -129,6 +167,36 @@ function refreshTimers() {
         rendered.delete(id);
         refreshMemberListDecorators(id);
     }
+}
+
+function renderTimer({ type, user, guildId }: Equicord.DecoratorProps) {
+    if (!settings.store.allCallTimers || !user?.id) return null;
+    if (!settings.store.trackSelf && user.id === UserStore.getCurrentUser()?.id) return null;
+    const voice = visibleSession(user.id);
+    if (!voice) return null;
+    const { state, start, exact } = voice;
+    const text = duration(start, settings.store.showSeconds);
+    rendered.set(user.id, { channel: state.channel_id, start, text });
+    const tooltip = (exact ? "In voice for " : "In voice for at least ") + text;
+    if (!settings.store.showWithoutHover) return { icon: "icons/Clock.svg", tooltip };
+    if (type === "voice") guildId = state.guild_id;
+    let color: string | undefined;
+    if (settings.store.showRoleColor && guildId && state.guild_id === guildId) {
+        const guild = GuildStore.getGuild(guildId);
+        const current = memberRoles.get(guildId + ":" + user.id);
+        const ids = current === undefined
+            ? state.member?.roles ?? guild?.members?.find((m: any) => (m.user?.id ?? m.user_id) === user.id)?.roles
+            : current;
+        let position = -1;
+        for (const role of guild?.roles ?? []) {
+            if (role.id === guildId || !ids?.includes(role.id) || role.position <= position) continue;
+            const rgb = role.colors?.primary_color || role.color;
+            if (!Number.isInteger(rgb) || rgb <= 0 || rgb > 0xffffff) continue;
+            position = role.position;
+            color = "#" + rgb.toString(16).padStart(6, "0");
+        }
+    }
+    return { text, tooltip, color };
 }
 
 definePlugin({
@@ -150,9 +218,16 @@ definePlugin({
         tick = undefined;
         clearButton();
         rendered.clear();
+        memberRoles.clear();
     },
     gateway: {
+        ...roleEvents,
+        GUILD_CREATE: refreshGuild,
+        GUILD_DELETE: refreshGuild,
+        PASSIVE_UPDATE_V1: passiveUpdate,
+        PASSIVE_UPDATE_V2: passiveUpdate,
         READY({ user }) {
+            memberRoles.clear();
             readySelf = user?.id;
             session = undefined;
             rendered.clear();
@@ -165,44 +240,23 @@ definePlugin({
             if (state) updateSession(channel_id, state.connected_at);
         },
         CALL_DELETE({ channel_id }) {
-            const self = readySelf ?? UserStore.getCurrentUser()?.id;
-            const channel = session === undefined && self ? VoiceStateStore.getVoiceStateForUser(self)?.channel_id : session?.channel;
-            if (channel === channel_id) updateSession();
+            endChannel(channel_id);
         },
-        VOICE_STATE_UPDATE({ user_id, channel_id, connected_at }) {
+        CHANNEL_DELETE({ id }) {
+            endChannel(id);
+        },
+        VOICE_STATE_UPDATE({ user_id, channel_id, connected_at, guild_id, member }) {
+            if (guild_id && member) updateMember(guild_id, { user_id, ...member });
             if (user_id === (readySelf ?? UserStore.getCurrentUser()?.id)) {
                 const state = VoiceStateStore.getVoiceStateForUser(user_id);
-                updateSession(channel_id, connected_at ?? (state?.channel_id === channel_id ? state?.connected_at : undefined));
+                updateSession(channel_id, connected_at ?? (state?.channel_id === channel_id ? state?.connected_at : undefined), guild_id);
             }
             rendered.delete(user_id);
             refreshMemberListDecorators(user_id);
         },
     },
-    renderMemberListDecorator({ user, guildId }) {
-        if (!settings.store.allCallTimers || !user?.id) return null;
-        if (!settings.store.trackSelf && user.id === UserStore.getCurrentUser()?.id) return null;
-        const voice = visibleSession(user.id);
-        if (!voice) return null;
-        const { state, start, exact } = voice;
-        const text = duration(start, settings.store.showSeconds);
-        rendered.set(user.id, { start, text });
-        const tooltip = (exact ? "In voice for " : "In voice for at least ") + text;
-        if (!settings.store.showWithoutHover) return { icon: "icons/Clock.svg", tooltip };
-        let color: string | undefined;
-        if (settings.store.showRoleColor && guildId && state.guild_id === guildId) {
-            const guild = GuildStore.getGuild(guildId);
-            const ids = state.member?.roles ?? guild?.members?.find((m: any) => (m.user?.id ?? m.user_id) === user.id)?.roles;
-            let position = -1;
-            for (const role of guild?.roles ?? []) {
-                if (role.id === guildId || !ids?.includes(role.id) || role.position <= position) continue;
-                const rgb = role.colors?.primary_color || role.color;
-                if (!Number.isInteger(rgb) || rgb <= 0 || rgb > 0xffffff) continue;
-                position = role.position;
-                color = "#" + rgb.toString(16).padStart(6, "0");
-            }
-        }
-        return { text, tooltip, color };
-    },
+    renderMemberListDecorator: renderTimer,
+    renderVoiceUserDecorator: renderTimer,
     renderProfileSection: {
         render({ userId }) {
             if (!settings.store.showInHoverCard) return null;

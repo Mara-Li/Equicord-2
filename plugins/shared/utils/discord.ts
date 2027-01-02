@@ -1,6 +1,12 @@
 import { RestAPI } from "@api/RestAPI";
 import { openModal } from "@utils/modal";
 
+export function uniqueUsername(user?: { username?: string; discriminator?: string }): string | undefined {
+    if (!user?.username) return;
+    const { username, discriminator } = user;
+    return discriminator && discriminator !== "0" ? `${username}#${discriminator}` : username;
+}
+
 export async function openInviteModal(code: string): Promise<boolean> {
     if (!/^[a-zA-Z0-9_-]+$/.test(code)) throw new Error("Invalid invite code.");
     const url = `/invites/${code}`;

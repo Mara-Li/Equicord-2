@@ -1,10 +1,11 @@
 import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccessories";
 import { EquicordDevs } from "@utils/constants";
+import { CODE_OR_SPOILER } from "@utils/inlineMarkdown";
 import { confirmAction } from "@utils/modal";
 import { openExternal } from "@utils/native";
 import definePlugin from "@utils/types";
 
-const MAGNET_RE = /magnet:\?[^\s<>"\x00-\x1f]+/gi;
+const MAGNET_RE = /\[[^\[\]\n]*\]\(<?https?:\/\/[^\s<>]+>?(?: +"[^"\n]*")?\)|https?:\/\/[^\s<>]+|magnet:\?[^\s<>"\x00-\x1f]+/gi;
 let generation = 0;
 
 function validMagnet(link: string) {
@@ -26,7 +27,8 @@ definePlugin({
         const token = ++generation;
         addMessageAccessory("RichMagnetLinks", ({ message }) => {
             if (typeof message.content !== "string") return null;
-            const links: string[] = (message.content.match(MAGNET_RE) ?? []).filter(validMagnet);
+            const content = message.content.replace(CODE_OR_SPOILER, " ");
+            const links: string[] = (content.match(MAGNET_RE) ?? []).filter(validMagnet);
             if (!links.length) return null;
             return {
                 type: "row", gap: 4, wrap: true,

@@ -1,6 +1,7 @@
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { memberRoleEvents, memberRoles, updateMember, updateMessageMembers } from "@utils/memberRoles";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -36,10 +37,9 @@ const settings = definePluginSettings({
     },
 });
 
+const roleEvents = memberRoleEvents();
 const MAX_CACHE = 2000;
-const MAX_MEMBERS = 5000;
 const msgAuthors = new Map<string, { authorId: string; guildId?: string }>();
-const memberRoles = new Map<string, string[]>();
 
 function parseIdList(raw: unknown): Set<string> {
     if (typeof raw !== "string" || !raw) return new Set();
@@ -63,34 +63,19 @@ function recordMessage(msg: Record<string, any>): void {
     const guildId = msg?.guild_id ?? previous?.guildId;
     const userId = msg?.author?.id ?? previous?.authorId;
     cacheMessage(msg?.id, userId, guildId);
-    if (typeof guildId === "string" && typeof userId === "string") {
-        recordMember(guildId, userId, msg?.member?.roles);
-    }
+    updateMessageMembers(guildId, userId, msg.member, msg.mentions);
     const ref = msg?.referenced_message;
     if (!ref) return;
     const refGuild = ref.guild_id ?? guildId;
     const refAuthor = ref.author?.id;
     cacheMessage(ref.id, refAuthor, refGuild);
     if (refGuild && refAuthor && !memberRoles.has(`${refGuild}:${refAuthor}`))
-        recordMember(refGuild, refAuthor, ref.member?.roles);
-}
-
-function recordMember(guildId: string, userId: string, roles: unknown): void {
-    if (!Array.isArray(roles)) return;
-    const key = `${guildId}:${userId}`;
-    if (!memberRoles.has(key) && memberRoles.size >= MAX_MEMBERS) {
-        const first = memberRoles.keys().next().value;
-        if (first !== undefined) memberRoles.delete(first);
-    }
-    memberRoles.set(key, roles.map(String));
+        updateMember(refGuild, { user_id: refAuthor, roles: ref.member?.roles });
 }
 
 function recordGuildMembers(guildId: unknown, members: unknown): void {
     if (typeof guildId !== "string" || !Array.isArray(members)) return;
-    for (const m of members) {
-        const uid = m?.user?.id ?? m?.user_id;
-        if (typeof uid === "string") recordMember(guildId, uid, m?.roles);
-    }
+    for (const member of members) updateMember(guildId, member);
 }
 
 function shouldMention(authorId: string, guildId?: string, cachedRoles?: unknown): boolean {
@@ -99,7 +84,8 @@ function shouldMention(authorId: string, guildId?: string, cachedRoles?: unknown
     if (guildId && !isListed) {
         const roleSet = parseIdList(settings.store.roleList);
         if (roleSet.size > 0) {
-            const roles = memberRoles.get(`${guildId}:${authorId}`) ?? cachedRoles;
+            const current = memberRoles.get(`${guildId}:${authorId}`);
+            const roles = current === undefined ? cachedRoles : current;
             if (Array.isArray(roles) && roles.some(role => roleSet.has(role))) {
                 isListed = true;
             }
@@ -128,60 +114,13 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { guilds?: { id?: string; members?: unknown }[]; merged_members?: unknown[] }) {
+        ...roleEvents,
+        READY(data, event) {
             msgAuthors.clear();
-            memberRoles.clear();
-            if (Array.isArray(data?.guilds)) {
-                for (const [index, g] of data.guilds.entries()) {
-                    recordGuildMembers(g?.id, g?.members);
-                    recordGuildMembers(g?.id, data.merged_members?.[index]);
-                }
-            }
+            roleEvents.READY(data, event);
         },
         GUILD_CREATE(g: { id?: string; members?: unknown }) {
             recordGuildMembers(g?.id, g?.members);
-        },
-        GUILD_MEMBERS_CHUNK(chunk: { guild_id?: string; members?: unknown }) {
-            recordGuildMembers(chunk?.guild_id, chunk?.members);
-        },
-        GUILD_ROLE_DELETE({ guild_id, role_id }: { guild_id: string; role_id: string }) {
-            if (!guild_id || !role_id) return;
-            for (const [key, roles] of memberRoles) {
-                if (key.startsWith(guild_id + ":") && roles.includes(role_id))
-                    memberRoles.set(key, roles.filter(id => id !== role_id));
-            }
-        },
-        GUILD_MEMBER_LIST_UPDATE(update: { guild_id?: string; ops?: any[] }) {
-            if (typeof update?.guild_id !== "string" || !Array.isArray(update?.ops)) return;
-            const guildId = update.guild_id;
-            for (const op of update.ops) {
-                if (!op || typeof op !== "object") continue;
-                if (Array.isArray(op.items)) {
-                    for (const entry of op.items) {
-                        const m = entry?.member;
-                        const uid = m?.user?.id ?? m?.user_id;
-                        if (typeof uid === "string") recordMember(guildId, uid, m?.roles);
-                    }
-                }
-                const m = op.item?.member;
-                const uid = m?.user?.id ?? m?.user_id;
-                if (typeof uid === "string") recordMember(guildId, uid, m?.roles);
-            }
-        },
-        GUILD_MEMBER_ADD(m: { guild_id?: string; user?: { id?: string }; roles?: unknown }) {
-            if (typeof m?.guild_id === "string" && typeof m?.user?.id === "string") {
-                recordMember(m.guild_id, m.user.id, m.roles);
-            }
-        },
-        GUILD_MEMBER_UPDATE(m: { guild_id?: string; user?: { id?: string }; roles?: unknown }) {
-            if (typeof m?.guild_id === "string" && typeof m?.user?.id === "string") {
-                recordMember(m.guild_id, m.user.id, m.roles);
-            }
-        },
-        GUILD_MEMBER_REMOVE(m: { guild_id?: string; user?: { id?: string } }) {
-            if (typeof m?.guild_id === "string" && typeof m?.user?.id === "string") {
-                recordMember(m.guild_id, m.user.id, []);
-            }
         },
         MESSAGE_CREATE: recordMessage,
         MESSAGE_UPDATE: recordMessage,

@@ -33,6 +33,25 @@ function notifyToast(text: string, kind: "info" | "success" | "danger" = "succes
     showToast?.(text, kind);
 }
 
+function addEmoji(item: SavedEmoji) {
+    if (allowedList.some(emoji => emoji.name === item.name)) {
+        notifyToast(`"${item.name}" is already in the list`, "danger");
+        return;
+    }
+    saveWhitelist([...allowedList, item]);
+    notifyToast(`Added "${item.name}" to the list`);
+}
+
+function removeEmoji(name: string) {
+    const next = allowedList.filter(emoji => emoji.name !== name);
+    if (next.length === allowedList.length) {
+        notifyToast(`"${name}" is not in the list`, "danger");
+        return;
+    }
+    saveWhitelist(next);
+    notifyToast(`Removed "${name}" from the list`);
+}
+
 function guildEmojis(guildId: string): SavedEmoji[] {
     const emojis: Array<{ id?: string; name?: string; animated?: boolean; }> = GuildStore.getGuild(guildId)?.emojis ?? [];
     return emojis.filter(emoji => emoji.id && emoji.name).map(emoji => ({
@@ -145,13 +164,7 @@ const settings = definePluginSettings({
             if (action === "draft") {
                 draftEmoji = (value ?? "").trim();
             } else if (action === "add" && draftEmoji) {
-                const item = parseDraft(draftEmoji);
-                if (allowedList.some(emoji => emoji.name === item.name)) {
-                    notifyToast(`"${item.name}" is already in the list`, "danger");
-                } else {
-                    saveWhitelist([...allowedList, item]);
-                    notifyToast(`Added "${item.name}" to the list`, "success");
-                }
+                addEmoji(parseDraft(draftEmoji));
                 draftEmoji = "";
             } else if (action.startsWith("toggle:")) {
                 const key = action.slice(7);
@@ -161,9 +174,7 @@ const settings = definePluginSettings({
                 collapsed.delete(key);
                 saveWhitelist(allowedList.filter(item => (item.guildId || "default") !== key));
             } else if (action.startsWith("remove:")) {
-                const target = action.slice("remove:".length);
-                saveWhitelist(allowedList.filter(e => e.name !== target));
-                notifyToast(`Removed "${target}" from the list`, "success");
+                removeEmoji(action.slice("remove:".length));
             }
         },
     },
@@ -289,13 +300,8 @@ definePlugin({
                 id: "white-list-emoji",
                 label: listed ? "Remove from Whitelist" : "Add to Whitelist",
                 onClick() {
-                    if (listed) {
-                        saveWhitelist(allowedList.filter(emoji => emoji.name !== item.name));
-                        notifyToast(`Removed "${item.name}" from the list`);
-                    } else {
-                        saveWhitelist([...allowedList, item]);
-                        notifyToast(`Added "${item.name}" to the list`);
-                    }
+                    if (listed) removeEmoji(item.name);
+                    else addEmoji(item);
                 },
             }]);
         },

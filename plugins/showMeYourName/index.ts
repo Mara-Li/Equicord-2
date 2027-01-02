@@ -224,6 +224,17 @@ function rewriteMemberPrimaryName(member: Record<string, any> | undefined, inGui
     return false;
 }
 
+function rewritePassiveNames(data: Record<string, any>, members: unknown, voices: unknown) {
+    let changed = false;
+    if (settings.store.memberList && Array.isArray(members)) {
+        for (const member of members) if (rewriteMemberPrimaryName(member, true)) changed = true;
+    }
+    if (settings.store.voiceChannels && Array.isArray(voices)) {
+        for (const voice of voices) if (rewriteMemberPrimaryName(voice?.member, true)) changed = true;
+    }
+    if (changed) return data;
+}
+
 const renderedNames = new Map<string, { original: string | null; displayed: string; }>();
 
 function rewriteName(key: string, author: Record<string, any>, member: Record<string, any> | undefined, inGuild: boolean, webhook: boolean) {
@@ -411,6 +422,12 @@ definePlugin({
                 }
             }
             if (changed) return data;
+        },
+        PASSIVE_UPDATE_V1(data) {
+            return rewritePassiveNames(data, data.members, data.voice_states);
+        },
+        PASSIVE_UPDATE_V2(data) {
+            return rewritePassiveNames(data, data.updated_members, data.updated_voice_states);
         },
         VOICE_STATE_UPDATE(vs: Record<string, any>) {
             if (settings.store.voiceChannels && rewriteMemberPrimaryName(vs?.member, Boolean(vs?.guild_id))) return vs;

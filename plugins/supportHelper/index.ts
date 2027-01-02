@@ -8,11 +8,9 @@ import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import { log } from "@utils/Logger";
 import { showAlert } from "@utils/modal";
 import { getDebugInfo, showToast } from "@utils/native";
+import { GUILD_ID, HELPER_ROLE_ID, SUPPORT_CHANNEL_ID, supportEvents, supportMember, supportRoles } from "@utils/supportRoles";
 import definePlugin from "@utils/types";
 
-const GUILD_ID = "1173279886065029291";
-const SUPPORT_CHANNEL_ID = "1297590739911573585";
-const HELPER_ROLE = "1509542478905213088";
 const ShowCurrentGame = getUserSettingLazy<boolean>("status", "showCurrentGame")!;
 const ShowEmbeds = getUserSettingLazy<boolean>("textAndImages", "renderEmbeds")!;
 const PLATFORM_NAMES: Record<string, string> = { windows: "Windows", linux: "Linux", macos: "MacOS" };
@@ -30,10 +28,13 @@ function isSupportRequest(message: Record<string, any> | undefined) {
     if (!message.content?.includes("/equicord-debug") && !message.content?.includes("/equicord-plugins")) return false;
     const channel = ChannelStore.getChannel(SUPPORT_CHANNEL_ID);
     if (channel?.guild_id !== GUILD_ID || !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return false;
+    const current = supportMember(message.author.id);
+    current.rendered = true;
+    if (current.helper !== undefined) return current.helper;
     const member = GuildStore.getGuild(GUILD_ID)?.members?.find(
         (m: { user?: { id: string }; user_id?: string }) => (m.user?.id ?? m.user_id) === message.author.id,
     );
-    return (member?.roles ?? message.member?.roles)?.includes(HELPER_ROLE) === true;
+    return (member?.roles ?? message.member?.roles)?.includes(HELPER_ROLE_ID) === true;
 }
 
 function generateDebugInfoMessage() {
@@ -197,7 +198,15 @@ definePlugin({
     },
 
     stop() {
+        supportRoles.clear();
         removeMessageAccessory("SupportHelper");
+    },
+
+    gateway: {
+        ...supportEvents,
+        READY() {
+            supportRoles.clear();
+        },
     },
 
     commands: [

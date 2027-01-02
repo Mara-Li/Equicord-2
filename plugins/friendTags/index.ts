@@ -16,8 +16,14 @@ let started = false;
 let generation = 0;
 let search = "";
 let picker: Equicord.CustomModalHandle | undefined;
+let pickerQuery = "";
+
+function refreshPicker() {
+    picker?.update({ body: results(pickerQuery) });
+}
 
 function saveTags(): void {
+    refreshPicker();
     void DataStore.set(STORE_KEY, JSON.stringify(Object.entries(tagsMap).map(([tagName, userIds]) => ({ tagName, userIds }))));
 }
 
@@ -73,6 +79,7 @@ async function openResult(query: string, action: string) {
         })).body?.id;
         if (!started || request !== generation || session !== picker) return;
         if (!channel) throw new Error();
+        picker = undefined;
         session?.close();
         openChannel?.(channel);
     } catch {
@@ -274,20 +281,29 @@ definePlugin({
     toolboxActions: {
         "Find Friends by Tag"() {
             if (picker) return;
-            let query = "";
+            pickerQuery = "";
             picker = openModal({
                 title: "Find Friends by Tag",
-                body: results(query),
+                body: results(pickerQuery),
                 onAction(action, value) {
-                    if (action !== "find") return void openResult(query, action);
+                    if (action !== "find") return void openResult(pickerQuery, action);
                     generation++;
-                    query = value ?? "";
-                    picker?.update({ body: results(query) });
+                    pickerQuery = value ?? "";
+                    refreshPicker();
                 },
                 onClose() { picker = undefined; },
             });
             if (!picker.native) picker = undefined;
         },
+    },
+    gateway: {
+        READY_SUPPLEMENTAL: refreshPicker,
+        RELATIONSHIP_ADD: refreshPicker,
+        RELATIONSHIP_UPDATE: refreshPicker,
+        RELATIONSHIP_REMOVE: refreshPicker,
+        CHANNEL_CREATE: refreshPicker,
+        CHANNEL_UPDATE: refreshPicker,
+        CHANNEL_DELETE: refreshPicker,
     },
     contextMenus: {
         "user-context": (children, { userId }) => {

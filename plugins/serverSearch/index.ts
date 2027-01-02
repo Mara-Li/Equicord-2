@@ -1,5 +1,5 @@
 import { addServerListElement } from "@api/ServerList";
-import { ChannelStore, GuildStore, PermissionStore, UserStore } from "@api/Stores";
+import { ChannelStore, GuildStore, PermissionStore, RelationshipStore, UserStore } from "@api/Stores";
 import { EquicordDevs, PermissionsBits } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import { openChannel, showToast } from "@utils/native";
@@ -13,6 +13,7 @@ interface Destination {
     guildId?: string;
     server: string;
     channel: string;
+    aliases?: string[];
     position: number;
 }
 
@@ -22,13 +23,21 @@ function openSearch() {
     const channels: Destination[] = [];
     for (const channel of ChannelStore.getChannels()) {
         if (channel.type === 1 || channel.type === 3) {
-            const users = channel.recipients ?? channel.recipient_ids ?? [];
-            const names = users.map((recipient: any) => {
-                const user = typeof recipient === "string" ? UserStore.getUser(recipient) : recipient;
-                return user?.global_name || user?.username;
-            }).filter(Boolean);
+            const users = channel.recipients?.length ? channel.recipients : channel.recipient_ids ?? [];
+            const aliases: string[] = [];
+            const names: string[] = [];
+            for (const recipient of users) {
+                const id = typeof recipient === "string" ? recipient : recipient?.id;
+                const user = (id && UserStore.getUser(id)) || recipient;
+                const nickname = id && RelationshipStore.getRelationship(id)?.nickname;
+                const name = nickname || user?.global_name || user?.username;
+                if (name) names.push(name);
+                for (const alias of [nickname, user?.global_name, user?.username]) {
+                    if (alias) aliases.push(alias.toLowerCase());
+                }
+            }
             const label = channel.name || names.join(", ");
-            if (label) channels.push({ id: channel.id, server: "", channel: label, position: 0 });
+            if (label) channels.push({ id: channel.id, server: "", channel: label, aliases, position: 0 });
             continue;
         }
         const server = names.get(channel.guild_id);
@@ -50,7 +59,9 @@ function openSearch() {
         visible = [];
         for (const item of channels) {
             if (!item.guildId) {
-                if (!search.startsWith("@") || !item.channel.toLowerCase().includes(search.slice(1))) continue;
+                if (!search.startsWith("@")) continue;
+                const term = search.slice(1);
+                if (!item.channel.toLowerCase().includes(term) && !item.aliases?.some(name => name.includes(term))) continue;
             } else if (search.startsWith("@")) continue;
             else if (!search.startsWith("#") && item.server.toLowerCase().includes(search)) {
                 if (seen.has(item.guildId)) continue;
@@ -89,8 +100,12 @@ function openSearch() {
             const available = target.guildId
                 ? channel?.guild_id === target.guildId && PermissionStore.can(PermissionsBits.VIEW_CHANNEL, channel)
                 : channel?.type === 1 || channel?.type === 3;
-            if (available && openChannel?.(target.id, target.guildId)) modal.close();
-            else showToast?.("Channel unavailable", "warning");
+            if (!available || !openChannel?.(target.id, target.guildId)) {
+                showToast?.("Channel unavailable", "warning");
+                return;
+            }
+            picker = undefined;
+            modal.close();
         },
         onClose() {
             if (picker === modal) picker = undefined;

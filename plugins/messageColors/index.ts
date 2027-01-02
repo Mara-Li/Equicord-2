@@ -1,3 +1,4 @@
+import { refreshMessageAccessories } from "@api/MessageAccessories";
 import { definePluginSettings } from "@api/Settings";
 import { EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
@@ -16,6 +17,7 @@ const BlockDisplayType = {
 
 const settings = definePluginSettings({
     renderType: {
+        onChange: () => refreshMessageAccessories(),
         type: OptionType.SELECT,
         description: "How to render colors",
         default: RenderType.FOREGROUND,
@@ -26,11 +28,13 @@ const settings = definePluginSettings({
         ],
     },
     enableShortHexCodes: {
+        onChange: () => refreshMessageAccessories(),
         type: OptionType.BOOLEAN,
         description: "Enable 3 char hex-code like #39f",
         default: true,
     },
     blockView: {
+        onChange: () => refreshMessageAccessories(),
         type: OptionType.SELECT,
         description: "Where to display colored block",
         default: BlockDisplayType.RIGHT,
@@ -51,12 +55,18 @@ function parseColor(token: string) {
         const hex = token.length === 4 ? token.slice(1).replace(/./g, digit => digit + digit) : token.slice(1);
         return [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16));
     }
-    const parts = token.slice(token.indexOf("(") + 1, -1).trim().split(/\s*[,/]\s*|\s+/);
-    if (/^hsla?/i.test(token)) parts[0] = parts[0].replace(/°$/, "");
+    const body = token.slice(token.indexOf("(") + 1, -1).trim();
+    const [channelsText, alpha, extra] = body.split("/");
+    const rgb = token[0].toLowerCase() === "r";
+    const normalized = rgb ? channelsText : channelsText.replace(/^(\d+)\s*°(?=\s|,)/, "$1");
+    const parts = normalized.trim().split(/\s*,\s*|\s+/);
+    if (alpha !== undefined) {
+        if (parts.length !== 3 || extra !== undefined) return;
+        parts.push(alpha.trim());
+    }
     if (parts.length !== (/^rgba/i.test(token) ? 4 : 3)) return;
     if (parts.slice(0, 3).some(p => !/^\d+%?$/.test(p))) return;
     const values = parts.map(parseFloat);
-    const rgb = token[0].toLowerCase() === "r";
     let channels: number[];
     if (rgb) {
         if (parts.slice(0, 3).some(p => p.endsWith("%"))) return;
@@ -75,11 +85,11 @@ function parseColor(token: string) {
         if (!/^[+-]?(?:\d*\.)?\d+$/.test(parts[3])) return;
         channels.push(Math.min(1, Math.max(0, values[3])) * 255);
     }
-    return channels.map(Math.round);
+    return channels;
 }
 
 function preview(text: string, channels: number[]): Equicord.UiNode {
-    const color = "#" + channels.map(n => n.toString(16).padStart(2, "0")).join("");
+    const color = "#" + channels.map(n => Math.round(n).toString(16).padStart(2, "0")).join("");
     const { renderType, blockView } = settings.store;
     if (renderType === RenderType.FOREGROUND) return { type: "text", text, color };
     if (renderType === RenderType.BACKGROUND) {

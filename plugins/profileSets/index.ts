@@ -7,6 +7,7 @@ import { registerStyle } from "@api/Styles";
 import { getUserSettingLazy } from "@api/UserSettings";
 import { EquicordDevs } from "@utils/constants";
 import { copyToClipboard } from "@utils/clipboard";
+import { defaultAvatarIndex } from "@utils/mentionAccessory";
 import { showToast } from "@utils/native";
 import { openModal } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
@@ -224,7 +225,11 @@ function openPresets() {
         name = getPresets()[index]?.name ?? "";
         confirming = false;
     }
-    function body(): Equicord.UiNode {
+    const gifPrefix = "data:image/gif;base64,";
+    const maxGifLength = gifPrefix.length + 4 * Math.ceil(4 * 1024 * 1024 / 3);
+    let gifData: string | undefined;
+    let gifPath: string | null = null;
+    function body(handle?: Equicord.CustomModalHandle): Equicord.UiNode {
         const list = getPresets();
         const preset = list[index];
         const button = (action: string, label: string, disabled = false): Equicord.UiNode => ({
@@ -237,10 +242,29 @@ function openPresets() {
             { type: "text", text: "Save cached profile details locally. Copy individual fields to your profile editor.", color: "muted" },
         ];
         if (preset) {
+            const text: Equicord.UiNode = { type: "text", text: [preset.globalName, preset.pronouns, preset.bio].filter(Boolean).join("\n") || "No text fields" };
+            const src = preset.avatarDataUrl;
+            const size = settings.store.avatarSize;
+            let preview = typeof src === "string" && (
+                (src.startsWith("data:image/png;base64,") && src.length <= 512 * 1024 + 22)
+                || (src.startsWith("data:image/webp;base64,") && src.length <= 2 * 1024 * 1024 + 23)
+            ) ? src : null;
+            if (!src) preview = `https://cdn.discordapp.com/embed/avatars/${defaultAvatarIndex(id)}.png`;
+            if (handle && typeof src === "string" && src.startsWith(gifPrefix) && src.length <= maxGifLength) {
+                if (gifData !== src) {
+                    gifData = src;
+                    try {
+                        gifPath = handle.previewGif(Uint8Array.fromBase64(src.slice(gifPrefix.length)));
+                    } catch {
+                        gifPath = null;
+                    }
+                }
+                preview = gifPath;
+            }
             children.push(
                 { type: "select", id: "presets-" + activeSection, action: "select", value: String(index),
                     options: list.map((p, i) => ({ value: String(i), label: p.name })) },
-                { type: "text", text: [preset.globalName, preset.pronouns, preset.bio].filter(Boolean).join("\n") || "No text fields" },
+                preview ? row({ type: "image", src: preview, size, radius: size / 2 }, text) : text,
                 row(button("bio", "Copy bio", !preset.bio), button("pronouns", "Copy pronouns", !preset.pronouns), button("globalName", "Copy name", !preset.globalName)),
                 row(button("up", "Move up", !index), button("down", "Move down", index === list.length - 1), button("rename", "Rename"), button("delete", confirming ? "Confirm delete" : "Delete")),
             );
@@ -376,7 +400,7 @@ function openPresets() {
                 if (current()) showToast?.("Could not read or save profile sets.", "critical");
             } finally {
                 busy = false;
-                if (current()) modal.update({ body: body() });
+                if (current()) modal.update({ body: body(modal) });
             }
         },
         onClose() {
@@ -384,6 +408,8 @@ function openPresets() {
         },
     });
     panel = modal;
+    const avatar = getPresets()[index]?.avatarDataUrl;
+    if (typeof avatar === "string" && avatar.startsWith(gifPrefix)) modal.update({ body: body(modal) });
 }
 
 function syncProfileSection(): void {

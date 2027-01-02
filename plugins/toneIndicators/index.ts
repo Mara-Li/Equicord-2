@@ -1,6 +1,7 @@
 import { refreshMessageAccessories } from "@api/MessageAccessories";
 import { definePluginSettings } from "@api/Settings";
 import { EquicordDevs } from "@utils/constants";
+import { CODE_OR_SPOILER } from "@utils/inlineMarkdown";
 import definePlugin, { OptionType } from "@utils/types";
 
 const BUILTIN_INDICATORS: Record<string, string> = {
@@ -117,7 +118,12 @@ definePlugin({
         const content = message.content;
         const prefix = settings.store.prefix || "/";
         if (typeof content !== "string" || !content.includes(prefix)) return null;
-        const text = content.replace(/\|\|[\s\S]*?(?:\|\||$)|`{3}[\s\S]*?(?:`{3}|$)|`[^`\n]*`/g, " ");
+        let text = content.replace(CODE_OR_SPOILER, " ");
+        for (let depth = 0; depth < 4; depth++) {
+            const plain = text.replace(/(^|\s)(\*{1,3}|_{1,2}|~~)(\S[^\r\n]*?)(?<!\s)\2(?=\s|$|[.!?,;:])/g, "$1$3");
+            if (plain === text) break;
+            text = plain;
+        }
         const custom = getCustomIndicators();
         const seen = new Set<string>();
         const children: Equicord.UiNode[] = [];

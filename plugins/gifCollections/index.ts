@@ -5,9 +5,10 @@ import { pickJson, saveJson } from "@api/Files";
 import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, FrecencyStore, MessageStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
+import { ChannelStore, FrecencyStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, PermissionsBits } from "@utils/constants";
+import { imageTarget } from "@utils/imageActions";
 import { confirmAction, openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -177,55 +178,58 @@ function isCdnUrlExpired(url: string): boolean {
     }
 }
 
-async function refreshExpiredUrls(): Promise<number> {
+const refreshing = new WeakMap<GifCollection, Promise<void>>();
+
+async function refreshExpiredUrls(col: GifCollection): Promise<void> {
+    const pending = refreshing.get(col);
+    if (pending) return pending;
     const expired = new Set<string>();
-    for (const col of collections) {
-        for (const gif of col.gifs) {
-            if (isCdnUrlExpired(gif.src)) expired.add(gif.src);
-            if (isCdnUrlExpired(gif.url)) expired.add(gif.url);
-            if (gif.thumbnail && isCdnUrlExpired(gif.thumbnail)) expired.add(gif.thumbnail);
-        }
+    for (const gif of col.gifs) {
+        if (isCdnUrlExpired(gif.src)) expired.add(gif.src);
+        if (isCdnUrlExpired(gif.url)) expired.add(gif.url);
+        if (gif.thumbnail && isCdnUrlExpired(gif.thumbnail)) expired.add(gif.thumbnail);
     }
     const urls = [...expired];
-    if (!urls.length) return 0;
+    if (!urls.length) return;
 
-    const refreshedMap: Record<string, string> = {};
-    for (let i = 0; i < urls.length; i += 50) {
-        const res = await RestAPI.post<{ refreshed_urls?: Array<{ original: string; refreshed: string }> }>({
-            url: "/attachments/refresh-urls",
-            body: { attachment_urls: urls.slice(i, i + 50) },
-        }).catch(() => undefined);
-        if (res?.ok && Array.isArray(res.body?.refreshed_urls)) {
+    const token = generation;
+    const refresh = (async () => {
+        const refreshedMap = new Map<string, string>();
+        for (let i = 0; i < urls.length; i += 50) {
+            if (token !== generation || !collections.includes(col)) return;
+            const res = await RestAPI.post<{ refreshed_urls?: Array<{ original: string; refreshed: string }> }>({
+                url: "/attachments/refresh-urls",
+                body: { attachment_urls: urls.slice(i, i + 50) },
+            }).catch(() => undefined);
+            if (!res?.ok || !Array.isArray(res.body?.refreshed_urls)) continue;
             for (const entry of res.body.refreshed_urls) {
-                refreshedMap[entry.original] = entry.refreshed;
+                if (expired.has(entry?.original) && validLink(entry.refreshed)) refreshedMap.set(entry.original, entry.refreshed);
             }
         }
-    }
-
-    let updated = 0;
-    for (const col of collections) {
-        let colDirty = false;
+        if (token !== generation || !collections.includes(col) || !refreshedMap.size) return;
+        let updated = false;
         for (const gif of col.gifs) {
-            const newSrc = refreshedMap[gif.src] ?? gif.src;
-            const newUrl = refreshedMap[gif.url] ?? gif.url;
-            const thumbnail = gif.thumbnail && (refreshedMap[gif.thumbnail] ?? gif.thumbnail);
-            if (newSrc !== gif.src || newUrl !== gif.url || thumbnail !== gif.thumbnail) {
-                gif.src = newSrc;
-                gif.url = newUrl;
-                gif.thumbnail = thumbnail;
-                updated++;
-                colDirty = true;
+            for (const key of ["src", "url", "thumbnail"] as const) {
+                const url = gif[key];
+                const next = url && refreshedMap.get(url);
+                if (!next || next === url) continue;
+                gif[key] = next;
+                updated = true;
             }
         }
-        if (colDirty) {
-            const latest = col.gifs[col.gifs.length - 1]?.src ?? settings.store.defaultEmptyCollectionImage;
-            col.src = latest;
-            col.format = getFormat(latest);
-            col.lastUpdated = Date.now();
+        if (updated) {
+            touch(col);
+            saveCollections();
         }
-    }
-    if (updated > 0) saveCollections();
-    return updated;
+    })().finally(() => refreshing.delete(col));
+    refreshing.set(col, refresh);
+    return refresh;
+}
+
+function isMediaAttachment(file: Record<string, any>, attachmentId?: string): boolean {
+    if (!file || (attachmentId && String(file.id) !== attachmentId)) return false;
+    if (file.content_type && file.content_type !== "application/octet-stream") return /^(image|video)\//i.test(file.content_type);
+    return /\.(gif|webp|png|jpe?g|avif|mp4|webm)$/i.test(file.filename || (file.url || file.proxy_url || "").split(/[?#]/, 1)[0]);
 }
 
 async function extractGifFromEvent(event: Equicord.UiClickEvent, attachmentId?: string): Promise<GifEntry | null> {
@@ -245,7 +249,7 @@ async function extractGifFromEvent(event: Equicord.UiClickEvent, attachmentId?: 
                     addedAt: Date.now(),
                 };
             }
-            if (e?.video?.proxy_url || e?.video?.url) {
+            if (e?.video?.proxy_url || (e?.video?.url && !e.thumbnail?.proxy_url)) {
                 const provider = String(e?.provider?.name || "").toLowerCase();
                 const url = (provider === "tenor" || provider === "klipy") && e.url ? e.url : (e.video.url || e.video.proxy_url);
                 if (isAudioUrl(url)) continue;
@@ -275,10 +279,8 @@ async function extractGifFromEvent(event: Equicord.UiClickEvent, attachmentId?: 
     }
     if (Array.isArray(msg?.attachments)) {
         for (const a of msg.attachments) {
-            if (attachmentId && String(a?.id) !== attachmentId) continue;
-            const ct = String(a?.content_type || "");
-            const url = a?.url || a?.proxy_url;
-            if (ct.startsWith("audio/") || (typeof url === "string" && isAudioUrl(url))) continue;
+            if (!isMediaAttachment(a, attachmentId)) continue;
+            const url = a.url || a.proxy_url;
             if (typeof url === "string" && url) {
                 return {
                     id: makeId(settings.store.itemPrefix || "gc-item:"),
@@ -363,7 +365,8 @@ function openCollections() {
         if (offset + 12 < count) footer.push({ label: "Next", action: "next" });
         if (selected && !moving) {
             footer.push({ label: "Rename", action: "rename" }, { label: "Delete", action: "delete", variant: "danger" });
-            items = selected.gifs.slice(offset, offset + 12);
+            const end = selected.gifs.length - offset;
+            items = selected.gifs.slice(Math.max(0, end - 12), end).reverse();
             for (const [i, gif] of items.entries()) {
                 children.push({
                     type: "row", align: "center", gap: 8, children: [
@@ -416,7 +419,11 @@ function openCollections() {
                 if (moving && source) {
                     if (!source.gifs.includes(moving) || !addGifToTargetCollection(target, moving, source)) return;
                     moving = undefined;
-                } else selected = target;
+                } else {
+                    selected = target;
+                    await refreshExpiredUrls(target);
+                    if (!started || selected !== target || !collections.includes(target)) return;
+                }
                 page = 0;
             } else if (source && kind === "rename") {
                 let name = stripPrefix(source.name);
@@ -465,7 +472,7 @@ function openCollections() {
                     moving = gif;
                     page = 0;
                 } else if (kind === "send" && channel && channel !== "0") {
-                    if (SelectedChannelStore.getChannelId() !== channel || !/^https:\/\/[^\s<>]+$/i.test(gif.url)) {
+                    if (SelectedChannelStore.getChannelId() !== channel || !validLink(gif.url) || isCdnUrlExpired(gif.url)) {
                         showToast?.("Check the selected channel and GIF link.", "danger");
                         return;
                     }
@@ -545,7 +552,9 @@ function openCreateCollectionModal(gif?: GifEntry): void {
     editor = modal;
 }
 
-const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId, navId, emojiId, gif, pickerOwner }) => {
+const addCollectionPatch: NavContextMenuPatchCallback = (children, context) => {
+    const { navId, emojiId, stickerId, gif, pickerOwner } = context;
+    if (emojiId || stickerId) return;
     if (gif && pickerOwner === "GifCollections") {
         const match = /^gc-(\d+)-(\d+)$/.exec(gif.id);
         if (!match || Number(match[1]) !== revision) return;
@@ -558,14 +567,15 @@ const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, 
     const picked = gif && src && validLink(src) && validLink(gif.url ?? src)
         ? normalizeGif({ ...gif, id: undefined, src }) : null;
     if (navId === "gif-picker" && !picked) return;
-    if (navId === "image-context" && (!channelId || !messageId || emojiId)) return;
+    const { channelId, messageId, attachmentId, message: msg } = imageTarget(context);
+    if (navId === "image-context" && (!channelId || !(messageId || context.messageId))) return;
     const token = generation;
-    const message = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
-    const msg = message?.message_snapshots?.[0]?.message ?? message;
     if (msg) {
-        const media = msg.attachments?.some((a: Record<string, any>) =>
-            (!attachmentId || a.id === attachmentId) && (/^(image|video)\//.test(a.content_type) || /\.(gif|webp|png|jpe?g|mp4|webm)$/i.test(a.filename || (a.url || a.proxy_url || "").split(/[?#]/, 1)[0])));
+        const media = msg.attachments?.some((file: Record<string, any>) => isMediaAttachment(file, attachmentId));
         if (!media && (attachmentId || !msg.embeds?.some((e: Record<string, any>) => e.image || e.video || e.thumbnail))) return;
+    }
+    function selectedGif(event: Equicord.UiClickEvent) {
+        return picked ?? extractGifFromEvent(messageId ? { ...event, channelId, messageId } : event, attachmentId);
     }
     const rows: Equicord.ContextMenuChildItem[] = [];
     if (settings.store.showCopyImageLink) {
@@ -573,7 +583,7 @@ const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, 
             id: "copy-image-link",
             label: "Copy Image Link",
             async onClick(event) {
-                const gif = picked ?? await extractGifFromEvent(event, attachmentId);
+                const gif = await selectedGif(event);
                 if (!gif || token !== generation || !started) return;
                 copyToClipboard?.(gif.url);
                 showToast?.("Image link copied to clipboard", "success");
@@ -588,7 +598,7 @@ const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, 
                 id: col.name,
                 label: stripPrefix(col.name),
                 async onClick(event: Equicord.UiClickEvent) {
-                    const gif = picked ?? await extractGifFromEvent(event, attachmentId);
+                    const gif = await selectedGif(event);
                     if (token !== generation || !started) return;
                     const target = collections.find(c => c === col);
                     if (gif && target) addGifToTargetCollection(target, gif);
@@ -599,7 +609,7 @@ const addCollectionPatch: NavContextMenuPatchCallback = (children, { channelId, 
                 id: "create-collection",
                 label: "Create Collection",
                 async onClick(event: Equicord.UiClickEvent) {
-                    const gif = picked ?? await extractGifFromEvent(event, attachmentId);
+                    const gif = await selectedGif(event);
                     if (gif && token === generation && started) openCreateCollectionModal(gif);
                 },
             },
@@ -870,7 +880,7 @@ async function onPickerAction({ action, channelId, pointer }: Equicord.UiClickEv
     if (!started) return;
     if (action === "open") {
         updatePickerLayout();
-        void refreshExpiredUrls();
+        if (selected) void refreshExpiredUrls(selected);
         return;
     }
     if (action === "hold") {
@@ -898,6 +908,7 @@ async function onPickerAction({ action, channelId, pointer }: Equicord.UiClickEv
     if (folder && Number(folder[1]) === revision) {
         selected = sortedCollections()[Number(folder[2])];
         const opened = selected;
+        if (opened) void refreshExpiredUrls(opened);
         if (!FrecencyStore.getCurrentValue?.()) void FrecencyStore.load?.().then(() => {
             if (opened && selected === opened) publish();
         }).catch(() => {});
@@ -917,6 +928,7 @@ async function onPickerAction({ action, channelId, pointer }: Equicord.UiClickEv
     if (match[1] === "manage") return openItemMenu(collection, gif, pointer);
     if (!gif) {
         selected = collection;
+        void refreshExpiredUrls(collection);
         return publish();
     }
     if (match[1] === "remove") return removeItem(collection, gif);
@@ -945,7 +957,7 @@ async function onPickerAction({ action, channelId, pointer }: Equicord.UiClickEv
     const token = generation;
     sending.add(gif);
     try {
-        if (isCdnUrlExpired(gif.url)) await refreshExpiredUrls();
+        if (isCdnUrlExpired(gif.url)) await refreshExpiredUrls(collection);
         if (token !== generation || !collections.includes(collection) || !collection.gifs.includes(gif) || SelectedChannelStore.getChannelId() !== channelId) return;
         if (!validLink(gif.url) || isCdnUrlExpired(gif.url)) throw new Error();
         if (isPluginEnabled("GifPaste")) {
@@ -1157,6 +1169,12 @@ definePlugin({
         "gif-picker": addCollectionPatch,
     },
 
+    gateway: {
+        USER_SETTINGS_PROTO_UPDATE(data) {
+            if (selected && (data.settings ?? data).type === 2) publish();
+        },
+    },
+
     async start() {
         const token = ++generation;
         started = true;
@@ -1172,7 +1190,6 @@ definePlugin({
             },
         });
         updatePickerLayout();
-        void refreshExpiredUrls();
     },
 
     stop() {

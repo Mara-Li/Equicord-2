@@ -343,6 +343,42 @@ mod tests {
             member_images(2, 42).avatar.as_deref(),
             Some("https://example.test/face")
         );
+        for (event, data, prefer_server) in [
+            (
+                "MESSAGE_REACTION_ADD",
+                r#"{"guild_id":"2","user_id":"42","member":{"avatar":"a"}}"#,
+                true,
+            ),
+            (
+                "THREAD_MEMBERS_UPDATE",
+                r#"{"guild_id":"2","added_members":[{"user_id":"42","member":{"avatar":null}}]}"#,
+                false,
+            ),
+            (
+                "PASSIVE_UPDATE_V1",
+                r#"{"guild_id":"2","members":[{"user_id":"42","avatar":"b"}]}"#,
+                true,
+            ),
+            (
+                "PASSIVE_UPDATE_V2",
+                r#"{"guild_id":"2","updated_members":[{"user_id":"42","avatar":null}]}"#,
+                false,
+            ),
+            (
+                "VOICE_STATE_UPDATE",
+                r#"{"guild_id":"2","channel_id":"3","user_id":"42","member":{"avatar":"c"}}"#,
+                true,
+            ),
+            (
+                "PASSIVE_UPDATE_V2",
+                r#"{"guild_id":"2","updated_voice_states":[{"user_id":"42","channel_id":"3","member":{"avatar":null}}]}"#,
+                false,
+            ),
+        ] {
+            state::ingest(event, data);
+            assert_eq!(member_images(2, 42).avatar.is_none(), prefer_server, "{event}");
+            assert!(member_images(1, 42).avatar.is_none());
+        }
         state::ingest("GUILD_MEMBER_REMOVE", r#"{"guild_id":"1","user":{"id":"42"}}"#);
         assert!(member_images(1, 42).avatar.is_some());
         state::ingest(

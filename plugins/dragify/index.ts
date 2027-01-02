@@ -70,6 +70,7 @@ const settings = definePluginSettings({
 type Source = { kind: "member" | "ch" | "guild"; id: string; };
 type Drag = { x: number; y: number; channel: string; source?: Source; target?: Equicord.SurfaceElement; };
 let drag: Drag | undefined;
+let lastDrop: { key: string; at: number; } | undefined;
 let removeSurface: (() => void) | undefined;
 const invites = new Map<string, { code: string; expiresAt: number | null; }>();
 
@@ -128,6 +129,7 @@ definePlugin({
         }));
     },
     stop() {
+        lastDrop = undefined;
         invites.clear();
         removeSurface?.();
         removeSurface = undefined;
@@ -144,6 +146,10 @@ definePlugin({
             if (Math.hypot(x - drop.x, y - drop.y) < 5 || x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) return;
 
             const { kind, id } = drop.source;
+            const key = `${kind}:${id}:${drop.channel}`;
+            const at = Date.now();
+            if (lastDrop?.key === key && at - lastDrop.at < 150) return;
+            lastDrop = { key, at };
             if (kind === "member") {
                 insertTextIntoChatInputBox(settings.store.userOutput === "id" ? id : `<@${id}>`);
                 return;

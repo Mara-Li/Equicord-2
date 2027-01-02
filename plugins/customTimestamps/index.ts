@@ -127,7 +127,7 @@ function formatMomentRaw(d: Date, pattern: string): string {
     const ms = d.getMilliseconds();
     const ampm = h24 < 12 ? "AM" : "PM";
 
-    const tokenRe = /\[([^\]]*)\]|\\?(?:Y{5,6}|YYYY|YY|Y|N{1,5}|yo|y{1,4}|GGGG|GG|WW|Wo|W|gggg|gg|ww|wo|w|Qo|Q|MMMM|MMM|MM|Mo|M|dddd|ddd|dd|do|d|e|E|DDDD|DDDo|DDD|Do|DD|D|[Hh]mm(?:ss)?|HH|H|hh|h|kk|k|mm|m|ss|s|S{1,9}|A|a|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|ZZ|Z|X|x)|\\./g;
+    const tokenRe = /\[([^\]]*)\]|\\?(?:Y{5,6}|YYYY|YY|Y|N{1,5}|yo|y{1,4}|G{4,5}|GG|WW|Wo|W|g{4,5}|gg|ww|wo|w|Qo|Q|MMMM|MMM|MM|Mo|M|dddd|ddd|dd|do|d|e|E|DDDD|DDDo|DDD|Do|DD|D|[Hh]mm(?:ss)?|HH|H|hh|h|kk|k|mm|m|ss|s|S{1,9}|A|a|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|zz?|ZZ|Z|X|x)|\\./g;
     return pattern.replace(tokenRe, (tok, escaped: string | undefined) => {
         if (escaped !== undefined) return escaped;
         if (tok.startsWith("\\")) return tok.slice(1);
@@ -154,11 +154,13 @@ function formatMomentRaw(d: Date, pattern: string): string {
                 const eraYear = year > 0 ? year : 1 - year;
                 return tok === "yo" ? ordinal(eraYear) : String(eraYear).padStart(tok.length, "0");
             }
+            case "ggggg":
             case "gggg":
             case "gg":
             case "wo":
             case "ww":
             case "w":
+            case "GGGGG":
             case "GGGG":
             case "GG":
             case "Wo":
@@ -168,7 +170,7 @@ function formatMomentRaw(d: Date, pattern: string): string {
                 const offset = iso ? 4 - (dow || 7) : 6 - dow;
                 const anchor = new Date(Date.UTC(year, month, day + offset));
                 const weekYear = anchor.getUTCFullYear();
-                if (tok === "GGGG" || tok === "gggg") return String(weekYear);
+                if (tok.length >= 4) return String(weekYear).padStart(tok.length, "0");
                 if (tok === "GG" || tok === "gg") return String(weekYear).slice(-2);
                 const week = 1 + Math.floor((anchor.getTime() - Date.UTC(weekYear, 0, 1)) / 604_800_000);
                 return tok.endsWith("o") ? ordinal(week) : tok.length === 2 ? pad2(week) : String(week);
@@ -223,6 +225,8 @@ function formatMomentRaw(d: Date, pattern: string): string {
             case "lll": return `${MONTHS_SHORT[month]} ${day}, ${year} ${h12}:${pad2(min)} ${ampm}`;
             case "LLLL": return `${DAYS_FULL[dow]}, ${MONTHS_FULL[month]} ${day}, ${year} ${h12}:${pad2(min)} ${ampm}`;
             case "llll": return `${DAYS_SHORT[dow]}, ${MONTHS_SHORT[month]} ${day}, ${year} ${h12}:${pad2(min)} ${ampm}`;
+            case "z":
+            case "zz": return "";
             case "Z": return formatTzOffset(d, true);
             case "ZZ": return formatTzOffset(d, false);
             case "X": return String(Math.floor(d.getTime() / 1000));

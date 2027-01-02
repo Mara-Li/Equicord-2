@@ -6,6 +6,7 @@ import { definePluginSettings } from "@api/Settings";
 import { GuildStore, RelationshipStore, UserStore } from "@api/Stores";
 import { getCachedUser } from "@api/Users";
 import { Devs } from "@utils/constants";
+import { memberEvents } from "@utils/memberEvents";
 import { openUserProfile } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -32,14 +33,14 @@ let search = "";
 let limit = 25;
 let generation = 0;
 let lookup: ReturnType<typeof setTimeout> | undefined;
-let lookupNonce: string | undefined;
 const missing = new Set<string>();
+const names = new Map<string, { name: string; username?: string; }>();
 
 function reset() {
     clearTimeout(lookup);
     lookup = undefined;
-    lookupNonce = undefined;
     missing.clear();
+    names.clear();
     generation++;
     ranks = undefined;
     status = search = "";
@@ -79,7 +80,6 @@ function loadNames() {
     const guilds = GuildStore.getGuilds().map(g => g.id).filter(Boolean);
     const ids = [...missing];
     const nonce = String(BigInt(Date.now() - 1420070400000) << 22n);
-    lookupNonce = nonce;
     status = guilds.length ? "" : "No servers to search.";
     let offset = 0;
     function requestMembers() {
@@ -146,11 +146,13 @@ function render(modal: boolean): Equicord.UiNode {
         const query = search.trim().toLowerCase();
         const users = [];
         missing.clear();
+        names.clear();
         for (const { id, rank, name, username } of implicitUsers(ranks)) {
             if (!name) {
                 missing.add(id);
                 continue;
             }
+            names.set(id, { name, username });
             if (!`${name} ${username ?? ""} ${id}`.toLowerCase().includes(query)) continue;
             users.push({ id, name, username, rank });
         }
@@ -192,6 +194,17 @@ function handleAction(action: string, value?: string) {
 function refresh() {
     equicord.refreshSettingsTab();
     panel?.update({ body: render(true) });
+}
+
+function nameChanged(user?: { id: string; username?: string; global_name?: string | null; }) {
+    if (!user?.username) return false;
+    const previous = names.get(user.id);
+    if (!previous) return missing.has(user.id);
+    return previous.username !== user.username || previous.name !== (user.global_name || user.username);
+}
+
+function refreshName(data: Record<string, any>) {
+    if (nameChanged(data.author ?? data.user ?? data.member?.user)) refresh();
 }
 
 function showImplicit() {
@@ -242,15 +255,14 @@ definePlugin({
             panel = undefined;
         },
         RELATIONSHIP_ADD: refresh,
+        RELATIONSHIP_UPDATE: refresh,
         RELATIONSHIP_REMOVE: refresh,
-        GUILD_MEMBERS_CHUNK({ members, nonce }) {
-            if (!lookupNonce || nonce !== lookupNonce || !Array.isArray(members) || !missing.size) return;
-            let changed = false;
-            for (const member of members) {
-                if (member?.user?.username && missing.delete(member.user.id)) changed = true;
-            }
-            if (changed) refresh();
-        },
+        ...memberEvents((_, members) => {
+            if (members.some(member => nameChanged(member?.user))) refresh();
+        }),
+        MESSAGE_CREATE: refreshName,
+        MESSAGE_UPDATE: refreshName,
+        VOICE_STATE_UPDATE: refreshName,
     },
     toolboxActions: {
         "Implicit Relationships": showImplicit,

@@ -51,9 +51,10 @@ definePlugin({
                         showToast?.("ShowAllMessageButtons: select a message first.", "warning");
                         return;
                     }
-                    if (!canPin(event.channelId)) return;
+                    if (!settings.store.noShiftPin || !canPin(event.channelId)) return;
                     const msg = await getContextMessage(event);
-                    const isPinned = Boolean(msg?.pinned ?? message.pinned);
+                    if (!msg || msg.deleted || !settings.store.noShiftPin || !canPin(event.channelId)) return;
+                    const isPinned = Boolean(msg.pinned);
                     const req = isPinned
                         ? RestAPI.del(`/channels/${event.channelId}/pins/${event.messageId}`)
                         : RestAPI.put(`/channels/${event.channelId}/pins/${event.messageId}`);

@@ -2,6 +2,8 @@ import { ChannelStore, GuildStore, PermissionStore } from "@api/Stores";
 import { PermissionsBits } from "@utils/constants";
 import { avatarUrlFor } from "@utils/mentionAccessory";
 
+export const CODE_OR_SPOILER = /(\|\|[\s\S]*?(?:\|\||$)|`{3}[\s\S]*?(?:`{3}|$)|``[^\n]*?``|`[^`\n]*`)/g;
+
 interface InlineContext {
     guildId?: string;
     roles?: { id: string; name?: string }[];
@@ -89,6 +91,73 @@ export function messageMarkdown(text: string, guildId: string | undefined, menti
     }
     if (!blocks.length) return { type: "text", text, size, color };
     return blocks.length === 1 ? blocks[0] : { type: "stack", gap: 2, children: blocks };
+}
+
+const IS_COMPONENTS_V2 = 1 << 15;
+
+export function componentPreview(message: Record<string, any>) {
+    if (!(message.flags & IS_COMPONENTS_V2)) return;
+    const pending = Array.isArray(message.components) ? message.components.slice(0, 40).reverse() : [];
+    const parts: (string | { file: Record<string, any>; media: boolean })[] = [];
+    const attachments = new Map<string, Record<string, any>>();
+    if (Array.isArray(message.attachments)) {
+        for (const file of message.attachments) {
+            if (file?.id) attachments.set(file.id, file);
+            if (file?.filename) attachments.set("attachment://" + file.filename, file);
+        }
+    }
+    let spoiler = false;
+    for (let remaining = 40; pending.length && remaining > 0; remaining--) {
+        const component = pending.pop();
+        if (!component) continue;
+        if (component.spoiler) {
+            spoiler = true;
+            continue;
+        }
+        if (component.type === 10 && typeof component.content === "string" && component.content) {
+            parts.push(component.content);
+        } else if (component.type === 9 || component.type === 17) {
+            if (component.accessory?.type === 11) pending.push(component.accessory);
+            if (Array.isArray(component.components)) pending.push(...component.components.slice(0, remaining).reverse());
+        } else if (component.type === 11 || component.type === 12 || component.type === 13) {
+            const items = component.type === 12 ? component.items : [component];
+            if (!Array.isArray(items)) continue;
+            for (const item of items.slice(0, 10)) {
+                const ref = component.type === 13 ? item?.file : item?.media;
+                const file = attachments.get(ref?.attachment_id ?? ref?.url) ?? ref;
+                if (item?.spoiler || ref?.spoiler || file?.spoiler || file?.filename?.startsWith?.("SPOILER_")) {
+                    spoiler = true;
+                    continue;
+                }
+                if (!file) continue;
+                const media = component.type !== 13;
+                if (media || typeof file.filename === "string") parts.push({ file, media });
+            }
+        }
+    }
+    return { parts, spoiler };
+}
+
+export function messagePreview(message: Record<string, any>): string {
+    const components = componentPreview(message);
+    if (components) {
+        const text: string[] = [];
+        let filename, media;
+        for (const part of components.parts) {
+            if (typeof part === "string") text.push(inlineReply({ ...message, content: part }));
+            else if (part.media) media ??= part.file.filename;
+            else filename ??= part.file.filename;
+        }
+        return text.join("\n") || filename || media || (components.spoiler ? "[spoiler]" : "");
+    }
+    const text = inlineReply(message);
+    if (text) return text;
+    const file = message.attachments?.[0];
+    if (file) return file.spoiler || file.filename?.startsWith?.("SPOILER_") ? "[spoiler]" : String(file.filename || "Attachment");
+    const embed = message.embeds?.[0];
+    if (embed) return embed.spoiler ? "[spoiler]" : inlineReply({ ...message, content: embed.title || embed.description }) || "Embed";
+    const sticker = message.sticker_items?.[0];
+    return sticker ? String(sticker.name || "Sticker") : "";
 }
 
 export function inlineReply(message: Record<string, any>, parts?: Equicord.MemberListDecoration["inline"]) {

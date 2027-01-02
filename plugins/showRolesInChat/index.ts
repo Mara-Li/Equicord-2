@@ -4,6 +4,7 @@ import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, MessageStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
+import { memberRoleEvents, memberRoles, updateMember } from "@utils/memberRoles";
 import definePlugin, { OptionType } from "@utils/types";
 
 const HIDDEN_ROLES_KEY = "hidden-role-ids";
@@ -15,11 +16,13 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Whether to show the highest role on bots.",
         default: false,
+        onChange: () => refreshMessageDecorations(),
     },
     useRoleColor: {
         type: OptionType.BOOLEAN,
         description: "Use the role's color for the icon.",
         default: true,
+        onChange: () => refreshMessageDecorations(),
     },
     excludedRoles: {
         type: OptionType.CUSTOM,
@@ -85,7 +88,10 @@ function getGuildMemberRoles(
     if (!guild) return { roles: [] };
     const members: any[] = Array.isArray(guild.members) ? guild.members : [];
     const member = members.find(m => String(m?.user?.id ?? m?.user_id ?? "") === userId) ?? fallbackMember;
-    const roleIds = new Set<string>(Array.isArray(member?.roles) ? member.roles.map(String) : []);
+    const current = memberRoles.get(guildId + ":" + userId);
+    const ids = current === undefined ? member?.roles : current;
+    if (current === undefined && guildId) updateMember(guildId, { user_id: userId, roles: ids });
+    const roleIds = new Set<string>(Array.isArray(ids) ? ids.map(String) : []);
     const roles = (Array.isArray(guild.roles) ? guild.roles : [])
         .filter((r: any) => roleIds.has(String(r?.id)) && String(r?.id) !== String(guildId))
         .sort(compareRoles);
@@ -147,19 +153,12 @@ definePlugin({
     },
 
     stop() {
+        memberRoles.clear();
         while (cleanups.length) cleanups.pop()?.();
     },
 
     gateway: {
-        GUILD_MEMBER_UPDATE({ user }) {
-            if (user?.id) refreshMessageDecorations(user.id);
-        },
-        GUILD_ROLE_UPDATE() {
-            refreshMessageDecorations();
-        },
-        GUILD_ROLE_DELETE() {
-            refreshMessageDecorations();
-        },
+        ...memberRoleEvents(refreshMessageDecorations),
         "equicord:extension-context"({ slot, owner, action, channelId, messageId, pointer }: Equicord.UiClickEvent) {
             if (slot !== "message_decoration" || owner !== "ShowRolesInChat" || !action || !channelId || !messageId || !pointer) return;
             const message = MessageStore.getMessage(channelId, messageId);

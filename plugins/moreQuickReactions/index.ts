@@ -310,6 +310,15 @@ definePlugin({
     gateway: {
         READY() { if (active) void refreshButtons(); },
         USER_SETTINGS_PROTO_UPDATE() { if (active) void refreshButtons(); },
+        GUILD_CREATE({ emojis }) {
+            if (!active || settings.store.customOrder || !Array.isArray(emojis) || !emojis.length) return;
+            const data = FrecencyStore.getCurrentValue();
+            const favorites = new Set(settings.store.frequentEmojis ? [] : data?.favoriteEmojis?.emojis);
+            if (emojis.some(e => e?.id && (favorites.has(e.id) || data?.emojiFrecency?.emojis[e.id] || data?.emojiReactionFrecency?.emojis[e.id])))
+                void refreshButtons();
+        },
+        GUILD_DELETE() { if (active && !settings.store.customOrder) void refreshButtons(); },
+        GUILD_EMOJIS_UPDATE() { if (active && !settings.store.customOrder) void refreshButtons(); },
     },
     contextMenus: {
         message(children, { channelId, messageId }) {

@@ -197,7 +197,7 @@ fn resolve_color(author: &str, in_guild: bool, plain: bool) -> Option<[f32; 4]> 
         .color(author, in_guild, plain)
 }
 
-fn edit_color(author: &str, has_role_color: bool) -> Option<[f32; 4]> {
+pub(crate) fn edit_color(author: &str, has_role_color: bool) -> Option<[f32; 4]> {
     let entry = EDIT_COLORS
         .read()
         .unwrap_or_else(|err| err.into_inner())
@@ -416,12 +416,31 @@ fn typing_colors_follow_custom_colors_while_the_user_is_typing() {
     COLORS.write().unwrap().insert("1".into(), blue);
     assert_eq!(first_color("User 1", &state), Some(blue));
     assert_eq!(first_color("Several people", &state), Some(blue));
+    let green = plugin_modal::hex_to_hsla("#00ff00").unwrap();
+    crate::api::settings_model::set("plugins.EditUsers.enabled", true);
+    EDIT_COLORS.write().unwrap().insert(
+        "1".into(),
+        EditUserColor {
+            color: green,
+            override_role_color: false,
+        },
+    );
+    assert_eq!(first_color("User 1", &state), Some(blue));
+    EDIT_COLORS.write().unwrap().get_mut("1").unwrap().override_role_color = true;
+    assert_eq!(first_color("Several people", &state), Some(green));
     state.show_role_colors = false;
     assert_eq!(first_color("User 1", &state), None);
     assert_eq!(first_color("Several people", &state), None);
     COLORS.write().unwrap().remove("1");
     state.show_role_colors = true;
+    assert_eq!(first_color("User 1", &state), Some(green));
+    EDIT_COLORS.write().unwrap().get_mut("1").unwrap().override_role_color = false;
     assert_eq!(first_color("User 1", &state), plugin_modal::hex_to_hsla("#ff0000"));
+    state.users[0].role_color = None;
+    assert_eq!(first_color("User 1", &state), Some(green));
+    crate::api::settings_model::set("plugins.EditUsers.enabled", false);
+    assert_eq!(first_color("User 1", &state), None);
+    EDIT_COLORS.write().unwrap().remove("1");
 }
 
 #[test]

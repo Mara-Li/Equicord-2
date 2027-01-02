@@ -97,7 +97,7 @@ function sanitizeIds(ids: string[]): string[] {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const id of ids) {
-        if (!id || seen.has(id)) continue;
+        if (!id || seen.has(id) || !isDmChannel(ChannelStore.getChannel(id))) continue;
         seen.add(id);
         out.push(id);
         if (out.length >= limit) break;
@@ -108,7 +108,7 @@ function sanitizeIds(ids: string[]): string[] {
 function touchDm(channelId: string): void {
     const ch = ChannelStore.getChannel(channelId);
     if (!isDmChannel(ch)) return;
-    recentDmIds = sanitizeIds([channelId, ...recentDmIds.filter(id => id !== channelId)]);
+    recentDmIds = sanitizeIds([channelId, ...recentDmIds]);
     void DataStore.set(STORAGE_KEY, recentDmIds);
 }
 
@@ -117,10 +117,7 @@ function beginCycleSession() {
     isCyclingSessionActive = true;
 
     const currentId = SelectedChannelStore.getChannelId();
-    cycleSnapshot = sanitizeIds([
-        ...(currentId && isDmChannel(ChannelStore.getChannel(currentId)) ? [currentId] : []),
-        ...recentDmIds.filter(id => isDmChannel(ChannelStore.getChannel(id))),
-    ]);
+    cycleSnapshot = sanitizeIds(currentId ? [currentId, ...recentDmIds] : recentDmIds);
 
     cycleIndex = 0;
 }
@@ -160,7 +157,7 @@ function stepCycle(direction: 1 | -1 | 0) {
         const userId = typeof recipient === "string" ? recipient : recipient?.id;
         const url = settings.store.overlayShowAvatars && (channel?.type === 3
             ? channel.icon && `https://cdn.discordapp.com/channel-icons/${id}/${channel.icon}.png?size=128`
-            : userId && avatarUrlFor(userId, recipient).url);
+            : userId && avatarUrlFor(userId, UserStore.getUser(userId) ?? recipient).url);
         if (url) items.push({
             x: x + size / 4, y: y + size / 8, size: size / 2,
             sprite: { url, columns: 1, rows: 1, column: 0, row: 0 },
@@ -223,7 +220,7 @@ function getDisplayName(id: string): string {
         return friendNick ?? user?.global_name ?? user?.username ?? "DM";
     }
 
-    if (ch.type === 3) return ch.name ?? "Group DM";
+    if (ch.type === 3) return ch.name || "Group DM";
 
     return ch.name ?? "Channel";
 }
@@ -242,8 +239,8 @@ definePlugin({
         const saved = (await DataStore.get<string[]>(STORAGE_KEY)) ?? (await DataStore.get<string[]>(LEGACY_STORAGE_KEY));
         if (!running) return;
         if (Array.isArray(saved)) {
-            const cleaned = saved.filter((x): x is string => typeof x === "string");
-            recentDmIds = sanitizeIds([...recentDmIds, ...cleaned]);
+            const cleaned = saved.slice(0, 50).filter((x): x is string => typeof x === "string");
+            recentDmIds = [...recentDmIds, ...cleaned];
         }
 
         const current = SelectedChannelStore.getChannelId();

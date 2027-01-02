@@ -1,7 +1,7 @@
 import { addChatBarButton, openChatBarButtonMenu, updateChatBarButton } from "@api/ChatButtons";
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
-import { UserStore } from "@api/Stores";
+import { SelectedChannelStore, UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
 import { EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
@@ -173,7 +173,8 @@ definePlugin({
     onBeforeRestRequest(request) {
         if (settings.store.useDiscordMessageCount || request.method !== "GET") return;
         const [path, query] = request.url.split("?", 2);
-        if (!/^\/channels\/\d+\/messages$/.test(path)) return;
+        const channelId = SelectedChannelStore.getChannelId();
+        if (!channelId || path !== `/channels/${channelId}/messages`) return;
         const value = Number(settings.store.messageCount);
         const count = Number.isFinite(value) ? Math.max(30, Math.min(100, Math.round(value))) : 50;
         const params = new URLSearchParams(query);

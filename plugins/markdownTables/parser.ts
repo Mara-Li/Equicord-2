@@ -1,5 +1,6 @@
 interface Table {
     start: number;
+    source: string;
     header: boolean;
     align: ("start" | "center" | "end")[];
     rows: string[][];
@@ -9,7 +10,7 @@ export function parseTables(content: string): Table[] {
     if (!content.includes("|") || !content.includes("\n") || content.includes("||")) return [];
 
     let fence = "";
-    const lines = content.split(/\r\n?|\n/);
+    const lines = content.match(/[^\r\n]*(?:\r\n?|\n|$)/g) ?? [];
     const rows = lines.map(line => {
         if (fence) {
             const closing = line.trim();
@@ -21,11 +22,11 @@ export function parseTables(content: string): Table[] {
             fence = opening[1];
             return null;
         }
-        if (/^( {4}|\t)/.test(line)) return null;
-        if (!line.includes("|")) return undefined;
+        if (!line.includes("|") || /^( {4}|\t)/.test(line)) return undefined;
 
         let text = line.trim();
-        if (!/(?:^|[^\\])(?:\\\\)*\|/.test(text) && text.split("|").length >= 3) {
+        if (!/(?:^|[^\\])(?:\\\\)*\|/.test(text)) {
+            if (text.split("|").length < 3) return undefined;
             text = text.replace(/\\\|/g, "|");
         }
         const cells: string[] = [];
@@ -45,11 +46,11 @@ export function parseTables(content: string): Table[] {
             }
         }
         if (cell) cells.push(cell.trim());
-        if (cells.length < 2) return undefined;
+        if (!cells.length) return undefined;
         return {
             cells,
             outer: text.startsWith("|") && text.endsWith("|"),
-            separator: cells.every(value => /^:?-{3,}:?$/.test(value)),
+            separator: cells.length >= 2 && cells.every(value => /^:?-{3,}:?$/.test(value)),
         };
     });
 
@@ -57,12 +58,13 @@ export function parseTables(content: string): Table[] {
     for (let start = 0; start < rows.length - 1; start++) {
         const first = rows[start];
         const next = rows[start + 1];
-        if (!first || first.separator || !next) continue;
+        if (!first || first.cells.length < 2 || !next) continue;
         const header = next.separator;
         if (!header && (!first.outer || first.cells.length < 3)) continue;
         const columns = header ? next.cells : first.cells;
         const table: Table = {
             start,
+            source: "",
             header,
             align: columns.map(value => {
                 if (!header || !value.endsWith(":")) return "start";
@@ -74,7 +76,6 @@ export function parseTables(content: string): Table[] {
         while (cursor < rows.length) {
             const row = rows[cursor];
             if (row) {
-                if (row.separator || rows[cursor + 1]?.separator) break;
                 if (!header && (!row.outer || row.cells.length < 3)) break;
                 table.rows.push(row.cells);
                 cursor++;
@@ -92,6 +93,7 @@ export function parseTables(content: string): Table[] {
             cursor = after;
         }
         if (table.rows.length > 1) {
+            table.source = lines.slice(start, cursor).join("").replace(/(?:\r\n?|\n)$/, "");
             tables.push(table);
             start = cursor - 1;
         }

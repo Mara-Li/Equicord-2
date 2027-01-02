@@ -2,12 +2,13 @@ import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccesso
 import { RestAPI } from "@api/RestAPI";
 import { ChannelStore, PermissionStore, UserStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
+import { CODE_OR_SPOILER } from "@utils/inlineMarkdown";
 import { avatarUrlFor } from "@utils/mentionAccessory";
 import { openModal } from "@utils/modal";
 import { openChannel, openUserProfile } from "@utils/native";
 import definePlugin from "@utils/types";
 
-const INVITE_RE = /https?:\/\/(?:(?:www\.)?discord\.gg|(?:(?:www|ptb|canary)\.)?discord(?:app)?\.com\/invite)\/([a-zA-Z0-9-]{2,32})/gi;
+const INVITE_RE = /(?:https?:\/\/|(?:^|[\s<(\[|*~])_{0,2})(?:(?:www\.)?discord\.gg|(?:(?:www|ptb|canary)\.)?discord(?:app)?\.com\/invite)\/([a-z0-9-]{2,32})(?![a-z0-9-])/gi;
 const MAX_CACHE = 500;
 
 interface InviteInfo {
@@ -27,6 +28,11 @@ interface InviteInfo {
 
 const inviteCache = new Map<string, InviteInfo | null>();
 const inFlight = new Map<string, Promise<InviteInfo | null>>();
+
+function clearInvites() {
+    inviteCache.clear();
+    inFlight.clear();
+}
 
 function parseInviteBody(d: any): InviteInfo | null {
     if (!d || typeof d.code !== "string") return null;
@@ -56,21 +62,17 @@ function fetchInvite(code: string): Promise<InviteInfo | null> {
         url: `/invites/${encodeURIComponent(code)}`,
         query: { with_counts: true, with_expiration: true },
     })
-        .then(res => {
-            const info = parseInviteBody(res.body);
+        .then(res => parseInviteBody(res.body))
+        .catch(() => null)
+        .then(info => {
+            if (inFlight.get(code) !== promise) return null;
+            inFlight.delete(code);
             if (inviteCache.size >= MAX_CACHE) {
                 const oldest = inviteCache.keys().next().value;
                 if (oldest !== undefined) inviteCache.delete(oldest);
             }
             inviteCache.set(code, info);
             return info;
-        })
-        .catch(() => {
-            inviteCache.set(code, null);
-            return null;
-        })
-        .finally(() => {
-            inFlight.delete(code);
         });
 
     inFlight.set(code, promise);
@@ -79,6 +81,7 @@ function fetchInvite(code: string): Promise<InviteInfo | null> {
 
 function extractCodes(content: string): string[] {
     if (!/discord\.gg\/|\/invite\//i.test(content)) return [];
+    content = content.replace(CODE_OR_SPOILER, " ");
     INVITE_RE.lastIndex = 0;
     const codes: string[] = [];
     const seen = new Set<string>();
@@ -191,9 +194,12 @@ definePlugin({
         });
     },
 
+    gateway: {
+        READY: clearInvites,
+    },
+
     stop() {
         removeMessageAccessory("BetterInvites");
-        inviteCache.clear();
-        inFlight.clear();
+        clearInvites();
     },
 });

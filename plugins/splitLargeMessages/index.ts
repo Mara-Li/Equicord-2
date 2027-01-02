@@ -11,6 +11,7 @@ type SplitMode = "characters" | "spaces" | "newlines";
 
 const MESSAGE_LIMIT = 2000;
 const NITRO_MESSAGE_LIMIT = 4000;
+const ATTACHMENT_LIMIT = 10;
 const SLOWMODE_BUFFER_MS = 250;
 const VALID_MODES = new Set<SplitMode>(["characters", "spaces", "newlines"]);
 
@@ -87,7 +88,7 @@ function splitMessage(content: string, limit: number, mode: SplitMode): string[]
 
 definePlugin({
     name: "SplitLargeMessages",
-    description: "Splits oversized messages into Discord-sized chunks before sending.",
+    description: "Splits long messages and groups of more than 10 attachments.",
     authors: [EquicordDevs.Reycko, EquicordDevs.justjxke],
     tags: ["Chat", "Utility"],
     settings,
@@ -102,9 +103,14 @@ definePlugin({
         activeTimers.clear();
     },
 
-    onBeforeMessageSend(channelId, message) {
+    onBeforeMessageSend(channelId, message, { uploads, stickerIds }) {
         const limit = UserStore.getCurrentUser()?.premium_type === 2 ? NITRO_MESSAGE_LIMIT : MESSAGE_LIMIT;
-        if (!message.content || message.content.length <= limit) return;
+        const content = message.content ?? "";
+        if (content.length <= limit && uploads.length <= ATTACHMENT_LIMIT) return;
+        if (uploads.some(file => !file?.filename || !file.uploaded_filename || file.id == null)) {
+            showToast?.("Wait for uploads to finish before splitting this message.", "warning");
+            return { cancel: true };
+        }
 
         const channel = ChannelStore.getChannel(channelId);
         const slowmode = channel?.rate_limit_per_user ?? 0;
@@ -115,31 +121,41 @@ definePlugin({
         }
 
         const mode = settings.store.splitMode as SplitMode;
-        const chunks = splitMessage(message.content, limit, VALID_MODES.has(mode) ? mode : "newlines");
+        const chunks = splitMessage(content, limit, VALID_MODES.has(mode) ? mode : "newlines");
+        const firstFiles = Math.max(0, chunks.length - 1);
+        const count = Math.max(chunks.length, firstFiles + Math.ceil(uploads.length / ATTACHMENT_LIMIT));
         const configuredDelay = Math.max(0.5, Number(settings.store.sendDelay) || 1) * 1000;
         const delayMs = bypass ? configuredDelay : Math.max(configuredDelay, slowmode * 1000 + SLOWMODE_BUFFER_MS);
 
         async function sendNext(index: number) {
-            if (!running || index >= chunks.length) return;
+            if (!running || index >= count) return;
+            const offset = (index - firstFiles) * ATTACHMENT_LIMIT;
+            const body: Record<string, Equicord.Json> = { content: chunks[index] ?? "" };
+            if (message.flags) body.flags = message.flags;
+            if (message.allowedMentions) body.allowed_mentions = message.allowedMentions;
+            if (index === 0 && message.messageReference) body.message_reference = message.messageReference;
+            if (index === 0 && stickerIds.length) body.sticker_ids = stickerIds;
+            if (offset >= 0 && offset < uploads.length) body.attachments = uploads.slice(offset, offset + ATTACHMENT_LIMIT);
             try {
-                await RestAPI.post({ url: `/channels/${channelId}/messages`, body: { content: chunks[index] } });
+                await RestAPI.post({ url: `/channels/${channelId}/messages`, body });
             } catch {
                 const unsent = chunks.slice(index).join("");
                 let restored = false;
-                if (SelectedChannelStore.getChannelId() === channelId && "insertText" in equicord.native) {
+                if (unsent && SelectedChannelStore.getChannelId() === channelId && "insertText" in equicord.native) {
                     try {
                         insertTextIntoChatInputBox(unsent);
                         restored = true;
                     } catch {}
                 }
-                if (!restored) {
+                if (unsent && !restored) {
                     copyToClipboard?.(unsent);
                     showToast?.("Unsent message parts copied to clipboard.", "warning");
                 }
-                showToast?.(`Only ${index}/${chunks.length} message parts were sent.`, "critical");
+                const retry = uploads.length ? " Reattach the unsent files." : "";
+                showToast?.(`Only ${index}/${count} message parts were sent.${retry}`, "critical");
                 return;
             }
-            if (!running || index + 1 === chunks.length) return;
+            if (!running || index + 1 === count) return;
             const timer = setTimeout(() => {
                 activeTimers.delete(timer);
                 void sendNext(index + 1);

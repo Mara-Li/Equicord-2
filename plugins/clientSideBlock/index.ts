@@ -135,6 +135,12 @@ function filterUsers(container: any, key: string | number, guildId?: string): bo
     return true;
 }
 
+function filterPassive(data: Record<string, any>, members: string, voices: string) {
+    const changed = filterUsers(data, members, data.guild_id);
+    if (settings.store.hideVc && filterUsers(data, voices, data.guild_id)) return data;
+    if (changed) return data;
+}
+
 function filterGuildPayload(g: Record<string, any>): boolean {
     if (!g || typeof g !== "object") return false;
     const guildId = g.guild_id ?? g.id;
@@ -190,34 +196,20 @@ function filterReady(data: Record<string, any>): boolean {
 }
 
 function filterMemberListItems(items: any[], guildId?: string): { items: any[]; changed: boolean; } {
-    let changed = false;
+    const hideEmpty = settings.store.hideEmptyRoles;
     const kept: any[] = [];
+    let hidden = 0;
     for (const item of items) {
         const memberUid = item?.member?.user?.id ?? item?.member?.user_id;
         if (memberUid && isLocallyBlocked(String(memberUid), guildId)) {
-            changed = true;
+            hidden++;
+            if (hideEmpty && kept.at(-1)?.group?.count === hidden) kept.pop();
             continue;
         }
+        hidden = 0;
         kept.push(item);
     }
-
-    if (!settings.store.hideEmptyRoles || !changed) {
-        return { items: kept, changed };
-    }
-
-    // Drop role group headers that have zero remaining members beneath them
-    const pruned: any[] = [];
-    for (let i = 0; i < kept.length; i++) {
-        const cur = kept[i];
-        if (cur?.group) {
-            const next = kept[i + 1];
-            if (!next || next.group) {
-                continue;
-            }
-        }
-        pruned.push(cur);
-    }
-    return { items: pruned, changed: true };
+    return { items: kept, changed: kept.length !== items.length };
 }
 
 const hiddenText = "↓ Replying to blocked message";
@@ -234,10 +226,12 @@ function hiddenReply({ id, channel_id, guild_id, author, timestamp }: Record<str
     return { id, channel_id, guild_id, author, timestamp, type: 0, content: hiddenText, attachments: [], embeds: [] };
 }
 
-function handleMessageEvent(msg: Record<string, any>) {
+function handleMessageEvent(msg: Record<string, any>, editing = false) {
     if (!msg) return;
-    const guildId = resolveGuildId(msg);
-    if (shouldHideMessageFrom(msg?.author?.id, guildId)) {
+    const guild = resolveGuildId(msg);
+    const cached = (!msg.author?.id || (editing && !guild)) && msg.channel_id && msg.id && MessageStore.getMessage(msg.channel_id, msg.id);
+    const guildId = guild ?? cached?.guild_id;
+    if (shouldHideMessageFrom(msg.author?.id ?? cached?.author?.id, guildId)) {
         return false;
     }
     const reply = referencedMessage(msg);
@@ -334,6 +328,12 @@ definePlugin({
         READY_SUPPLEMENTAL(data: Record<string, any>) {
             if (data && filterReady(data)) return data;
         },
+        PASSIVE_UPDATE_V1(data) {
+            return filterPassive(data, "members", "voice_states");
+        },
+        PASSIVE_UPDATE_V2(data) {
+            return filterPassive(data, "updated_members", "updated_voice_states");
+        },
         GUILD_MEMBERS_CHUNK(data: Record<string, any>) {
             if (filterGuildPayload(data)) return data;
         },
@@ -345,8 +345,8 @@ definePlugin({
             const guildId = typeof data.guild_id === "string" ? data.guild_id : undefined;
             if (isGuildDisabled(guildId)) return;
             let changed = false;
-            for (const op of data.ops) {
-                if (!op || typeof op !== "object") continue;
+            data.ops = data.ops.filter((op: any) => {
+                if (!op || typeof op !== "object") return true;
                 if (Array.isArray(op.items)) {
                     const res = filterMemberListItems(op.items, guildId);
                     if (res.changed) {
@@ -356,12 +356,14 @@ definePlugin({
                 } else if (op.item?.member) {
                     const uid = op.item.member?.user?.id ?? op.item.member?.user_id;
                     if (uid && isLocallyBlocked(String(uid), guildId)) {
+                        changed = true;
+                        if (op.op === "INSERT") return false;
                         op.op = "DELETE";
                         delete op.item;
-                        changed = true;
                     }
                 }
-            }
+                return true;
+            });
             if (changed) return data;
         },
         CHANNEL_CREATE(ch: Record<string, any>) {
@@ -371,7 +373,7 @@ definePlugin({
             return handleMessageEvent(msg);
         },
         MESSAGE_UPDATE(msg: Record<string, any>) {
-            return handleMessageEvent(msg);
+            return handleMessageEvent(msg, true);
         },
         TYPING_START(data: Record<string, any>) {
             if (isLocallyBlocked(data?.user_id, resolveGuildId(data))) return false;

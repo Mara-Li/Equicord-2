@@ -2,10 +2,11 @@ import { findGroupChildrenByChildId } from "@api/ContextMenu";
 import { pickFiles, pickJson } from "@api/Files";
 import { decode, encodeGif } from "@api/Images";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, MessageStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
+import { ChannelStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import { insertTextIntoChatInputBox } from "@utils/discord";
+import { imageTarget } from "@utils/imageActions";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
@@ -953,7 +954,9 @@ async function handleContextUpload(event: Equicord.UiClickEvent, attachmentId?: 
         return;
     }
     const session = generation;
-    const msg = await getContextMessage(event);
+    const raw = event.messageId ? await getContextMessage(event)
+        : imageTarget({ navId: event.target ?? "", channelId: event.channelId, attachmentId }).message;
+    const msg = raw?.message_snapshots?.[0]?.message ?? raw;
     if (generation !== session) return;
     const url = attachmentId
         ? msg?.attachments?.find((a: any) => String(a.id) === attachmentId)?.url
@@ -1005,15 +1008,17 @@ definePlugin({
     },
 
     contextMenus: {
-        "message": (children, { channelId, messageId, attachmentId }) => {
-            const msg = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
+        "message": (children, context) => {
+            if (context.emojiId || context.stickerId) return;
+            const { message: msg, attachmentId } = imageTarget(context);
             if (msg && !msg.attachments?.length && !msg.embeds?.length) return;
             const row = { id: "file-upload", label: `Upload to ${getServiceLabel()}`, onClick: (event: Equicord.UiClickEvent) => handleContextUpload(event, attachmentId) };
             const group = findGroupChildrenByChildId(["open-native-link", "copy-link"], children);
             if (group) group.push(row);
             else children.push([row]);
         },
-        "image-context": (children, { attachmentId }) => {
+        "image-context": (children, { attachmentId, emojiId, stickerId }) => {
+            if (emojiId || stickerId) return;
             children.push([{ id: "file-upload", label: `Upload to ${getServiceLabel()}`, onClick: (event: Equicord.UiClickEvent) => handleContextUpload(event, attachmentId) }]);
         },
         "channel-attach": (children, { channelId }) => {

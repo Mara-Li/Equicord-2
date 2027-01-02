@@ -7,12 +7,10 @@ import { ChannelStore, GuildStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { confirmAction, openModal } from "@utils/modal";
 import { openChannel, relaunch, showToast } from "@utils/native";
+import { GUILD_ID, HELPER_ROLE_ID, SUPPORT_CHANNEL_ID, supportEvents, supportMember, supportRoles } from "@utils/supportRoles";
 import definePlugin from "@utils/types";
 
-const GUILD_ID = "1173279886065029291";
-const SUPPORT_CHANNEL_ID = "1297590739911573585";
 const EQUIBOT_USER_ID = "1243063117852835941";
-const HELPER_ROLE_ID = "1509542478905213088";
 const VC_SUPPORT_CHANNEL_ID = "1026515880080842772";
 const UNOFFICIAL_GUILD_ID = "1547592274576285768";
 const excludedPlatforms = new Map([
@@ -89,10 +87,15 @@ definePlugin({
             if (!isBot) {
                 if (guildId !== GUILD_ID) return null;
                 if (!startsWithEnable && !startsWithDisable && !msg.embeds?.length) return null;
-                const roles = msg.member?.roles ?? GuildStore.getGuild(guildId)?.members?.find(
-                    (member: { user?: { id: string; }; user_id?: string; }) => (member.user?.id ?? member.user_id) === authorId
-                )?.roles;
-                if (!Array.isArray(roles) || !roles.includes(HELPER_ROLE_ID)) return null;
+                const member = supportMember(authorId);
+                member.rendered = true;
+                if (member.helper === false) return null;
+                if (member.helper === undefined) {
+                    const roles = msg.member?.roles ?? GuildStore.getGuild(guildId)?.members?.find(
+                        (member: { user?: { id: string; }; user_id?: string; }) => (member.user?.id ?? member.user_id) === authorId
+                    )?.roles;
+                    if (!Array.isArray(roles) || !roles.includes(HELPER_ROLE_ID)) return null;
+                }
             }
 
             const nodes: Equicord.UiNode[] = [];
@@ -186,10 +189,12 @@ definePlugin({
 
     stop() {
         clicked = false;
+        supportRoles.clear();
         removeMessageAccessory("EquicordHelper");
     },
 
     gateway: {
+        ...supportEvents,
         "equicord:channel-select"({ channelId }: { channelId: string; }) {
             if (channelId !== VC_SUPPORT_CHANNEL_ID || clicked) return;
             const selfId = UserStore.getCurrentUser()?.id;
@@ -210,6 +215,7 @@ definePlugin({
             });
         },
         READY(data: { guilds?: { id?: string; }[]; }) {
+            supportRoles.clear();
             if (warnedUnofficial || settings.store.dismissedUnofficialGuildWarning) return;
             if (!GuildStore.getGuild(UNOFFICIAL_GUILD_ID) && !data?.guilds?.some(g => g?.id === UNOFFICIAL_GUILD_ID)) return;
             warnedUnofficial = true;

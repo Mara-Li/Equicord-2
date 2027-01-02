@@ -90,18 +90,25 @@ function applyBranding(embed: Record<string, any>, branding: Branding, state: Sa
     return changed;
 }
 
+function videoEmbeds(embeds: Record<string, any>[], msgKey: string) {
+    const counts = new Map<string, number>();
+    return embeds.flatMap((embed, index) => {
+        const id = extractVideoId(embed);
+        if (!id) return [];
+        const occurrence = counts.get(id) ?? 0;
+        counts.set(id, occurrence + 1);
+        return [{ embed, index, id, key: `${msgKey}:${occurrence}:${id}` }];
+    });
+}
+
 function applyBrandingToEmbeds(embeds: Record<string, any>[], msgKey?: string): boolean {
     let changed = false;
-    for (let i = 0; i < embeds.length; i++) {
-        const embed = embeds[i];
-        const videoId = extractVideoId(embed);
-        if (!videoId) continue;
-        const branding = cache.get(videoId);
+    for (const { embed, id, key } of videoEmbeds(embeds, msgKey ?? "")) {
+        const branding = cache.get(id);
         if (!branding) continue;
-        const key = msgKey && `${msgKey}:${i}:${videoId}`;
         const state = (key && toggledState.get(key)) || { enabled: settings.store.dearrowByDefault };
         if (!state.enabled || !applyBranding(embed, branding, state)) continue;
-        if (key) rememberToggleState(key, state);
+        if (msgKey) rememberToggleState(key, state);
         changed = true;
     }
     return changed;
@@ -177,14 +184,11 @@ definePlugin({
             }
             if (settings.store.hideButton) return null;
             const rows: Equicord.UiNode[] = [];
-            for (const [index, embed] of embeds.entries()) {
-                const id = extractVideoId(embed);
-                if (!id) continue;
+            for (const { embed, index, id, key } of videoEmbeds(embeds, `${channelId}:${messageId}`)) {
                 const branding = cache.get(id);
                 if (!branding) continue;
                 if (!(branding.title && settings.store.replaceElements !== 2)
                     && !(branding.thumb && embed.thumbnail && settings.store.replaceElements !== 1)) continue;
-                const key = `${channelId}:${messageId}:${index}:${id}`;
                 const enabled = toggledState.get(key)?.enabled;
                 const label = enabled ? "Restore original" : "Dearrow";
                 rows.push({
@@ -196,12 +200,14 @@ definePlugin({
             return rows.length ? rows : null;
         }, undefined, ({ action }) => {
             if (!action) return;
-            const [channelId, messageId, index, id] = action.split(":");
+            const [channelId, messageId] = action.split(":");
             const message = MessageStore.getMessage(channelId, messageId);
             if (!Array.isArray(message?.embeds)) return;
-            const embed = message.embeds[Number(index)];
+            const video = videoEmbeds(message.embeds, `${channelId}:${messageId}`).find(item => item.key === action);
+            if (!video) return;
+            const { embed, index, id } = video;
             const branding = cache.get(id);
-            if (!branding || extractVideoId(embed) !== id) return;
+            if (!branding) return;
             const embeds = message.embeds.slice();
             const next = { ...embed };
             const state = toggledState.get(action);
@@ -222,7 +228,7 @@ definePlugin({
                 if (!applyBranding(next, branding, saved)) return;
                 rememberToggleState(action, saved);
             }
-            embeds[Number(index)] = next;
+            embeds[index] = next;
             updateMessage(channelId, messageId, { embeds });
         });
     },
@@ -233,6 +239,12 @@ definePlugin({
         cache.clear();
         inFlight.clear();
         toggledState.clear();
+    },
+
+    gateway: {
+        READY() {
+            toggledState.clear();
+        },
     },
 
     gatewayBefore: {

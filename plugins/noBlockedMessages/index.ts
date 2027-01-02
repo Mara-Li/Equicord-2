@@ -6,6 +6,7 @@ import { historyFilter } from "@utils/historyFilter";
 import definePlugin, { OptionType } from "@utils/types";
 
 migratePluginSetting("NoBlockedMessages", "disableNotifications", "ignoreMessages");
+migratePluginSetting("NoBlockedMessages", "alsoHideIgnoredUsers", "applyToIgnoredUsers");
 
 const settings = definePluginSettings({
     alsoHideIgnoredUsers: {
@@ -64,13 +65,13 @@ interface RelationshipEntry {
     user?: { id?: string };
 }
 
-function recordRelationship(rel: RelationshipEntry): void {
+function recordRelationship(rel: RelationshipEntry, partial = false): void {
     const id = rel.id ?? rel.user?.id;
     if (typeof id !== "string" || !id) return;
     if (rel.type === 2) blockedUsers.add(id);
-    else blockedUsers.delete(id);
+    else if (!partial || rel.type != null) blockedUsers.delete(id);
     if (rel.user_ignored) ignoredUsers.add(id);
-    else ignoredUsers.delete(id);
+    else if (!partial || rel.user_ignored != null) ignoredUsers.delete(id);
 }
 
 function cacheMessageAuthor(id: unknown, authorId: unknown): void {
@@ -107,8 +108,7 @@ function resolveAuthorId(msg: Record<string, any>): string | undefined {
     return undefined;
 }
 
-function referencedMessage(msg: Record<string, any>) {
-    if (msg.referenced_message) return msg.referenced_message;
+function cachedReference(msg: Record<string, any>) {
     const ref = msg.messageReference ?? msg.message_reference;
     if (typeof ref?.message_id !== "string") return;
     const channel = ref.channel_id ?? msg.channel_id;
@@ -122,10 +122,7 @@ function evaluateMessage(msg: Record<string, any>, includeKeywords: boolean): { 
     const authorId = resolveAuthorId(msg);
     const interactionUserId: string | undefined = msg.interaction?.user?.id ?? msg.interaction_metadata?.user?.id;
 
-    let prefixCmdAuthorId: string | undefined;
-    if (msg.author?.bot && (msg.messageReference ?? msg.message_reference)?.message_id) {
-        prefixCmdAuthorId = referencedMessage(msg)?.author?.id;
-    }
+    const prefixCmdAuthorId = msg.author?.bot ? cachedReference(msg)?.author?.id : undefined;
 
     const keywords = Settings.plugins.BlockKeywords;
     const blockedContent = includeKeywords && keywords?.enabled && keywords.ignoreBlockedMessages !== false
@@ -149,7 +146,7 @@ function shouldHideMessage(msg: Record<string, any>, isNewMessage: boolean, incl
 
     // Thread starter message (type 21): attribute to the actual referenced starter message if available
     if (msg.type === 21) {
-        const starter = referencedMessage(msg);
+        const starter = msg.referenced_message ?? cachedReference(msg);
         if (starter && typeof starter === "object") {
             const starterEval = evaluateMessage(starter, includeKeywords);
             return starterEval.suppressed && (starterEval.hide || (isNewMessage && settings.store.disableNotifications));
@@ -162,7 +159,7 @@ function shouldHideMessage(msg: Record<string, any>, isNewMessage: boolean, incl
     }
 
     if (settings.store.hideBlockedUserReplies) {
-        const refMsg = referencedMessage(msg);
+        const refMsg = msg.referenced_message ?? cachedReference(msg);
         if (refMsg && typeof refMsg === "object") {
             const refEval = evaluateMessage(refMsg, includeKeywords);
             if (refEval.suppressed) {
@@ -220,7 +217,7 @@ definePlugin({
             history.refresh();
         },
         RELATIONSHIP_UPDATE(data: RelationshipEntry) {
-            if (data) recordRelationship(data);
+            if (data) recordRelationship(data, true);
             history.refresh();
         },
         RELATIONSHIP_REMOVE(data: RelationshipEntry) {
@@ -252,7 +249,8 @@ definePlugin({
         MESSAGE_UPDATE(data: Record<string, any>) {
             if (!data) return;
             if (data.author?.id) cacheMessageAuthor(data.id, data.author.id);
-            if (shouldHideMessage(data, false)) return false;
+            const cached = data.channel_id && data.id && MessageStore.getMessage(data.channel_id, data.id);
+            if (shouldHideMessage(cached ? { ...cached, ...data } : data, false)) return false;
         },
     },
 });

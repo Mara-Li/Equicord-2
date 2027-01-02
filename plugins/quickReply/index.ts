@@ -4,6 +4,7 @@ import { definePluginSettings, Settings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, PermissionStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { containsBlockedKeywords } from "@utils/blockedKeywords";
 import { Devs, PermissionsBits } from "@utils/constants";
+import { memberRoleEvents, memberRoles } from "@utils/memberRoles";
 import { openModal } from "@utils/modal";
 import { getDebugInfo, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -31,6 +32,7 @@ const settings = definePluginSettings({
     },
 });
 
+const roleEvents = memberRoleEvents();
 const mac = getDebugInfo?.()?.os === "macos";
 let modal: Equicord.CustomModalHandle | undefined;
 let target: Record<string, any> | undefined;
@@ -38,12 +40,17 @@ let editing = false;
 let busy = false;
 let mention = false;
 let draft = "";
+let replyId: string | undefined;
+let editId: string | undefined;
+let replyDraft = "";
 
 function close() {
     const previous = modal;
     modal = undefined;
     target = undefined;
     draft = "";
+    replyId = editId = undefined;
+    replyDraft = "";
     previous?.close();
 }
 
@@ -55,7 +62,7 @@ function onKeyDown(event: KeyboardEvent) {
     if (!viewer || !channelId) return;
     const channel = ChannelStore.getChannel(channelId);
     if (!channel || (channel.guild_id && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel))) return;
-    const edit = event.shiftKey;
+    let edit = event.shiftKey;
     const blocked = Settings.plugins.NoBlockedMessages;
     const keywords = Settings.plugins.BlockKeywords;
     const ignore = settings.store.ignoreBlockedAndIgnored;
@@ -68,7 +75,6 @@ function onKeyDown(event: KeyboardEvent) {
     const messages = MessageStore.getMessages(channelId, 100).filter(message => {
         const author = message.author?.id;
         if (!author || !message.id || message.deleted || (message.flags & 64) || ![0, 19].includes(message.type)) return false;
-        if (edit && (author !== viewer || !message.content)) return false;
         if ((ignore || blocked?.enabled) && suppressed(author, ignore || hideIgnored)) return false;
         if (!blocked?.enabled) return true;
         if (author !== viewer && keywords?.enabled && keywords.ignoreBlockedMessages !== false && containsBlockedKeywords(message, keywords)) return false;
@@ -80,25 +86,41 @@ function onKeyDown(event: KeyboardEvent) {
         }
         return true;
     });
-    const index = editing === edit ? messages.findIndex(m => m.id === target?.id) : -1;
-    const next = messages[index < 0 ? messages.length - 1 : index + (event.key === "ArrowUp" ? -1 : 1)];
+    const candidates = edit ? messages.filter(m => m.author.id === viewer && (m.content || m.attachments?.length)) : messages;
+    const index = candidates.findIndex(m => m.id === (edit ? editId : replyId));
+    let next: typeof target = candidates[index < 0 ? candidates.length - 1 : index + (event.key === "ArrowUp" ? -1 : 1)];
     if (!next && !modal) return;
     event.preventDefault();
+    const restoreReply = !next && edit;
+    if (restoreReply) {
+        editId = undefined;
+        if (!editing) return;
+        next = messages.find(m => m.id === replyId);
+        edit = false;
+    }
     if (!next) return close();
 
-    if (editing !== edit) draft = "";
+    if (edit) {
+        if (!editing) replyDraft = draft;
+        editId = next.id;
+        draft = next.content ?? "";
+    } else {
+        if (editing) draft = replyDraft;
+        replyId = next.id;
+    }
     editing = edit;
     target = next;
-    if (edit) draft = next.content;
-    mention = settings.store.shouldMention !== MentionOptions.DISABLED;
-    if (settings.store.shouldMention === MentionOptions.NO_REPLY_MENTION_PLUGIN && Settings.plugins.NoReplyMention?.enabled) {
+    const newReply = !edit && !restoreReply;
+    if (newReply) mention = settings.store.shouldMention !== MentionOptions.DISABLED;
+    if (newReply && settings.store.shouldMention === MentionOptions.NO_REPLY_MENTION_PLUGIN && Settings.plugins.NoReplyMention?.enabled) {
         const prefs = Settings.plugins.NoReplyMention;
         const users = String(prefs.userList ?? "").split(/[\s,]+/);
         const roles = String(prefs.roleList ?? "").split(/[\s,]+/);
-        const member = channel.guild_id && roles.some(Boolean) && GuildStore.getGuild(channel.guild_id)?.members?.find(
+        const current = memberRoles.get(channel.guild_id + ":" + next.author.id);
+        const member = current === undefined && channel.guild_id && roles.some(Boolean) && GuildStore.getGuild(channel.guild_id)?.members?.find(
             (m: any) => (m.user?.id ?? m.user_id) === next.author.id
         );
-        const assigned = member?.roles ?? next.member?.roles;
+        const assigned = current === undefined ? member?.roles ?? next.member?.roles : current;
         const listed = users.includes(next.author.id) || Boolean(channel.guild_id && assigned?.some((id: string) => roles.includes(id)));
         mention = (prefs.shouldPingListed ?? true) === listed;
     }
@@ -106,7 +128,9 @@ function onKeyDown(event: KeyboardEvent) {
     const children: Equicord.UiNode[] = [];
     if (!edit) children.push({ type: "text", text: next.content?.slice(0, 240) || "Attachment", color: "muted" });
     children.push({ type: "input", id: edit ? `edit-${next.id}` : "reply", value: draft, multiline: true, action: "draft" });
-    if (!edit && channel.guild_id && next.author.id !== viewer) {
+    const dmToggle = (channel.type === 1 || channel.type === 3)
+        && Settings.plugins.NoReplyMention?.enabled && Settings.plugins.NoReplyMention.dmMentionToggle !== false;
+    if (!edit && (channel.guild_id || dmToggle) && next.author.id !== viewer) {
         children.push({ type: "switch", id: `ping-${next.id}`, label: "Mention author", value: mention, action: "mention" });
     }
     const body: Equicord.UiNode = { type: "stack", gap: 8, children };
@@ -123,8 +147,7 @@ function onKeyDown(event: KeyboardEvent) {
         onClose() {
             if (modal !== handle) return;
             modal = undefined;
-            target = undefined;
-            draft = "";
+            close();
         },
         async onAction(action, value) {
             if (modal !== handle || !target || busy) return;
@@ -180,11 +203,16 @@ definePlugin({
     },
     stop() {
         removeKeyListener("keydown", onKeyDown);
+        memberRoles.clear();
         close();
     },
     gateway: {
+        ...roleEvents,
         "equicord:channel-select": close,
-        READY: close,
+        READY(data, event) {
+            roleEvents.READY(data, event);
+            close();
+        },
         MESSAGE_DELETE({ id }: { id: string }) {
             if (id === target?.id) close();
         },

@@ -156,10 +156,9 @@ function getIgnoredUsers(): Set<string> {
 
 function shouldAutoTranslate(msg: Record<string, any>): boolean {
     if (msg?.deleted || !msg?.id || !msg?.content || typeof msg.content !== "string") return false;
-    const text = msg.content.trim();
-    if (!text) return false;
+    if (!msg.content.trim()) return false;
     const messageId = String(msg.id);
-    if (failed.get(messageId) === text) return false;
+    if (failed.get(messageId) === msg.content) return false;
 
     if (!settings.store.autoTranslate) return false;
     const channelId = msg.channel_id ? String(msg.channel_id) : undefined;
@@ -196,11 +195,11 @@ async function fetchTranslation(text: string, targetLang: string): Promise<Trans
 
 async function autoTranslateMessage(msg: Record<string, any>): Promise<void> {
     const messageId = String(msg.id);
-    const text = String(msg.content).trim();
+    const text = String(msg.content);
 
     if (inProgress.get(messageId)?.text === msg.content) return;
 
-    const request = { text: String(msg.content) };
+    const request = { text };
     inProgress.set(messageId, request);
     try {
         const targetLang = settings.store.targetLanguage.trim().toLowerCase() || "en";
@@ -298,7 +297,12 @@ definePlugin({
     gateway: {
         READY: resetTranslations,
         MESSAGE_UPDATE(data) {
-            if (typeof data.content === "string") forgetTranslation(data.id);
+            if (typeof data.content !== "string") return;
+            const cached = messageCache.get(data.id);
+            if (cached && cached.original === data.content) cached.replaced = false;
+            else messageCache.delete(data.id);
+            if (inProgress.get(data.id)?.text !== data.content) inProgress.delete(data.id);
+            if (failed.get(data.id) !== data.content) failed.delete(data.id);
         },
         MESSAGE_DELETE(data) {
             forgetTranslation(data.id);

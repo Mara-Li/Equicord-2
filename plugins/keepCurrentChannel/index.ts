@@ -26,6 +26,10 @@ function restore() {
     if (openChannel?.(pending.channelId, guildId)) pending = undefined;
 }
 
+function restoreChannel({ id }: { id: string }) {
+    if (pending?.channelId === id) restore();
+}
+
 function save(data: PreviousChannel) {
     previous = data;
     pending = undefined;
@@ -54,11 +58,13 @@ definePlugin({
         GUILD_CREATE({ id }) {
             if (pending?.guildId === id || pending?.guildId === "@favorites") restore();
         },
-        CHANNEL_CREATE({ id }) {
-            if (pending?.channelId === id) restore();
-        },
-        THREAD_CREATE({ id }) {
-            if (pending?.channelId === id) restore();
+        CHANNEL_CREATE: restoreChannel,
+        CHANNEL_UPDATE: restoreChannel,
+        THREAD_CREATE: restoreChannel,
+        THREAD_UPDATE: restoreChannel,
+        READY_SUPPLEMENTAL: restore,
+        THREAD_LIST_SYNC() {
+            if (pending?.channelId) restore();
         },
     },
 

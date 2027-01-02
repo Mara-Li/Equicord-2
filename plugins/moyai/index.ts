@@ -152,7 +152,7 @@ definePlugin({
         },
         RELATIONSHIP_UPDATE(r: { id?: string; type?: number; user?: { id?: string } }) {
             const id = r?.id ?? r?.user?.id;
-            if (typeof id === "string") {
+            if (typeof id === "string" && r.type != null) {
                 if (r.type === 2) blockedUsers.add(id);
                 else blockedUsers.delete(id);
             }

@@ -568,6 +568,7 @@ declare namespace Equicord {
         readonly tts?: boolean;
         readonly stickerIds?: string[];
         readonly messageReference?: { channel_id: string; message_id: string };
+        readonly allowedMentions?: { parse?: string[]; users?: string[]; roles?: string[]; replied_user?: boolean } | null;
         nonce: string;
         /** Added to the flags Discord gets, such as 4096 for a silent message or 4 to hide embeds. */
         flags: number;
@@ -1800,6 +1801,7 @@ declare const equicord: {
         relationship(userId: string): Record<string, any> | undefined;
         friends(): Record<string, any>[];
         blocked(): Record<string, any>[];
+        ignored(): Record<string, any>[];
         pendingRequests(): Record<string, any>[];
         voiceState(userId: string): Record<string, any> | undefined;
         voiceChannelUsers(channelId: string): Record<string, any>[];

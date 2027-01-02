@@ -75,7 +75,7 @@ function showAsset(title: string, url?: string) {
     });
 }
 
-function getGuildId(event: Equicord.UiClickEvent): string | undefined {
+function getGuildId(event: Pick<Equicord.UiClickEvent, "guildId" | "channelId">): string | undefined {
     return event.guildId || (event.channelId && ChannelStore.getChannel(event.channelId)?.guild_id);
 }
 
@@ -91,11 +91,12 @@ async function fetchUserAsset(event: Equicord.UiClickEvent, kind: "avatar" | "de
         return;
     }
     let user = UserStore.getUser(id);
-    let member = guildId && GuildStore.getGuild(guildId)?.members?.find((item: any) => item?.user?.id === id || item?.user_id === id);
+    let member = guildId && (GuildStore.getGuild(guildId)?.members?.find((item: any) => item?.user?.id === id || item?.user_id === id)
+        ?? equicord.stores.profile(id, guildId)?.guild_member);
     try {
         if (
-            !user
-            || (kind === "decoration" && !user.avatar_decoration_data && !user.avatar_decoration)
+            (kind === "avatar" && !user)
+            || (kind === "decoration" && !user?.avatar_decoration_data && !user?.avatar_decoration)
             || (kind === "member" && !member?.avatar)
         ) {
             const { body } = await RestAPI.get({
@@ -147,8 +148,9 @@ async function showGroupIcon(event: Equicord.UiClickEvent) {
 }
 
 const UserContext: NavContextMenuPatchCallback = (children, context) => {
-    const { userId, guildId } = context;
+    const { userId } = context;
     if (!userId) return;
+    const guildId = getGuildId(context);
     const member = guildId && GuildStore.getGuild(guildId)?.members?.find((item: any) => item?.user?.id === userId || item?.user_id === userId);
     const user = UserStore.getUser(userId);
     const group: Equicord.ContextMenuRow[] = [
@@ -237,7 +239,7 @@ definePlugin({
                 type: "button", id: "avatar", label: "View Avatar", size: "small",
                 action: userAvatar(userId, user),
             }];
-            const banner = profile?.user_profile?.banner ?? user.banner;
+            const banner = profile?.user_profile?.banner === undefined ? user.banner : profile.user_profile.banner;
             if (banner) children.push({
                 type: "button", id: "banner", label: "View Banner", size: "small",
                 action: assetUrl(`banners/${userId}`, banner),

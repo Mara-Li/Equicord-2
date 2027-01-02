@@ -4,17 +4,25 @@ import { showNotification } from "@api/Notifications";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
-import { GuildStore } from "@api/Stores";
+import { ChannelStore, GuildStore, UserStore } from "@api/Stores";
 import { getCachedUser } from "@api/Users";
 import { Devs } from "@utils/constants";
+import { uniqueUsername } from "@utils/discord";
 import { log } from "@utils/Logger";
 import { openUserProfile } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
+
+import { openDmForUser } from "../friendTags/search";
 
 const settings = definePluginSettings({
     notices: {
         type: OptionType.BOOLEAN,
         description: "Also show a notice at the top of your screen when removed (use this if you don't want to miss any notifications).",
+        default: false,
+    },
+    openDms: {
+        type: OptionType.BOOLEAN,
+        description: "Open DMs instead of the user's profile when clicking a notification.",
         default: false,
     },
     offlineRemovals: {
@@ -47,6 +55,11 @@ const settings = definePluginSettings({
         description: "Notify when a role is removed from you",
         default: true,
     },
+    addedRoles: {
+        type: OptionType.BOOLEAN,
+        description: "Notify when a role is given to you",
+        default: true,
+    },
 });
 
 type Lists = {
@@ -59,7 +72,7 @@ type Lists = {
 interface Relationship {
     id: string;
     type: number;
-    user?: { username: string; };
+    user?: { username: string; discriminator?: string; };
 }
 
 interface Group {
@@ -71,8 +84,15 @@ interface Group {
     recipient_ids?: string[];
 }
 
+interface Member {
+    user_id?: string;
+    user?: { id: string; };
+    roles?: string[];
+}
+
 interface Guild {
     id: string;
+    members?: Member[];
     name?: string;
     icon?: string | null;
     properties?: { name: string; icon?: string | null; };
@@ -81,11 +101,11 @@ interface Guild {
 
 interface Ready {
     user?: { id: string; };
-    users?: { id: string; username: string; }[];
+    users?: { id: string; username: string; discriminator?: string; }[];
     guilds?: Guild[];
     private_channels?: Group[];
     relationships?: Relationship[];
-    merged_members?: { user_id?: string; user?: { id: string; }; roles?: string[]; }[][];
+    merged_members?: Member[][];
 }
 
 let me: string | undefined;
@@ -98,7 +118,7 @@ let initialCheck: number | undefined;
 const selfRemoved = new Set<string>();
 const selfRemovedTimers = new Map<string, number>();
 const guildRoles = new Map<string, string[]>();
-const selfRemovedRoles = new Set<string>();
+const selfChangedRoles = new Set<string>();
 
 function clearAccount() {
     for (const timer of selfRemovedTimers.values()) clearTimeout(timer);
@@ -110,22 +130,36 @@ function clearAccount() {
     lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
 }
 
+function ownRoles(members?: Member[], id?: string) {
+    if (!id) return;
+    const roles = members?.find(m => (m.user_id ?? m.user?.id) === id)?.roles;
+    if (Array.isArray(roles)) return roles.map(String);
+}
+
+function roleChanges(previous: string[], current: string[]) {
+    const before = new Set(previous);
+    const after = new Set(current);
+    return [previous.filter(id => !after.has(id)), current.filter(id => !before.has(id))];
+}
+
 function notify(text: string, userId?: string, iconUrl?: string) {
     const user = userId && getCachedUser(userId);
     const icon = iconUrl ?? (user && user.avatar ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png` : undefined);
+    const { openDms } = settings.store;
     showNotification({
         title: "Relationship Notifier", body: text, icon,
-        onClick: userId ? () => openUserProfile?.(userId) : undefined,
+        onClick: userId ? () => openDms ? openDmForUser(userId) : openUserProfile?.(userId) : undefined,
     });
     if (settings.store.notices) showNotice({ message: text, color: "WARNING" });
 }
 
 async function notifyUser(id: string, name: string | undefined, text: (name: string) => string) {
+    name = uniqueUsername(UserStore.getUser(id)) ?? name;
     if (name) return notify(text(name), id);
     const current = generation;
     const user = await RestAPI.get(`/users/${id}`).then(res => res.body).catch(() => undefined);
     if (current !== generation) return;
-    notify(text(user?.username ?? id), id, user?.avatar ? `https://cdn.discordapp.com/avatars/${id}/${user.avatar}.png` : undefined);
+    notify(text(uniqueUsername(user) ?? id), id, user?.avatar ? `https://cdn.discordapp.com/avatars/${id}/${user.avatar}.png` : undefined);
 }
 
 function save() {
@@ -139,14 +173,26 @@ function save() {
     ]).catch(error => log.warn("Could not save relationships", error));
 }
 
-function groupName(group: Group, users?: Map<string, string>) {
+function groupName(group: Group, users?: Map<string, { username: string }>) {
     if (group.name) return group.name;
     if (group.recipients?.length) return group.recipients.map(r => r.username).join(", ");
-    return (group.recipient_ids ?? []).map(id => users?.get(id) ?? getCachedUser(id)?.username).filter(Boolean).join(", ");
+    return (group.recipient_ids ?? [])
+        .map(id => users?.get(id)?.username ?? UserStore.getUser(id)?.username ?? getCachedUser(id)?.username)
+        .filter(Boolean).join(", ");
+}
+
+function refreshGroup(id: string, update?: Group) {
+    if (!(id in lists.groups)) return;
+    const channel = { id, type: 3, ...ChannelStore.getChannel(id), ...update };
+    const name = groupName(channel);
+    if (name) lists.groups[id] = name;
+    if (channel.icon) groupIcons.set(id, `https://cdn.discordapp.com/channel-icons/${id}/${channel.icon}.png`);
+    else if (channel.icon === null) groupIcons.delete(id);
+    save();
 }
 
 function track({ id, type, user }: Relationship) {
-    const name = user?.username || lists.friends[id] || lists.requests[id] || getCachedUser(id)?.username || "";
+    const name = uniqueUsername(user) || lists.friends[id] || lists.requests[id] || getCachedUser(id)?.username || "";
     delete lists.friends[id];
     delete lists.requests[id];
     if (type === 1) lists.friends[id] = name;
@@ -202,7 +248,7 @@ async function syncAndRunChecks(ready?: Ready) {
         guildIcons.clear();
         groupIcons.clear();
         lists = { guilds: {}, groups: {}, friends: {}, requests: {} };
-        const users = new Map(ready?.users?.map(u => [u.id, u.username]));
+        const users = new Map(ready?.users?.map(u => [u.id, u]));
         for (const g of guilds) {
             const old = oldGuilds?.get(g.id);
             const name = g.properties?.name ?? g.name ?? old?.name ?? legacy?.guilds[g.id];
@@ -218,8 +264,7 @@ async function syncAndRunChecks(ready?: Ready) {
             if (ch.icon) groupIcons.set(ch.id, `https://cdn.discordapp.com/channel-icons/${ch.id}/${ch.icon}.png`);
         }
         for (const rel of relationships) {
-            const username = users.get(rel.id);
-            track(!rel.user && username ? { ...rel, user: { username } } : rel);
+            track({ ...rel, user: rel.user ?? users.get(rel.id) });
         }
         save();
         if (!settings.store.offlineRemovals) return;
@@ -258,7 +303,7 @@ async function syncAndRunChecks(ready?: Ready) {
 
 definePlugin({
     name: "RelationshipNotifier",
-    description: "Notifies you when a friend, group chat, or server removes you.",
+    description: "Notifies you when a friend, group chat, or server removes you, or when your server roles change.",
     authors: [Devs.nick],
     isVencord: true,
     tags: ["Friends", "Notifications"],
@@ -273,19 +318,21 @@ definePlugin({
         clearTimeout(initialCheck);
         initialCheck = undefined;
         guildRoles.clear();
-        selfRemovedRoles.clear();
+        selfChangedRoles.clear();
         clearAccount();
     },
     onBeforeRestRequest(request) {
         const member = /\/guilds\/(\d+)\/members\/(\d+|@me)(?:\/roles\/(\d+))?(?:\?|$)/.exec(request.url);
         if (member && (member[2] === "@me" || member[2] === me)) {
             const [, guildId, , roleId] = member;
-            const removed = request.method === "DELETE" && roleId
-                ? [roleId]
-                : request.method === "PATCH" && Array.isArray(request.body?.roles)
-                    ? (guildRoles.get(guildId) ?? []).filter(id => !request.body.roles.includes(id))
-                    : [];
-            for (const id of removed) selfRemovedRoles.add(`${guildId}:${id}`);
+            const previous = guildRoles.get(guildId);
+            if (!previous) return;
+            if (roleId) {
+                const method = previous.includes(roleId) ? "DELETE" : "PUT";
+                if (request.method === method) selfChangedRoles.add(`${guildId}:${roleId}`);
+            } else if (request.method === "PATCH" && Array.isArray(request.body?.roles)) {
+                for (const id of roleChanges(previous, request.body.roles).flat()) selfChangedRoles.add(`${guildId}:${id}`);
+            }
             return;
         }
         if (request.method !== "DELETE") return;
@@ -306,10 +353,10 @@ definePlugin({
             initialCheck = undefined;
             if (me !== data.user?.id) clearAccount();
             guildRoles.clear();
-            selfRemovedRoles.clear();
+            selfChangedRoles.clear();
             data?.guilds?.forEach((guild, i) => {
-                const self = data.merged_members?.[i]?.find(m => (m.user_id ?? m.user?.id) === data.user?.id);
-                if (self?.roles) guildRoles.set(guild.id, self.roles.map(String));
+                const roles = ownRoles(data.merged_members?.[i], data.user?.id) ?? ownRoles(guild.members, data.user?.id);
+                if (roles) guildRoles.set(guild.id, roles);
             });
             void syncAndRunChecks(data);
         },
@@ -319,25 +366,38 @@ definePlugin({
             guildRoles.set(guild_id, roles.map(String));
             save();
             const name = lists.guilds[guild_id];
-            if (!settings.store.roles || !previous || name == null) return;
-            const removed = previous.filter(id => !roles.includes(id) && !selfRemovedRoles.delete(`${guild_id}:${id}`));
-            if (!removed.length) return;
+            if (!previous || name == null) return;
+            const [removed, added] = roleChanges(previous, roles).map(ids =>
+                ids.filter(id => !selfChangedRoles.delete(`${guild_id}:${id}`))
+            );
+            if (!removed.length && !added.length) return;
             const guildRolesList: { id: string; name: string; }[] = GuildStore.getGuild(guild_id)?.roles ?? [];
-            const names = removed.map(id => `"${guildRolesList.find(r => r.id === id)?.name ?? id}"`);
-            notify(`You lost the role(s) ${names.join(", ")} in ${name}`, undefined, guildIcons.get(guild_id));
+            const names = new Map(guildRolesList.map(role => [role.id, role.name]));
+            for (const [ids, enabled, action] of [
+                [removed, settings.store.roles, "lost"],
+                [added, settings.store.addedRoles, "were given"],
+            ] as const) {
+                if (!enabled || !ids.length) continue;
+                const labels = ids.map(id => `"${names.get(id) ?? id}"`);
+                const count = ids.length === 1 ? "1 role" : `${ids.length} roles`;
+                notify(`You ${action} ${count} in ${name}: ${labels.join(", ")}`, undefined, guildIcons.get(guild_id));
+            }
         },
         GUILD_CREATE(guild: Guild) {
             const name = guild.properties?.name ?? guild.name;
             if (guild.unavailable || !name) return;
             lists.guilds[guild.id] = name;
+            const roles = ownRoles(guild.members, me);
+            if (roles) guildRoles.set(guild.id, roles);
             const icon = guild.properties?.icon ?? guild.icon;
             if (icon) guildIcons.set(guild.id, `https://cdn.discordapp.com/icons/${guild.id}/${icon}.png`);
             save();
         },
         GUILD_UPDATE(guild: { id: string; name?: string; icon?: string | null; }) {
-            if (!guild?.id || !guild.name || !(guild.id in lists.guilds)) return;
-            lists.guilds[guild.id] = guild.name;
+            if (!guild?.id || !(guild.id in lists.guilds) || (!guild.name && guild.icon === undefined)) return;
+            if (guild.name) lists.guilds[guild.id] = guild.name;
             if (guild.icon) guildIcons.set(guild.id, `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png`);
+            else if (guild.icon === null) guildIcons.delete(guild.id);
             save();
         },
         GUILD_DELETE({ id, unavailable }: { id: string; unavailable?: boolean; }) {
@@ -357,23 +417,24 @@ definePlugin({
             save();
         },
         CHANNEL_UPDATE(channel: Group) {
-            if (channel.type !== 3 || !(channel.id in lists.groups)) return;
-            const updated = groupName(channel);
-            if (updated) lists.groups[channel.id] = updated;
-            if (channel.icon) groupIcons.set(channel.id, `https://cdn.discordapp.com/channel-icons/${channel.id}/${channel.icon}.png`);
-            save();
+            refreshGroup(channel.id, channel);
         },
         CHANNEL_DELETE({ id, type }: Group) {
             if (type === 3) leftGroup(id);
         },
+        CHANNEL_RECIPIENT_ADD({ channel_id }: { channel_id: string; }) {
+            refreshGroup(channel_id);
+        },
         CHANNEL_RECIPIENT_REMOVE({ channel_id, user }: { channel_id: string; user: { id: string; }; }) {
             if (user.id === me) leftGroup(channel_id);
+            else refreshGroup(channel_id);
         },
         RELATIONSHIP_ADD(relationship: Relationship) {
             track(relationship);
             save();
         },
         RELATIONSHIP_UPDATE(relationship: Relationship) {
+            if (relationship.type == null) return;
             track(relationship);
             save();
         },

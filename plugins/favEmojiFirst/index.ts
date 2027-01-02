@@ -11,7 +11,10 @@ const ALIAS_KEY = "FavoriteEmojiFirst_aliases";
 const UPSTREAM_ALIAS_KEY = "emoji-aliases";
 const ALIAS_NAME_RE = /^[a-z0-9_]{2,32}$/;
 
-let aliasMap: Record<string, string> = Object.create(null);
+type EmojiRef = { kind: "custom"; name: string; id: string; animated?: boolean }
+    | { kind: "unicode"; name: string; surrogates?: string };
+
+let aliasMap: Record<string, EmojiRef> = Object.create(null);
 let draftAlias = "";
 let draftEmoji = "";
 let active = false;
@@ -32,27 +35,30 @@ function validateAlias(input: string): string | null {
 }
 
 function persistAliases(): void {
-    void DataStore.set(UPSTREAM_ALIAS_KEY, Object.fromEntries(Object.entries(aliasMap).map(([alias, target]) => {
-        const custom = target.match(/^<(a?):([a-zA-Z0-9_]+):(\d+)>$/);
-        return [alias, custom
-            ? { kind: "custom", id: custom[3], name: custom[2], animated: !!custom[1] }
-            : { kind: "unicode", name: target, surrogates: target }];
-    })));
+    void DataStore.set(UPSTREAM_ALIAS_KEY, aliasMap);
 }
 
-function sameEmoji(a: string, b: string): boolean {
-    const id = a.match(/^<a?:\w+:(\d+)>$/)?.[1];
-    return a === b || (id !== undefined && id === b.match(/^<a?:\w+:(\d+)>$/)?.[1]);
+function emojiRef(target: string): EmojiRef {
+    const custom = target.match(/^<(a?):(\w+):(\d+)>$/);
+    return custom
+        ? { kind: "custom", id: custom[3], name: custom[2], animated: !!custom[1] }
+        : { kind: "unicode", name: target, surrogates: target };
 }
 
-function saveAlias(key: string, target: string): boolean {
-    if (Object.hasOwn(aliasMap, key) && !sameEmoji(aliasMap[key], target)) {
+function emojiText(ref: EmojiRef): string | undefined {
+    return ref.kind === "custom" ? `<${ref.animated ? "a" : ""}:${ref.name}:${ref.id}>` : ref.surrogates;
+}
+
+function saveAlias(key: string, target: EmojiRef, previous?: string): boolean {
+    const existing = aliasMap[key];
+    const duplicate = existing && (target.kind === "custom"
+        ? existing.kind !== "custom" || existing.id !== target.id
+        : existing.kind !== "unicode" || (existing.surrogates ?? existing.name) !== (target.surrogates ?? target.name));
+    if (duplicate) {
         showToast?.("Duplicate alias", "warning");
         return false;
     }
-    for (const [alias, emoji] of Object.entries(aliasMap)) {
-        if (alias !== key && sameEmoji(emoji, target)) delete aliasMap[alias];
-    }
+    if (previous) delete aliasMap[previous];
     aliasMap[key] = target;
     persistAliases();
     return true;
@@ -62,15 +68,16 @@ function expandAliases(content: string): string {
     if (!content || Object.keys(aliasMap).length === 0) return content;
     return content.replace(/<a?:[a-zA-Z0-9_]+:\d+>|:([a-z0-9_]{2,32}):/gi, (full, name?: string) => {
         if (!name) return full;
-        const key = name.toLowerCase();
-        return Object.hasOwn(aliasMap, key) ? aliasMap[key] : full;
+        const ref = aliasMap[name.toLowerCase()];
+        return ref ? emojiText(ref) ?? full : full;
     });
 }
 
-function editAlias(target: string, existing?: string) {
+function editAlias(ref: EmojiRef, existing?: string) {
+    const target = emojiText(ref) ?? ref.name;
     let input = existing ?? "";
     const modal = openModal({
-        title: existing ? "Edit alias" : "Set alias",
+        title: existing ? "Edit alias" : "Add alias",
         size: "sm",
         body: {
             type: "stack",
@@ -87,7 +94,7 @@ function editAlias(target: string, existing?: string) {
             const key = normalizeAlias(input);
             const error = validateAlias(input);
             if (error) return showToast?.(error, "warning");
-            if (!saveAlias(key, target)) return;
+            if (!saveAlias(key, ref, existing)) return;
             modal.close();
             showToast?.(`Alias set for ${target}.`, "success");
         },
@@ -106,7 +113,7 @@ const settings = definePluginSettings({
                     gap: 8,
                     justify: "between",
                     children: [
-                        { type: "text", text: `:${alias}: → ${target}`, size: 13 },
+                        { type: "text", text: `:${alias}: → ${emojiText(target) ?? target.name}`, size: 13 },
                         {
                             type: "button",
                             id: `edit-alias-${alias}`,
@@ -187,7 +194,7 @@ const settings = definePluginSettings({
                     return;
                 }
                 const key = normalizeAlias(draftAlias);
-                if (!saveAlias(key, target)) return;
+                if (!saveAlias(key, emojiRef(target))) return;
                 draftAlias = "";
                 draftEmoji = "";
                 showToast?.(`Alias set: :${key}: -> ${target}`, "success");
@@ -256,59 +263,66 @@ definePlugin({
         const saved = await DataStore.get<Record<string, any>>(UPSTREAM_ALIAS_KEY)
             ?? await DataStore.get<Record<string, any>>(ALIAS_KEY);
         if (!active || runId !== currentRunId) return;
-        for (const [k, v] of Object.entries(saved ?? {})) {
+        const entries = saved && typeof saved === "object" && !Array.isArray(saved) ? Object.entries(saved) : [];
+        for (const [k, v] of entries) {
             if (!ALIAS_NAME_RE.test(k)) continue;
-            if (typeof v === "string") aliasMap[k] = v;
-            else if (v?.kind === "custom" && v.id && v.name) {
-                aliasMap[k] = `<${v.animated ? "a" : ""}:${v.name}:${v.id}>`;
-            } else if (v?.kind === "unicode" && (v.surrogates || v.name)) {
-                aliasMap[k] = String(v.surrogates || v.name);
+            if (typeof v === "string") {
+                aliasMap[k] = emojiRef(v);
+                continue;
+            }
+            if (typeof v?.name !== "string" || !v.name) continue;
+            if (v.id != null && typeof v.id !== "string") continue;
+            if (v.animated != null && typeof v.animated !== "boolean") continue;
+            if (v.surrogates != null && typeof v.surrogates !== "string") continue;
+            if (v.kind === "custom" && v.id) {
+                aliasMap[k] = v;
+            } else if (v.kind === "unicode") {
+                const name = normalizeAlias(v.name);
+                const surrogates = v.surrogates ?? name.match(/\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}|\u200D\p{Extended_Pictographic})*/u)?.[0]
+                    ?? equicord.native.emojiForShortcode?.(name);
+                aliasMap[k] = { kind: "unicode", name, surrogates };
             }
         }
 
         const menuItem = {
             id: "vc-emoji-alias-set",
-            label: "Set alias",
-            render({ emojiId, selectedText, channelId, messageId }: Equicord.ContextMenuContext) {
+            label: "Add alias",
+            render({ emojiId, stickerId, attachmentId, selectedText, channelId, messageId }: Equicord.ContextMenuContext) {
+                if (stickerId || attachmentId) return null;
                 const raw = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
                 const message = raw?.message_snapshots?.[0]?.message ?? raw;
                 const content: string = typeof message?.content === "string" ? message.content : "";
                 const targets = new Map<string, string>();
-                if (emojiId) {
-                    let emoji = message?.reactions?.find((r: any) => r.emoji?.id === emojiId)?.emoji;
-                    if (!emoji) {
-                        for (const guild of GuildStore.getGuilds()) {
-                            emoji = guild.emojis?.find((e: any) => e.id === emojiId);
-                            if (emoji) break;
-                        }
+                const url = selectedText?.trim().match(/^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/emojis\/(\d{17,20})\.(gif|webp|png|jpe?g)(?:\?\S*)?$/i);
+                const selected = emojiId ?? url?.[1];
+                if (selected) {
+                    let emoji;
+                    for (const guild of GuildStore.getGuilds()) {
+                        emoji = guild.emojis?.find((e: any) => e.id === selected);
+                        if (emoji?.name) break;
                     }
-                    const token = content.match(/<a?:\w+:\d+>/g)?.find((s: string) => s.endsWith(`:${emojiId}>`));
-                    if (emoji?.name) targets.set(emojiId, `<${emoji.animated ? "a" : ""}:${emoji.name}:${emojiId}>`);
-                    else if (token) targets.set(emojiId, token);
+                    emoji ??= message?.reactions?.find((r: any) => r.emoji?.id === selected)?.emoji;
+                    const token = content.match(/<a?:\w+(?:~\d+)?:\d+>/g)?.find(s => s.endsWith(`:${selected}>`));
+                    const link = url?.[1] === selected ? url : undefined;
+                    const params = link && URL.parse(link[0])?.searchParams;
+                    const animated = emoji?.animated || token?.startsWith("<a:") || link?.[2].toLowerCase() === "gif" || params?.get("animated") === "true";
+                    const name = emoji?.name || token?.match(/^<a?:(\w+)/)?.[1] || params?.get("name")?.replace(/[^a-zA-Z0-9_]/g, "");
+                    if (name || link) targets.set(selected, `<${animated ? "a" : ""}:${name || `emoji_${selected.slice(-4)}`}:${selected}>`);
                 } else {
-                    const source = selectedText || content;
-                    const url = selectedText?.trim().match(/^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/emojis\/(\d{17,20})\.(gif|webp|png)(?:\?\S*)?$/i);
-                    if (url) {
-                        const [, id, ext] = url;
-                        const params = URL.parse(url[0])?.searchParams;
-                        const animated = ext === "gif" || params?.get("animated") === "true";
-                        const name = params?.get("name")?.replace(/[^a-zA-Z0-9_]/g, "") || `emoji_${id.slice(-4)}`;
-                        targets.set(id, `<${animated ? "a" : ""}:${name}:${id}>`);
-                    } else {
-                        const tokens = /<a?:\w+:(\d+)>|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}|\u200D\p{Extended_Pictographic})*/gu;
-                        for (const [token, id] of source.matchAll(tokens)) targets.set(id ?? token, token);
+                    const tokens = /<a?:\w+(?:~\d+)?:(\d+)>|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}|\u200D\p{Extended_Pictographic})*/gu;
+                    for (const [token, id] of (selectedText || content).matchAll(tokens)) {
+                        targets.set(id ?? token, id ? token.replace(/~\d+:/, ":") : token);
                     }
                 }
                 if (!targets.size) return null;
                 const favorites = new Set(FrecencyStore.getCurrentValue()?.favoriteEmojis.emojis);
                 const items = [...targets].sort(([a], [b]) => Number(favorites.has(b)) - Number(favorites.has(a)))
-                    .map(([id, target], index) => {
-                        const existing = Object.keys(aliasMap).find(key => sameEmoji(aliasMap[key], target));
+                    .map(([, target], index) => {
                         const name = target.match(/^<a?:(\w+):\d+>$/)?.[1];
                         return {
                             id: `alias-${index}`,
-                            label: existing ? `Edit alias :${existing}:` : `Set alias for ${name ? `:${name}:` : target}`,
-                            onClick: () => editAlias(target, existing),
+                            label: `Add alias for ${name ? `:${name}:` : target}`,
+                            onClick: () => editAlias(emojiRef(target)),
                         };
                     });
                 return items.length === 1 ? { label: items[0].label, onClick: items[0].onClick } : { children: items };

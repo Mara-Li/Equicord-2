@@ -33,8 +33,9 @@ function keepImageLinkVisible(msg: Record<string, any>, partial: boolean) {
 function showLinks(message: Record<string, any>, partial: boolean) {
     let changed = keepImageLinkVisible(message, partial);
     if (keepImageLinkVisible(message.referenced_message, false)) changed = message;
-    if (Array.isArray(message.message_snapshots)) {
-        for (const snapshot of message.message_snapshots) {
+    for (const source of [message, message.referenced_message]) {
+        if (!Array.isArray(source?.message_snapshots)) continue;
+        for (const snapshot of source.message_snapshots) {
             if (keepImageLinkVisible(snapshot?.message, false)) changed = message;
         }
     }

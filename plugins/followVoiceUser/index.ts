@@ -92,7 +92,7 @@ definePlugin({
             } catch {}
         },
         RELATIONSHIP_UPDATE(data: { id?: string; type?: number }) {
-            if (followed && data.id === followed.userId && data.type !== 1) followed = null;
+            if (followed && data.id === followed.userId && data.type !== undefined && data.type !== 1) followed = null;
         },
         RELATIONSHIP_REMOVE(data: { id?: string | number }) {
             const removedId = data?.id !== undefined ? String(data.id) : "";

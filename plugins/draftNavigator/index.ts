@@ -1,6 +1,7 @@
 import { addChatBarButton } from "@api/ChatButtons";
 import { ChannelStore, DraftStore, GuildStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
+import { memberEvents } from "@utils/memberEvents";
 import { openModal } from "@utils/modal";
 import { openChannel } from "@utils/native";
 import definePlugin from "@utils/types";
@@ -18,6 +19,7 @@ let removeBtn: (() => void) | undefined;
 let modal: Equicord.CustomModalHandle | undefined;
 let search = "";
 let account: string | undefined;
+const recipientNames = new Map<string, string>();
 
 function getChannelDetails(channel: any, channelId: string) {
     if (!channel) {
@@ -29,7 +31,9 @@ function getChannelDetails(channel: any, channelId: string) {
         const recipients = (Array.isArray(members) ? members : []).map(recipient => {
             const id = recipient?.id ?? recipient;
             const user = UserStore.getUser(id) ?? recipient;
-            return user?.global_name || user?.username || String(id);
+            const name = user?.global_name || user?.username || String(id);
+            if (!channel.name) recipientNames.set(id, name);
+            return name;
         }).join(", ");
         return {
             name: channel.name || recipients || "Direct message",
@@ -44,6 +48,7 @@ function getChannelDetails(channel: any, channelId: string) {
 }
 
 function getDrafts(): DraftEntry[] {
+    recipientNames.clear();
     if (!UserStore.getCurrentUser()?.id) return [];
     const drafts: DraftEntry[] = [];
     for (const { channelId, draft, timestamp } of DraftStore.getDrafts()) {
@@ -109,6 +114,7 @@ function buildBody(): Equicord.UiNode {
 function closeDraftNavigator() {
     modal?.close();
     modal = undefined;
+    recipientNames.clear();
     account = undefined;
     search = "";
 }
@@ -117,6 +123,16 @@ function refreshDrafts() {
     if (!modal) return;
     if (account !== UserStore.getCurrentUser()?.id) return closeDraftNavigator();
     modal.update({ body: buildBody() });
+}
+
+function recipientChanged(id?: string) {
+    if (!id || !recipientNames.has(id)) return false;
+    const user = UserStore.getUser(id);
+    return user && recipientNames.get(id) !== (user.global_name || user.username || id);
+}
+
+function refreshRecipient(data: Record<string, any>) {
+    if (recipientChanged(data.author?.id ?? data.member?.user?.id ?? data.user?.id ?? data.id)) refreshDrafts();
 }
 
 function openDraftNavigator() {
@@ -143,6 +159,7 @@ function openDraftNavigator() {
         onClose() {
             if (modal !== opened) return;
             modal = undefined;
+            recipientNames.clear();
             account = undefined;
             search = "";
         },
@@ -183,16 +200,26 @@ definePlugin({
     },
 
     gateway: {
+        ...memberEvents((_, members) => {
+            if (recipientNames.size && members.some(m => recipientChanged(m?.user?.id))) refreshDrafts();
+        }),
         "equicord:draft-change": refreshDrafts,
         READY: refreshDrafts,
         READY_SUPPLEMENTAL: refreshDrafts,
         USER_UPDATE: refreshDrafts,
+        MESSAGE_CREATE: refreshRecipient,
+        VOICE_STATE_UPDATE: refreshRecipient,
+        RELATIONSHIP_ADD: refreshRecipient,
+        RELATIONSHIP_UPDATE: refreshRecipient,
         GUILD_CREATE: refreshDrafts,
         GUILD_UPDATE: refreshDrafts,
         GUILD_DELETE: refreshDrafts,
         CHANNEL_CREATE: refreshDrafts,
         CHANNEL_UPDATE: refreshDrafts,
         CHANNEL_DELETE: refreshDrafts,
+        CHANNEL_RECIPIENT_ADD: refreshDrafts,
+        CHANNEL_RECIPIENT_REMOVE: refreshDrafts,
+        THREAD_LIST_SYNC: refreshDrafts,
         THREAD_CREATE: refreshDrafts,
         THREAD_UPDATE: refreshDrafts,
         THREAD_DELETE: refreshDrafts,

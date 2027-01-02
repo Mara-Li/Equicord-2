@@ -23,13 +23,27 @@ function clearSpammerFlag(user: any): boolean {
     return changed;
 }
 
+function scrubThreadMember(entry: any): boolean {
+    const changed = clearSpammerFlag(entry?.member?.user);
+    return clearSpammerFlag(entry?.presence?.user) || changed;
+}
+
+function scrubThreads(threads: any): boolean {
+    if (!Array.isArray(threads)) return false;
+    let changed = false;
+    for (const thread of threads) {
+        if (scrubThreadMember(thread?.member)) changed = true;
+    }
+    return changed;
+}
+
 function scrubMessage(msg: any): boolean {
     if (!msg || typeof msg !== "object") return false;
     let changed = clearSpammerFlag(msg.author);
     if (clearSpammerFlag(msg.member?.user)) changed = true;
     if (clearSpammerFlag(msg.interaction?.user)) changed = true;
     if (clearSpammerFlag(msg.interaction?.member?.user)) changed = true;
-    if (clearSpammerFlag(msg.thread?.member?.member?.user)) changed = true;
+    if (scrubThreadMember(msg.thread?.member)) changed = true;
     for (let meta = msg.interaction_metadata; meta; meta = meta.triggering_interaction_metadata) {
         if (clearSpammerFlag(meta.user)) changed = true;
         if (clearSpammerFlag(meta.target_user)) changed = true;
@@ -70,6 +84,7 @@ function scrubUsers(users: any): boolean {
 
 function scrubGuild(data: any): boolean {
     let changed = scrubMembers(data?.members);
+    if (scrubThreads(data?.threads)) changed = true;
     if (scrubMembers(data?.presences)) changed = true;
     if (Array.isArray(data?.voice_states)) {
         for (const voice of data.voice_states) {
@@ -81,6 +96,17 @@ function scrubGuild(data: any): boolean {
 
 function scrubMerged(data: any): boolean {
     let changed = scrubMembers(data?.merged_presences?.friends);
+    for (const channels of [data?.private_channels, data?.lazy_private_channels]) {
+        if (!Array.isArray(channels)) continue;
+        for (const channel of channels) {
+            if (scrubUsers(channel?.recipients)) changed = true;
+        }
+    }
+    if (Array.isArray(data?.guilds)) {
+        for (const guild of data.guilds) {
+            if (scrubGuild(guild)) changed = true;
+        }
+    }
     for (const groups of [data?.merged_members, data?.merged_presences?.guilds]) {
         if (!Array.isArray(groups)) continue;
         for (const group of groups) {
@@ -125,11 +151,17 @@ definePlugin({
         RELATIONSHIP_ADD(data: any) {
             if (clearSpammerFlag(data?.user)) return data;
         },
+        RELATIONSHIP_UPDATE(data: any) {
+            if (clearSpammerFlag(data?.user)) return data;
+        },
         CHANNEL_CREATE(data: any) {
             if (scrubUsers(data?.recipients)) return data;
         },
         CHANNEL_UPDATE(data: any) {
             if (scrubUsers(data?.recipients)) return data;
+        },
+        CHANNEL_RECIPIENT_ADD(data: any) {
+            if (clearSpammerFlag(data?.user)) return data;
         },
         GUILD_MEMBER_ADD(data: any) {
             if (clearSpammerFlag(data?.user)) return data;
@@ -142,6 +174,12 @@ definePlugin({
         },
         GUILD_CREATE(data: any) {
             if (scrubGuild(data)) return data;
+        },
+        PASSIVE_UPDATE_V1(data: any) {
+            if (scrubGuild(data)) return data;
+        },
+        PASSIVE_UPDATE_V2(data: any) {
+            if (scrubGuild({ members: data?.updated_members, voice_states: data?.updated_voice_states })) return data;
         },
         GUILD_MEMBER_LIST_UPDATE(data: any) {
             if (!Array.isArray(data?.ops)) return;
@@ -165,12 +203,29 @@ definePlugin({
         MESSAGE_REACTION_ADD(data: any) {
             if (clearSpammerFlag(data?.member?.user)) return data;
         },
+        THREAD_CREATE(data: any) {
+            if (scrubThreadMember(data?.member)) return data;
+        },
+        THREAD_UPDATE(data: any) {
+            if (scrubThreadMember(data?.member)) return data;
+        },
+        THREAD_MEMBER_UPDATE(data: any) {
+            if (scrubThreadMember(data)) return data;
+        },
+        THREAD_LIST_SYNC(data: any) {
+            let changed = scrubThreads(data?.threads);
+            if (Array.isArray(data?.members)) {
+                for (const entry of data.members) {
+                    if (scrubThreadMember(entry)) changed = true;
+                }
+            }
+            if (changed) return data;
+        },
         THREAD_MEMBERS_UPDATE(data: any) {
             if (!Array.isArray(data?.added_members)) return;
             let changed = false;
             for (const entry of data.added_members) {
-                if (clearSpammerFlag(entry?.member?.user)) changed = true;
-                if (clearSpammerFlag(entry?.presence?.user)) changed = true;
+                if (scrubThreadMember(entry)) changed = true;
             }
             if (changed) return data;
         },
@@ -180,16 +235,6 @@ definePlugin({
         READY(data: any) {
             let changed = scrubUsers(data?.users);
             if (scrubMerged(data)) changed = true;
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (scrubGuild(g)) changed = true;
-                }
-            }
-            if (Array.isArray(data?.private_channels)) {
-                for (const c of data.private_channels) {
-                    if (scrubUsers(c?.recipients)) changed = true;
-                }
-            }
             if (Array.isArray(data?.relationships)) {
                 for (const r of data.relationships) {
                     if (clearSpammerFlag(r?.user)) changed = true;

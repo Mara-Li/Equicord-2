@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::api::settings_model;
 use crate::components::gpui::{self, Div, Gpui};
 use crate::components::plugin_modal::hex_to_hsla;
+use crate::patches::custom_user_colors;
 use crate::plugin_api::message_decorations::{hosts_views, request_redraw, typing_bar_box};
 use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value as FlowValue};
@@ -121,8 +122,9 @@ pub(crate) fn build_segments(native_runs: &[(String, bool)], state: &TypingState
         if !state.show_role_colors {
             return None;
         }
-        crate::patches::custom_user_colors::custom_color(&user.id.to_string())
-            .or_else(|| user.role_color.as_deref().and_then(hex_to_hsla))
+        let id = user.id.to_string();
+        let color = custom_user_colors::custom_color(&id).or_else(|| user.role_color.as_deref().and_then(hex_to_hsla));
+        custom_user_colors::edit_color(&id, color.is_some()).or(color)
     };
     let has_matched_name = native_runs
         .iter()

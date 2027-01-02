@@ -1,6 +1,7 @@
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migratePluginToSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { defaultAvatarIndex } from "@utils/mentionAccessory";
 import { setTypingTweaks } from "@utils/native";
 import { trackTyping } from "@utils/typing";
 import definePlugin, { OptionType } from "@utils/types";
@@ -34,22 +35,17 @@ const settings = definePluginSettings({
 
 const typing = trackTyping(refresh);
 
-function avatarUrlFor(userId: string, guildId: string | undefined, memberAvatar: string | null | undefined, userAvatar: string | null | undefined): string {
+function avatarUrlFor(userId: string, guildId: string | undefined, memberAvatar?: string | null, userAvatar?: string | null, discriminator?: string): string {
     if (guildId && memberAvatar) {
         const ext = memberAvatar.startsWith("a_") ? "gif" : "png";
         return `https://cdn.discordapp.com/guilds/${guildId}/users/${userId}/avatars/${memberAvatar}.${ext}?size=32`;
     }
-    const avatar = userAvatar ?? UserStore.getUser(userId)?.avatar;
+    const avatar = userAvatar === undefined ? UserStore.getUser(userId)?.avatar : userAvatar;
     if (avatar) {
         const ext = avatar.startsWith("a_") ? "gif" : "png";
         return `https://cdn.discordapp.com/avatars/${userId}/${avatar}.${ext}?size=32`;
     }
-    try {
-        const index = Number((BigInt(userId) >> 22n) % 6n);
-        return `https://cdn.discordapp.com/embed/avatars/${index}.png`;
-    } catch {
-        return "https://cdn.discordapp.com/embed/avatars/0.png";
-    }
+    return `https://cdn.discordapp.com/embed/avatars/${defaultAvatarIndex(userId, discriminator)}.png`;
 }
 
 function refresh() {
@@ -80,8 +76,8 @@ function refresh() {
         }
         return {
             id: user.id,
-            name: user.name,
-            avatarUrl: showAvatars ? avatarUrlFor(user.id, guild, user.memberAvatar, user.avatar) : undefined,
+            name: guild ? user.name : RelationshipStore.getRelationship(user.id)?.nickname || user.name,
+            avatarUrl: showAvatars ? avatarUrlFor(user.id, guild, user.memberAvatar, user.avatar, user.discriminator) : undefined,
             color,
         };
     });
@@ -93,6 +89,13 @@ function refresh() {
     });
 }
 
+function refreshRoles({ guild_id, id }: Record<string, any>) {
+    const channel = typing.current;
+    if (channel && typing.channels.has(channel) && ChannelStore.getChannel(channel)?.guild_id === (guild_id ?? id)) refresh();
+}
+
+migratePluginToSettings(true, "TypingTweaks", "AmITyping", "amITyping");
+
 definePlugin({
     name: "TypingTweaks",
     description: "Show avatars and role colours in the typing indicator",
@@ -101,7 +104,17 @@ definePlugin({
     isVencord: true,
     isModified: true,
     settings,
-    gateway: typing.gateway,
+    gateway: {
+        ...typing.gateway,
+        GUILD_CREATE(guild) {
+            typing.gateway.GUILD_CREATE(guild);
+            refreshRoles(guild);
+        },
+        GUILD_UPDATE: refreshRoles,
+        GUILD_ROLE_CREATE: refreshRoles,
+        GUILD_ROLE_UPDATE: refreshRoles,
+        GUILD_ROLE_DELETE: refreshRoles,
+    },
     start: refresh,
     stop() {
         typing.clear();

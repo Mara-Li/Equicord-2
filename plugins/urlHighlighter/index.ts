@@ -2,6 +2,7 @@ import { refreshMessageAccessories } from "@api/MessageAccessories";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { Devs } from "@utils/constants";
+import { CODE_OR_SPOILER } from "@utils/inlineMarkdown";
 import { createMessageDisplay } from "@utils/messageDisplay";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -12,7 +13,7 @@ interface PatternEntry {
 
 const DEFAULT_COLOR = "#eb7396";
 const STORAGE_KEY = "patterns";
-const URL_RE = /https?:\/\/[^\s<>()*`]+/gi;
+const URL_RE = /\[([^\[\]\n]*)\]\(<?(https?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))+)>?(?: +"[^"\n]*")?\)|https?:\/\/(?:[^\s<>()*`]|\([^\s<>()]*\))+(?<![.,;:!?\]}"'])/gi;
 const display = createMessageDisplay();
 
 function loadPatterns(): PatternEntry[] {
@@ -30,25 +31,26 @@ function activePatterns() {
     });
 }
 
+function linkTarget(link: string, label?: string, href?: string) {
+    if (!href) return link.replace(/__$/, "");
+    if (label === href || settings.store.highlightEmbeds) return href;
+}
+
 function highlightSegment(text: string, rules: ReturnType<typeof activePatterns>): string {
-    return text.replace(URL_RE, (url, offset: number, full: string) => {
+    return text.replace(URL_RE, (link, label, href, offset: number, full: string) => {
         const before = full.slice(Math.max(0, offset - 2), offset);
-        const after = full.slice(offset + url.length);
-        if (before === "](" || before.endsWith("<") || (before === "__" && url.endsWith("__"))) return url;
-        for (const rule of rules) {
-            if (rule.regex.test(url)) {
-                if ((before === "**" && after.startsWith("**")) || (before === "__" && after.startsWith("__"))) {
-                    return url;
-                }
-                return settings.store.boldUrls ? `**${url}**` : `__${url}__`;
-            }
-        }
-        return url;
+        const after = full.slice(offset + link.length);
+        if (before === "](" || before.endsWith("<")) return link;
+        if (before === "__" && (link.endsWith("__") || after.startsWith("__"))) return link;
+        if (before === "**" && after.startsWith("**")) return link;
+        const url = linkTarget(link, label, href);
+        if (!url || !rules.some(rule => rule.regex.test(url))) return link;
+        return settings.store.boldUrls ? `**${link}**` : `__${link}__`;
     });
 }
 
 function highlightText(text: string, rules: ReturnType<typeof activePatterns>): string {
-    const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`|\|\|[\s\S]*?(?:\|\||$))/g);
+    const parts = text.split(CODE_OR_SPOILER);
     return parts.map((part, idx) => (idx % 2 === 1 ? part : highlightSegment(part, rules))).join("");
 }
 
@@ -190,9 +192,10 @@ definePlugin({
         const children: Equicord.UiNode[] = [];
         for (const source of sources) {
             if (typeof source !== "string") continue;
-            const visible = source.replace(/```[\s\S]*?```|`[^`\n]+`|\|\|[\s\S]*?(?:\|\||$)/g, " ");
+            const visible = source.replace(CODE_OR_SPOILER, " ");
             for (const match of visible.matchAll(URL_RE)) {
-                const url = match[0].replace(/__$/, "");
+                const url = linkTarget(match[0], match[1], match[2]);
+                if (!url) continue;
                 const entry = rules.find(rule => rule.regex.test(url));
                 if (!entry) continue;
                 try {

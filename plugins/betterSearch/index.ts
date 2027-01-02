@@ -207,7 +207,7 @@ function search(channelId?: string | null) {
                 if (parsed.content) query.content = parsed.content;
                 const repeated: string[] = [];
                 for (const [key, value] of parsed.params) {
-                    if (typeof query[key] === "string") repeated.push(key + "=" + encodeURIComponent(query[key]));
+                    if (Object.hasOwn(query, key)) repeated.push(key + "=" + encodeURIComponent(query[key]));
                     query[key] = value;
                 }
                 const { body: results, status: code } = await RestAPI.get<{ messages?: Hit[][]; total_results?: number }>({

@@ -683,6 +683,7 @@
         relationship: userId => queryStore("relationship", String(userId)),
         friends: () => queryStore("relationships", "1") ?? [],
         blocked: () => queryStore("relationships", "2") ?? [],
+        ignored: () => (queryStore("relationships") ?? []).filter(rel => rel.user_ignored),
         pendingRequests: () => [...(queryStore("relationships", "3") ?? []), ...(queryStore("relationships", "4") ?? [])],
         voiceState: userId => queryStore("voiceState", String(userId)),
         voiceChannelUsers: channelId => queryStore("voiceChannelUsers", String(channelId)) ?? [],

@@ -3,8 +3,9 @@ import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, PermissionStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, PermissionsBits } from "@utils/constants";
+import { memberRoles } from "@utils/memberRoles";
 import { openModal } from "@utils/modal";
-import { formatRoleColor, getRoleMemberIds, viewRoleIcon } from "@utils/roleContext";
+import { clearRoleMembers, formatRoleColor, getRoleMemberIds, memberNickname, roleContextEvents, roleMemberName, viewRoleIcon } from "@utils/roleContext";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -42,6 +43,7 @@ definePlugin({
     authors: [Devs.Ven, Devs.goodbee, Devs.nightmaresan],
     isVencord: true,
     settings,
+    gateway: roleContextEvents,
 
     start() {
         cleanups.push(
@@ -104,15 +106,28 @@ definePlugin({
                             for (const m of members) {
                                 const uid = String(m?.user?.id ?? m?.user_id ?? "");
                                 if (!uid) continue;
-                                const label = m.nick || m.user?.global_name || m.user?.username;
-                                if (label) names.set(uid, label);
+                                names.set(uid, roleMemberName(target.guildId, uid, m));
                                 if (String(target.role.id) === target.guildId || (Array.isArray(m.roles) && m.roles.map(String).includes(String(target.role.id)))) {
                                     ids.add(uid);
                                 }
                             }
 
-                            ids = await getRoleMemberIds(target.guildId, target.role.id) ?? ids;
+                            const loaded = await getRoleMemberIds(target.guildId, target.role.id);
+                            if (loaded) ids = loaded;
+                            else {
+                                const prefix = target.guildId + ":";
+                                for (const [key, roles] of memberRoles) {
+                                    if (!key.startsWith(prefix)) continue;
+                                    const id = key.slice(prefix.length);
+                                    if (roles && (target.role.id === target.guildId || roles.includes(target.role.id))) ids.add(id);
+                                    else ids.delete(id);
+                                }
+                            }
 
+                            for (const id of ids) {
+                                const nick = memberNickname(target.guildId, id);
+                                if (nick) names.set(id, nick);
+                            }
                             const rows = [...ids].sort((a, b) => (names.get(a) ?? a).localeCompare(names.get(b) ?? b));
                             const pageSize = 50;
                             let offset = 0;
@@ -157,6 +172,7 @@ definePlugin({
     },
 
     stop() {
+        clearRoleMembers();
         while (cleanups.length) cleanups.pop()?.();
     },
 });

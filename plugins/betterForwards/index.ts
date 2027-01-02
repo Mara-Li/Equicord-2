@@ -3,6 +3,7 @@ import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { memberEvents } from "@utils/memberEvents";
 import { avatarUrlFor } from "@utils/mentionAccessory";
 import { openModal } from "@utils/modal";
 import { openChannel, showToast } from "@utils/native";
@@ -59,9 +60,38 @@ interface CachedMessage {
 }
 
 const cachedMessages = new Map<string, CachedMessage>();
+const footers = new Map<string, Set<string>>();
 let midnight: number | undefined;
 let labelLocale = "";
 let labels: Record<string, string> = {};
+
+function refreshFooters({ id, channel_id }: { id?: string; channel_id?: string }) {
+    id ??= channel_id;
+    if (!id) return;
+    for (const [messageId, ids] of footers) {
+        if (ids.has(id)) refreshMessageAccessories(messageId);
+    }
+}
+
+function refreshMatchingFooters(changed: Set<string>) {
+    if (!changed.size) return;
+    for (const [messageId, ids] of footers) {
+        for (const id of ids) {
+            if (!changed.has(id)) continue;
+            refreshMessageAccessories(messageId);
+            break;
+        }
+    }
+}
+
+const members = memberEvents((_, batch) => {
+    if (!footers.size) return;
+    const users = new Set<string>();
+    for (const member of batch) {
+        if (member?.user?.id) users.add(member.user.id);
+    }
+    refreshMatchingFooters(users);
+});
 
 function localDay(date: Date) {
     return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
@@ -126,6 +156,11 @@ definePlugin({
 
             const source = ChannelStore.getChannel(ref.channel_id);
             const guildId = ref.guild_id ?? source?.guild_id;
+            footers.delete(message.id);
+            if (footers.size >= 512) footers.delete(footers.keys().next().value!);
+            const ids = new Set<string>([ref.channel_id, message.channel_id]);
+            if (guildId) ids.add(guildId);
+            footers.set(message.id, ids);
             const targetGuild = channel?.guild_id ?? message.guild_id;
             const guild = guildId && guildId !== targetGuild ? GuildStore.getGuild(guildId) : null;
             let name = guildId ? "unknown channel" : "Unknown User";
@@ -141,6 +176,7 @@ definePlugin({
                 for (const recipient of group && source.name ? [] : recipients ?? []) {
                     const id = typeof recipient === "string" ? recipient : recipient?.id;
                     if (!id) continue;
+                    ids.add(id);
                     const user = UserStore.getUser(id) ?? (typeof recipient === "object" ? recipient : undefined);
                     if (!group && !user) continue;
                     const label = RelationshipStore.getRelationship(id)?.nickname || user?.global_name || user?.username;
@@ -248,14 +284,55 @@ definePlugin({
         clearTimeout(midnight);
         midnight = undefined;
         cachedMessages.clear();
+        footers.clear();
     },
 
     gateway: {
+        READY() {
+            cachedMessages.clear();
+            footers.clear();
+        },
+        CHANNEL_CREATE: refreshFooters,
+        CHANNEL_UPDATE: refreshFooters,
+        CHANNEL_DELETE: refreshFooters,
+        CHANNEL_RECIPIENT_ADD: refreshFooters,
+        CHANNEL_RECIPIENT_REMOVE: refreshFooters,
+        USER_UPDATE: refreshFooters,
+        ...members,
+        READY_SUPPLEMENTAL(data) {
+            members.READY_SUPPLEMENTAL(data);
+            if (!footers.size || !Array.isArray(data.lazy_private_channels)) return;
+            const channels = new Set<string>();
+            for (const channel of data.lazy_private_channels) {
+                if (channel?.id) channels.add(channel.id);
+            }
+            refreshMatchingFooters(channels);
+        },
+        THREAD_CREATE: refreshFooters,
+        THREAD_UPDATE: refreshFooters,
+        THREAD_DELETE: refreshFooters,
+        THREAD_LIST_SYNC({ guild_id }) {
+            refreshFooters({ id: guild_id });
+        },
+        GUILD_CREATE: refreshFooters,
+        GUILD_UPDATE: refreshFooters,
+        GUILD_DELETE: refreshFooters,
+        RELATIONSHIP_ADD: refreshFooters,
+        RELATIONSHIP_UPDATE: refreshFooters,
+        RELATIONSHIP_REMOVE: refreshFooters,
+        MESSAGE_DELETE({ id }) {
+            cachedMessages.delete(id);
+        },
+        MESSAGE_DELETE_BULK({ ids }) {
+            if (Array.isArray(ids)) for (const id of ids) cachedMessages.delete(id);
+        },
         MESSAGE_CREATE(msg: Record<string, any>) {
             cacheMessage(msg);
+            if (msg.author) refreshFooters(msg.author);
         },
         MESSAGE_UPDATE(msg: Record<string, any>) {
             cacheMessage(msg);
+            if (msg.author) refreshFooters(msg.author);
         },
     },
 

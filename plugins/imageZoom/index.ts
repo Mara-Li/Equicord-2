@@ -2,8 +2,7 @@ import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
 import { addGatewayListener } from "@api/Gateway";
 import { canvas, decode } from "@api/Images";
-import { MessageStore, SelectedChannelStore } from "@api/Stores";
-import { imageActions } from "@utils/imageActions";
+import { imageActions, imageTarget } from "@utils/imageActions";
 import { imageEditor } from "@utils/imageEditor";
 import { showToast } from "@utils/native";
 import { Devs } from "@utils/constants";
@@ -267,15 +266,16 @@ async function zoom(url: string) {
     }
 }
 
-const imageMenu: NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId }) => {
-    if (!channelId && attachmentId) channelId = SelectedChannelStore.getChannelId() ?? undefined;
-    if (!channelId) return;
-    const message = messageId ? MessageStore.getMessage(channelId, messageId)
-        : attachmentId ? MessageStore.getMessages(channelId).find(msg => msg.attachments?.some((file: { id: string; }) => file.id === attachmentId)) : undefined;
+const imageMenu: NavContextMenuPatchCallback = (children, context) => {
+    const { message, attachmentId } = imageTarget(context);
     if (children.flat().some(row => row?.id === "vc-zoom")) return;
     const files = message?.attachments ?? [];
     if (files.length || attachmentId) {
-        children.push(...imageActions(files, attachmentId, /\.(png|jpe?g|gif|webp|bmp|avif)$/i, "vc-zoom", "Zoom Image", zoom));
+        children.push(...imageActions(files, attachmentId,
+            file => file.content_type
+                ? /^image\/(png|jpe?g|gif|webp|bmp|avif)(?:;|$)/i.test(file.content_type)
+                : /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(file.filename),
+            "vc-zoom", "Zoom Image", zoom));
         return;
     }
     const embed = message?.embeds?.length === 1 ? message.embeds[0] : undefined;

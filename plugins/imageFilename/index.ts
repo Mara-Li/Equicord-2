@@ -31,6 +31,10 @@ function imageTitle(src?: string, filename?: string) {
     }
 }
 
+function mediaSource(message: Record<string, any>) {
+    return message.message_snapshots?.[0]?.message ?? message;
+}
+
 function imageTitles(message: Record<string, any>, mediaTooltips?: Record<string, string>) {
     const images = new Map<string, string>();
     for (const file of message.attachments ?? []) {
@@ -49,12 +53,14 @@ function imageTitles(message: Record<string, any>, mediaTooltips?: Record<string
             images.set(embed.url, link);
             continue;
         }
-        for (const media of [embed.image, embed.thumbnail]) {
+        const imagesInEmbed = Array.isArray(embed.images) && embed.images.length ? embed.images : [embed.image];
+        for (const media of [...imagesInEmbed, embed.thumbnail]) {
+            if (media?.spoiler) continue;
             const src = media?.url ?? media?.proxy_url;
             const title = imageTitle(src);
             if (title) images.set(src, title);
         }
-        if (link && !embed.image && !embed.thumbnail) images.set(embed.url, link);
+        if (link && !embed.images?.length && !embed.image && !embed.thumbnail) images.set(embed.url, link);
     }
     return images;
 }
@@ -72,7 +78,7 @@ definePlugin({
             const channel = channelId || SelectedChannelStore.getChannelId();
             if (!channel || !attachmentId) return;
             for (const message of MessageStore.getMessages(channel)) {
-                const file = message.attachments?.find((item: { id: string; }) => item.id === attachmentId);
+                const file = mediaSource(message).attachments?.find((item: { id: string; }) => item.id === attachmentId);
                 if (!file || file.spoiler) continue;
                 const label = imageTitle(file.url ?? file.proxy_url, file.filename);
                 if (!label) return;
@@ -90,9 +96,9 @@ definePlugin({
     messagePopoverButton: {
         icon: "icons/Image.svg",
         render(message) {
-            const msg = message.attachments || message.embeds ? message : MessageStore.getMessage(message.channel_id, message.id);
+            const msg = message.attachments || message.embeds || message.message_snapshots ? message : MessageStore.getMessage(message.channel_id, message.id);
             if (!msg) return null;
-            const titles = new Set(imageTitles(msg).values());
+            const titles = new Set(imageTitles(mediaSource(msg)).values());
             if (!titles.size) return null;
             const label = [...titles].join("\n");
             return {
@@ -108,9 +114,10 @@ definePlugin({
     renderMessageAccessory({ message }) {
         if (!message) return null;
         const mediaTooltips: Record<string, string> = {};
-        const images = imageTitles(message, mediaTooltips);
+        const source = mediaSource(message);
+        const images = imageTitles(source, mediaTooltips);
         if (!images.size) return null;
-        if (!message.attachments?.length && message.embeds?.length === 1 && images.size === 1)
+        if (!source.attachments?.length && source.embeds?.length === 1 && !source.embeds[0]?.images?.length && images.size === 1)
             mediaTooltips.embed = images.values().next().value!;
         return {
             type: "row", gap: 6, wrap: true, mediaTooltips,

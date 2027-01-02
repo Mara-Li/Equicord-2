@@ -1,6 +1,8 @@
 import { refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
-import { definePluginSettings } from "@api/Settings";
+import { isPluginEnabled } from "@api/PluginManager";
+import { definePluginSettings, Settings } from "@api/Settings";
 import { Devs } from "@utils/constants";
+import { memberRoleEvents, memberRoles } from "@utils/memberRoles";
 import { addMentionAccessory } from "@utils/mentionAccessory";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -21,12 +23,17 @@ definePlugin({
     authors: [Devs.Ven, Devs.SerStars],
     isVencord: true,
     settings,
+    gateway: memberRoleEvents(() => {
+        if (isPluginEnabled("RoleColorEverywhere") && Settings.plugins.RoleColorEverywhere?.chatMentions !== false)
+            refreshMessageAccessories();
+    }, refreshMessageAccessories),
 
     start() {
         addMentionAccessory("MentionAvatars");
     },
 
     stop() {
+        memberRoles.clear();
         removeMessageAccessory("MentionAvatars");
     },
 });

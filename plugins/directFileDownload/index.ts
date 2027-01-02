@@ -1,13 +1,12 @@
 import { saveBytes } from "@api/Files";
-import { MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { imageTarget } from "@utils/imageActions";
 import { openExternal, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 function addDownload(children: Equicord.ContextMenuChildren, context: Equicord.ContextMenuContext) {
-    const { channelId, messageId, attachmentId } = context;
-    if (!channelId || !messageId) return;
-    const message = MessageStore.getMessage(channelId, messageId);
+    const { messageId, message, attachmentId } = imageTarget(context);
+    if (!messageId) return;
     const files: Record<string, string>[] = message?.attachments?.filter((file: Record<string, string>) =>
         (!attachmentId || file.id === attachmentId) && /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\//i.test(file.url)
     ) ?? [];

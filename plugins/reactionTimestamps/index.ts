@@ -35,7 +35,7 @@ function body(): Equicord.UiNode {
     if (!entries.length) return { type: "text", text: "No observed reactions remain." };
     return {
         type: "scroll", id: "reaction-times", height: 360, gap: 6,
-        children: entries.map(([, { user, label, at }]) => reactorRow(user, true, label + " · " + new Date(at).toLocaleString())),
+        children: entries.map(([, { user, label, at }]) => reactorRow(user, true, new Date(at).toLocaleString(), label)),
     };
 }
 
@@ -86,8 +86,7 @@ definePlugin({
         MESSAGE_REACTION_ADD(event: Reaction) {
             if (event.optimistic || !event.user_id || !event.emoji?.name) return;
             const id = key(event);
-            if (times.has(id)) return;
-            const user = event.member?.user;
+            const user = event.member?.user ?? times.get(id)?.user;
             times.set(id, {
                 target: prefix(event),
                 user: { id: event.user_id, username: user?.username, global_name: user?.global_name, avatar: user?.avatar },

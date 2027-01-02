@@ -14,6 +14,7 @@ export const RelationshipStore = Object.freeze({
     getRelationship: stores.relationship,
     getFriends: stores.friends,
     getBlocked: stores.blocked,
+    getIgnored: stores.ignored,
     getPendingRequests: stores.pendingRequests,
 });
 export const VoiceStateStore = Object.freeze({ getVoiceStateForUser: stores.voiceState, getVoiceStatesForChannel: stores.voiceChannelUsers, getVoiceStates: stores.voiceStates });

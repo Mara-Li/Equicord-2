@@ -1,10 +1,8 @@
-import { replaceLastInDraft } from "@utils/native";
 import { addChatBarButton } from "@api/ChatButtons";
 import { DraftStore, DraftType, SelectedChannelStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { resolveTimeZone, setDraft, showToast } from "@utils/native";
-import { timestampFormats, timestampMarkup } from "@utils/timestamps";
+import { replaceLastInDraft, resolveTimeZone, setDraft, showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const UNIT = String.raw`seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|wks?|w`;
@@ -147,78 +145,36 @@ let removeButton: (() => void) | undefined;
 let picker: Equicord.CustomModalHandle | undefined;
 
 function lastMention(draft: string) {
-    const index = draft.toLowerCase().lastIndexOf("@time");
-    if (index < 0 || index > 0 && /[a-z0-9_]/i.test(draft[index - 1])) return;
-    const match = /^@time\s+(.+?)\s*$/i.exec(draft.slice(index));
-    if (!match) return;
-    const parsed = parseTimeExpr(match[1]);
-    if (parsed) return { ...parsed, index, end: draft.trimEnd().length };
-}
-
-function openFormats(channelId: string) {
-    const draft = DraftStore.getDraft(channelId, DraftType.ChannelMessage);
-    const mention = lastMention(draft);
-    if (!mention || channelId !== SelectedChannelStore.getChannelId()) return;
-    picker?.close();
-    let format = mention.style;
-    const body = (): Equicord.UiNode => ({
-        type: "stack", gap: 10, children: timestampFormats(mention.unix, format),
-    });
-    const modal = openModal({
-        title: "Format " + draft.slice(mention.index, mention.end),
-        body: body(),
-        footer: [{ label: "Insert", variant: "primary", action: "insert" }],
-        onAction(action) {
-            if (picker !== modal) return;
-            if (action.startsWith("format:")) {
-                format = action.slice(7);
-                modal.update({ body: body() });
-                return;
-            }
-            if (action !== "insert") return;
-            if (channelId === SelectedChannelStore.getChannelId() && draft === DraftStore.getDraft(channelId, DraftType.ChannelMessage)) {
-                setDraft?.(draft.slice(0, mention.index) + timestampMarkup(mention.unix, format) + draft.slice(mention.end));
-            } else {
-                showToast?.("The draft changed. Choose the timestamp again.", "warning");
-            }
-            picker = undefined;
-            modal.close();
-        },
-        onClose() {
-            if (picker === modal) picker = undefined;
-        },
-    });
-    if (modal.native) picker = modal;
-}
-
-function nativeMention(draft: string) {
     const match = Array.from(draft.matchAll(MENTION_RE)).at(-1);
     if (!match) return;
     const parsed = parseTimeExpr(match[1]);
-    if (parsed) return { ...parsed, text: match[0] };
+    if (parsed) return { ...parsed, text: match[0], index: match.index };
 }
 
-function nativeButton(channelId: string | null, draft?: string) {
-    if (!replaceLastInDraft) return;
-    if (!channelId || !nativeMention(draft ?? DraftStore.getDraft(channelId, DraftType.ChannelMessage))) {
+function updateButton(channelId: string | null, draft?: string) {
+    if (!replaceLastInDraft && !setDraft) return;
+    if (!channelId || !lastMention(draft ?? DraftStore.getDraft(channelId, DraftType.ChannelMessage))) {
         removeButton?.();
         removeButton = undefined;
         return;
     }
-    removeButton ??= addChatBarButton("time-format", {
+    removeButton ??= addChatBarButton(replaceLastInDraft ? "time-format" : "better-time-format", {
         chat: "main",
         icon: "icons/Clock.svg",
         tooltip: "Choose timestamp format",
-        onClick({ channelId }) {
-            if (!channelId || channelId !== SelectedChannelStore.getChannelId()) return;
+        onClick({ channelId: clicked }) {
+            const channelId = SelectedChannelStore.getChannelId();
+            if (!channelId || (clicked && clicked !== channelId)) return;
             const draft = DraftStore.getDraft(channelId, DraftType.ChannelMessage);
-            const mention = nativeMention(draft);
+            const mention = lastMention(draft);
             if (!mention) return;
 
-            const { unix, today, text, hasSeconds } = mention;
+            const { unix, today, text, index, hasSeconds } = mention;
+            const short = hasSeconds ? ["S", "Short date and time with seconds"] : ["s", "Short date and time"];
+            const timeOnly = ["t", "Time"];
             const formats = [
-                hasSeconds ? ["S", "Short date and time with seconds"] : ["s", "Short date and time"],
-                ["t", "Time"], ["T", "Time with seconds"], ["d", "Short date"], ["D", "Long date"],
+                ...(today === undefined ? [short, timeOnly] : [timeOnly, short]),
+                ["T", "Time with seconds"], ["d", "Short date"], ["D", "Long date"],
                 ["f", "Date and time"], ["F", "Day, date and time"], ["R", "Relative time"],
             ];
             const times = today !== undefined && today !== unix ? [unix, today] : [unix];
@@ -248,7 +204,12 @@ function nativeButton(channelId: string | null, draft?: string) {
                 onAction(action) {
                     if (picker !== modal) return;
                     if (choices.has(action) && SelectedChannelStore.getChannelId() === channelId) {
-                        replaceLastInDraft?.(action, channelId, draft, text);
+                        if (replaceLastInDraft) replaceLastInDraft(action, channelId, draft, text);
+                        else if (draft === DraftStore.getDraft(channelId, DraftType.ChannelMessage)) {
+                            setDraft?.(draft.slice(0, index) + action + draft.slice(index + text.length));
+                        } else {
+                            showToast?.("The draft changed. Choose the timestamp again.", "warning");
+                        }
                     }
                     picker = undefined;
                     modal.close();
@@ -258,26 +219,6 @@ function nativeButton(channelId: string | null, draft?: string) {
                 },
             });
             if (modal.native) picker = modal;
-        },
-    });
-}
-
-function updateButton(channelId: string | null, draft?: string) {
-    if (replaceLastInDraft) return nativeButton(channelId, draft);
-    const visible = !!setDraft && !!channelId && !!lastMention(draft ?? DraftStore.getDraft(channelId, DraftType.ChannelMessage));
-    if (visible === !!removeButton) return;
-    if (!visible) {
-        removeButton?.();
-        removeButton = undefined;
-        return;
-    }
-    removeButton = addChatBarButton("better-time-format", {
-        chat: "main",
-        icon: "icons/Clock.svg",
-        tooltip: "Choose Timestamp Format",
-        onClick() {
-            const current = SelectedChannelStore.getChannelId();
-            if (current) openFormats(current);
         },
     });
 }

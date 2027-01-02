@@ -16,6 +16,11 @@ const settings = definePluginSettings({
 
 const cleanups: (() => void)[] = [];
 
+function messageContent(channelId: string, messageId: string): string {
+    const message = MessageStore.getMessage(channelId, messageId);
+    return (message?.message_snapshots?.[0]?.message ?? message)?.content ?? "";
+}
+
 function customMarkdown(name: string, id: string, animated: boolean) {
     return `<${animated ? "a" : ""}:${name.replace(/~\d+$/, "")}:${id}>`;
 }
@@ -42,7 +47,7 @@ definePlugin({
             const raw = /^<(a?):(\w+(?:~\d+)?):(\d{1,20})>$/.exec(text);
             let custom = raw && customMarkdown(raw[2], raw[3], !!raw[1]);
             if (alias && !emoji && channelId && messageId) {
-                const content = MessageStore.getMessage(channelId, messageId)?.content ?? "";
+                const content = messageContent(channelId, messageId);
                 for (const match of content.matchAll(/<(a?):(\w+(?:~\d+)?):(\d{1,20})>/g)) {
                     if (match[2] !== alias) continue;
                     const candidate = customMarkdown(match[2], match[3], !!match[1]);
@@ -69,9 +74,8 @@ definePlugin({
             render({ emojiId, channelId, messageId }: Equicord.ContextMenuContext) {
                 if (!emojiId) return null;
                 if (channelId && messageId) {
-                    const message = MessageStore.getMessage(channelId, messageId);
-                    const match = message?.content?.matchAll(/<(a?):(\w+(?:~\d+)?):(\d{1,20})>/g);
-                    for (const [, animated, name, id] of match ?? []) {
+                    const match = messageContent(channelId, messageId).matchAll(/<(a?):(\w+(?:~\d+)?):(\d{1,20})>/g);
+                    for (const [, animated, name, id] of match) {
                         if (id === emojiId) return { onClick: () => copyMarkdown(customMarkdown(name, id, !!animated)) };
                     }
                 }

@@ -297,7 +297,7 @@ fn before_post(
         "nonce": nonce.map(|n| n.to_string()).unwrap_or_else(|| payload["nonce"].as_str().unwrap_or_default().to_owned()),
         "content": content, "flags": flags, "tts": payload["tts"].as_bool().unwrap_or_default(),
         "stickerIds": payload["sticker_ids"], "messageReference": payload["message_reference"],
-        "uploads": payload["attachments"],
+        "uploads": payload["attachments"], "allowedMentions": payload["allowed_mentions"],
         "validNonShortcutEmojis": payload["validNonShortcutEmojis"], "invalidEmojis": payload["invalidEmojis"],
     });
     let decision = match dispatch(data) {
@@ -1293,11 +1293,15 @@ mod tests {
         NATIVE_SENDS.lock().unwrap().push((channel, 28, SendState::Pending));
         let mut plain = json!({"content":"hello"});
         assert!(before_post(channel + 1, Some(28), &mut plain, |_| panic!()).is_continue());
-        let original = json!({"attachments":files,"content":"hello","flags":4,"invalidEmojis":[{"id":"1"}]});
+        let mentions = json!({"parse":[],"users":["1"],"replied_user":false});
+        let original = json!({
+            "attachments":files,"content":"hello","flags":4,"invalidEmojis":[{"id":"1"}],"allowed_mentions":mentions
+        });
         let mut message = original.clone();
         assert!(
             before_post(channel, Some(28), &mut message, |mut data| {
                 assert_eq!(data["uploads"], files);
+                assert_eq!(data["allowedMentions"], mentions);
                 assert_eq!(data["invalidEmojis"], json!([{"id":"1"}]));
                 data["content"] = json!("changed");
                 data["flags"] = json!(4100);

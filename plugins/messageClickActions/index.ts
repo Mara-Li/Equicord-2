@@ -1,7 +1,7 @@
 import { addKeyListener, type KeyboardEvent, removeKeyListener } from "@api/Keyboard";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migrateSettingFromStorage } from "@api/Settings";
-import { PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { MessageStore, PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { addSurfacePropsProvider } from "@api/SurfaceClasses";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
@@ -242,9 +242,10 @@ let pendingDouble: number | undefined;
 let removeMouse: (() => void) | undefined;
 
 function trackKey(event: KeyboardEvent) {
-    if (event.key !== "Backspace" && event.key !== "Delete") return;
-    if (event.type === "keydown") held.add(event.key.toUpperCase());
-    else held.delete(event.key.toUpperCase());
+    if (!["Backspace", "Delete", "Control", "Shift", "Alt"].includes(event.key)) return;
+    const key = event.key === "Control" ? "CTRL" : event.key.toUpperCase();
+    if (event.type === "keydown") held.add(key);
+    else held.delete(key);
 }
 
 definePlugin({
@@ -370,12 +371,15 @@ definePlugin({
         if (count === 1 && modifier === "NONE" && double !== "NONE" && s.doubleClickModifier === "NONE") {
             pendingSingle = setTimeout(() => {
                 pendingSingle = undefined;
+                if (held.size) return;
                 void perform().catch(() => {});
             }, s.clickTimeout);
         } else if (count === 2 && s.deferDoubleClickForTriple && s.tripleClickAction !== "NONE"
             && modifier === s.tripleClickModifier && (modifier !== "NONE" || !modifiers.length)) {
             pendingDouble = setTimeout(() => {
                 pendingDouble = undefined;
+                const current = MessageStore.getMessage(channel.id, msg.id);
+                if (!current || current.deleted) return;
                 void perform().catch(() => {});
             }, s.clickTimeout);
         } else void perform().catch(() => {});

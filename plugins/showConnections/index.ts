@@ -45,7 +45,7 @@ const PlatformArt: Record<string, [dark: string, light?: string]> = {
     youtube: ["account_sync_youtube_light_and_dark"],
 };
 
-const githubOrgsCache = new Map<string, { username: string; orgs: string[]; expires: number; }>();
+const githubOrgsCache = new Map<string, { orgs: string[]; expires: number; }>();
 
 function getPlatformUrl(account: Record<string, any>): string | null {
     const type = String(account?.type ?? "").toLowerCase();
@@ -146,15 +146,16 @@ definePlugin({
                 });
                 if (account.type === "github" && settings.store.showGithubOrgs) {
                     const username = String(account.name);
-                    const cached = githubOrgsCache.get(userId);
-                    const orgs = cached?.username === username ? cached.orgs : [];
-                    if (cached?.username !== username || cached.expires <= Date.now()) {
+                    const key = userId + ":" + username;
+                    const cached = githubOrgsCache.get(key);
+                    const orgs = cached?.orgs ?? [];
+                    if (!cached || cached.expires <= Date.now()) {
                         if (!cached && githubOrgsCache.size >= 256) githubOrgsCache.delete(githubOrgsCache.keys().next().value!);
-                        const entry = { username, orgs, expires: Infinity };
-                        githubOrgsCache.set(userId, entry);
+                        const entry = { orgs, expires: Infinity };
+                        githubOrgsCache.set(key, entry);
                         void fetch(`https://api.github.com/users/${encodeURIComponent(username)}/orgs`).then(async response => {
                             const data = response.ok && await response.json<{ login?: string; }[]>();
-                            if (githubOrgsCache.get(userId) !== entry) return;
+                            if (githubOrgsCache.get(key) !== entry) return;
                             if (!Array.isArray(data)) {
                                 entry.expires = Date.now() + 60_000;
                                 return;

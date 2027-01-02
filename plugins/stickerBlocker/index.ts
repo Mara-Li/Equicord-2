@@ -32,6 +32,14 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "The list of blocked sticker IDs (don't edit unless you know what you're doing)",
         default: "",
+        onChange() {
+            const blocked = parseBlockedIds();
+            for (const [id, entry] of removedByMessage) {
+                if (entry.stickers.some(s => !blocked.has(s.id))) restore(id, entry, blocked);
+            }
+            const channel = SelectedChannelStore.getChannelId();
+            if (channel && blocked.size) scrubChannel(channel);
+        },
     },
 });
 
@@ -62,7 +70,7 @@ function restore(messageId: string, entry: Hidden, blocked: Set<string>) {
         if (original) patch[field] = original.filter(s => !blocked.has(s.id));
     }
     updateMessage(entry.channelId, messageId, patch);
-    entry.stickers = entry.stickers.filter(s => blocked.has(s.id));
+    entry.stickers = hiddenStickers(entry.originals, blocked);
     if (entry.stickers.length) attachUnblockButtons(messageId, entry.stickers);
     else forget(messageId);
 }
@@ -146,20 +154,35 @@ function attachUnblockButtons(messageId: string, removed: { id: string; name?: s
     accessoryDisposers.set(messageId, dispose);
 }
 
-function scrubStickers(msg: Record<string, any>, channelId: string = msg?.channel_id): boolean {
+function hiddenStickers(originals: StickerFields, blocked: Set<string>) {
+    const removed = new Map<string, Sticker>();
+    for (const list of Object.values(originals)) {
+        for (const item of list) {
+            if (blocked.has(item.id)) removed.set(item.id, item);
+        }
+    }
+    return [...removed.values()];
+}
+
+function scrubStickers(msg: Record<string, any>, cachedChannelId?: string): boolean {
     if (!msg || typeof msg !== "object") return false;
+    const channelId = cachedChannelId ?? msg.channel_id;
     const blocked = parseBlockedIds();
     if (blocked.size === 0) return false;
 
     const previous = removedByMessage.get(msg.id);
     const originals: StickerFields = { ...previous?.originals };
-    const removed = new Map<string, Sticker>();
     let changed = false;
+    let replaced = false;
     for (const field of fields) {
+        if (!cachedChannelId && originals[field] && field in msg) {
+            delete originals[field];
+            replaced = true;
+        }
         const items: Sticker[] = msg[field];
         if (!Array.isArray(items) || !items.some(s => blocked.has(s?.id))) continue;
         // A second block in the same channel sees the already filtered row.
-        const original = previous?.originals[field];
+        const original = originals[field];
         const visible = original?.filter(s => !previous?.stickers.some(hidden => hidden.id === s.id));
         if (!visible || visible.length !== items.length || visible.some((s, i) => s.id !== items[i].id)) {
             originals[field] = items;
@@ -167,21 +190,20 @@ function scrubStickers(msg: Record<string, any>, channelId: string = msg?.channe
         msg[field] = items.filter(s => !blocked.has(s?.id));
         changed = true;
     }
-    if (!changed || typeof msg.id !== "string" || !channelId) return changed;
+    if ((!changed && !replaced) || typeof msg.id !== "string" || !channelId) return changed;
 
-    for (const list of Object.values(originals)) {
-        for (const item of list) {
-            if (blocked.has(item.id)) removed.set(item.id, item);
-        }
+    const stickers = hiddenStickers(originals, blocked);
+    if (!stickers.length) {
+        forget(msg.id);
+        return changed;
     }
     if (!previous && removedByMessage.size >= MAX_REMOVED_TRACKED) {
         const oldest = removedByMessage.keys().next().value;
         if (oldest) forget(oldest);
     }
-    const stickers = [...removed.values()];
     removedByMessage.set(msg.id, { channelId, originals, stickers });
     attachUnblockButtons(msg.id, stickers);
-    return true;
+    return changed;
 }
 
 function stickerMenuItem(id: string, channelId?: string | null) {
@@ -227,6 +249,11 @@ definePlugin({
                 return;
             }
         },
+    },
+
+    start() {
+        const channel = SelectedChannelStore.getChannelId();
+        if (channel && settings.store.blockedStickers) scrubChannel(channel);
     },
 
     stop() {

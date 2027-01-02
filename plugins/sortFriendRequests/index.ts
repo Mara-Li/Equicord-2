@@ -39,6 +39,20 @@ function newestFirst(a: Record<string, any>, b: Record<string, any>) {
     return requestTime(b) - requestTime(a);
 }
 
+function updateRequest(data: Record<string, any>) {
+    const id = String(data?.id ?? data?.user_id ?? "");
+    if (!id || data.type == null) return;
+    if (isPending(data)) {
+        const time = parseSince(data.since) ?? receivedAt[id] ?? Date.now();
+        if (receivedAt[id] === time) return;
+        receivedAt[id] = time;
+    } else {
+        if (receivedAt[id] == null) return;
+        delete receivedAt[id];
+    }
+    void DataStore.set(STORE_KEY, receivedAt);
+}
+
 function requestLabel(rel: Record<string, any>) {
     const direction = Number(rel.type) === 3 ? "Incoming" : "Outgoing";
     const since = parseSince(rel.since);
@@ -94,8 +108,14 @@ definePlugin({
         render({ userId }) {
             if (!settings.store.showDates) return null;
             const rel = RelationshipStore.getRelationship(userId);
-            if (!rel || !isPending(rel) || !requestTime(rel)) return null;
-            return { type: "text", text: "Friend request: " + requestLabel(rel), size: 12, color: "muted" };
+            if (!rel || !isPending(rel)) return null;
+            const time = requestTime(rel);
+            if (!time || !Number.isFinite(new Date(time).getTime())) return null;
+            const date = new Date(time).toLocaleString();
+            return {
+                type: "text", text: "Friend request: " + requestLabel(rel), size: 12, color: "muted",
+                tooltip: parseSince(rel.since) === null ? "First seen " + date : date,
+            };
         },
     },
 
@@ -143,26 +163,8 @@ definePlugin({
             }
             if (dirty) void DataStore.set(STORE_KEY, receivedAt);
         },
-        RELATIONSHIP_ADD(data: Record<string, any>) {
-            const id = String(data?.id ?? data?.user_id ?? "");
-            if (!id) return;
-            const type = Number(data?.type);
-            if (type === 3 || type === 4) {
-                const since = parseSince(data?.since);
-                if (since) {
-                    receivedAt[id] = since;
-                    void DataStore.set(STORE_KEY, receivedAt);
-                } else if (!receivedAt[id]) {
-                    receivedAt[id] = Date.now();
-                    void DataStore.set(STORE_KEY, receivedAt);
-                }
-            } else {
-                if (receivedAt[id]) {
-                    delete receivedAt[id];
-                    void DataStore.set(STORE_KEY, receivedAt);
-                }
-            }
-        },
+        RELATIONSHIP_ADD: updateRequest,
+        RELATIONSHIP_UPDATE: updateRequest,
         RELATIONSHIP_REMOVE(data: Record<string, any>) {
             const id = String(data?.id ?? data?.user_id ?? "");
             if (!id) return;

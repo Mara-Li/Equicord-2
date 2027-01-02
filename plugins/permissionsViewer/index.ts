@@ -6,8 +6,10 @@ import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, PermissionStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, PermissionsBits } from "@utils/constants";
+import { uniqueUsername } from "@utils/discord";
+import { memberRoles as currentRoles } from "@utils/memberRoles";
 import { openModal, showAlert } from "@utils/modal";
-import { formatRoleColor, getRoleMemberIds, viewRoleIcon } from "@utils/roleContext";
+import { clearRoleMembers, formatRoleColor, getRoleMemberIds, memberNickname, roleContextEvents, roleMemberName, viewRoleIcon } from "@utils/roleContext";
 import definePlugin, { OptionType } from "@utils/types";
 
 const PermissionsSortOrder = {
@@ -121,10 +123,6 @@ function roleColorHex(color?: number): string {
     return "#99aab5";
 }
 
-function truncate(text: string, max: number): string {
-    return text.length > max ? `${text.slice(0, max - 1)}…` : text;
-}
-
 const settings = definePluginSettings({
     permissionsSortOrder: {
         description: "The sort method used for defining which role grants an user a certain permission",
@@ -189,7 +187,7 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
             }
             rowChildren.push({
                 type: "text",
-                text: entry.kind === "owner" ? "@owner" : truncate(entry.name, 20),
+                text: entry.kind === "role" && entry.name.length > 20 ? `${entry.name.slice(0, 19)}…` : entry.name,
                 size: 14,
                 weight: isActive ? 600 : 400,
                 color: "text",
@@ -319,9 +317,7 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
                             { type: "text", text: `${role.name} (${ids.size})`, weight: 600 },
                         ];
                         for (const userId of ids) {
-                            const member = members.get(userId);
-                            const user = member?.user ?? UserStore.getUser(userId);
-                            const name = member?.nick || user?.global_name || user?.username || userId;
+                            const name = roleMemberName(guildId, userId, members.get(userId));
                             children.push({ type: "row", align: "center", gap: 8, children: [
                                 { type: "avatar", userId, name, size: 32 },
                                 { type: "user_mention", userId, name },
@@ -350,7 +346,7 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
         for (const member of members) {
             const id = member.user?.id ?? member.user_id;
             const entry = missing.get(id);
-            const name = member.user?.username || member.nick;
+            const name = uniqueUsername(member.user) || member.nick;
             if (!entry || !name) continue;
             missing.delete(id);
             entry.name = name;
@@ -484,7 +480,7 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
             }
             const cachedMember = members.get(item.id);
             const u = UserStore.getUser(item.id) ?? cachedMember?.user;
-            const label = u?.username
+            const label = uniqueUsername(u)
                 ?? cachedMember?.nick
                 ?? "Unknown User";
             const entry: PermissionEntry = {
@@ -506,8 +502,10 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
         const userId = event.userId;
         if (!userId) return;
         const cachedMember = guild?.members?.find((member: any) => member?.user?.id === userId || member?.user_id === userId);
+        const current = currentRoles.get(guildId + ":" + userId);
+        if (current === null) return;
         let member = cachedMember;
-        if (!member) {
+        if (!member && !current) {
             const profile = await RestAPI.get({
                 url: `/users/${userId}/profile`,
                 query: { guild_id: guildId },
@@ -520,14 +518,14 @@ async function showPermissions(event: Equicord.UiClickEvent, scope: "guild" | "c
             }
         }
         const isOwner = guild?.owner_id === userId;
-        if (!member && !isOwner) {
+        if (!member && !current && !isOwner) {
             showAlert("Permissions Viewer", "Could not load this server member.");
             return;
         }
-        const assigned = new Set<string>(member?.roles ?? []);
+        const assigned = new Set<string>(current ?? member?.roles ?? []);
         const memberRoles = roles.filter(role => role.id === guildId || assigned.has(role.id));
         const user = UserStore.getUser(userId) ?? member?.user;
-        const header = member?.nick || user?.username || userId;
+        const header = memberNickname(guildId, userId, member?.nick) || user?.username || userId;
         const entries: PermissionEntry[] = memberRoles.map(role => ({
             kind: "role",
             role,
@@ -566,7 +564,7 @@ function makeContextMenuPatch(childId: string | string[], scope: "guild" | "chan
     return (children, context) => {
         const { channelId, guildId, userId } = context;
         if (scope === "guild" && !guildId) return;
-        if (scope === "user" && (!userId || !guildId)) return;
+        if (scope === "user" && (!userId || !guildId || currentRoles.get(guildId + ":" + userId) === null)) return;
         if (scope === "channel" && (!channelId || !guildId && ChannelStore.getChannel(channelId))) return;
         const item = {
             id: "perm-viewer-permissions",
@@ -588,6 +586,7 @@ definePlugin({
     authors: [Devs.Nuckyz, Devs.Ven],
     isVencord: true,
     settings,
+    gateway: roleContextEvents,
 
     contextMenus: {
         "user-context": makeContextMenuPatch("roles", "user"),
@@ -610,6 +609,7 @@ definePlugin({
     },
 
     stop() {
+        clearRoleMembers();
         while (cleanups.length) cleanups.pop()?.();
     },
 });

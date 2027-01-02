@@ -41,13 +41,13 @@ function showDevices() {
         const active = new Set(sessions.map(session => session.id_hash));
         for (const key of Object.keys(saved)) {
             if (!active.has(key)) delete saved[key];
+            else saved[key].isNew = false;
         }
-        current.sessions.forEach(({ id_hash }, i) => {
-            const entry = saved[id_hash];
-            if (!entry) return;
-            if (saveNames) entry.name = names[i].trim();
-            entry.isNew = false;
-        });
+        if (saveNames) {
+            current.sessions.forEach(({ id_hash }, i) => {
+                if (saved[id_hash]) saved[id_hash].name = names[i].trim();
+            });
+        }
         void DataStore.set("BetterSessions_savedSessions_" + current.id, saved);
     }
 

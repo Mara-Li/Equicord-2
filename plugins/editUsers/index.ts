@@ -4,6 +4,7 @@ import { pickFiles } from "@api/Files";
 import { thumbnail } from "@api/Images";
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { refreshMessageDecorations } from "@api/MessageDecorations";
+import { updateMessage } from "@api/MessageUpdater";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, SelectedChannelStore, UserStore } from "@api/Stores";
@@ -260,7 +261,7 @@ function applyToUserObject(user: Record<string, any> | undefined): boolean {
     const ov = settings.plain.users?.[user.id];
     if (!ov) return false;
     let changed = false;
-    if (ov.username) {
+    if (ov.username && (user.global_name !== ov.username || user.username !== ov.username)) {
         user.global_name = ov.username;
         user.username = ov.username;
         changed = true;
@@ -280,21 +281,23 @@ function applyToUserObject(user: Record<string, any> | undefined): boolean {
         const deco = typeof ov.decoration === "string"
             ? { asset: ov.decoration, sku_id: "" }
             : { asset: ov.decoration.asset ?? "", sku_id: ov.decoration.skuId };
-        user.avatar_decoration_data = deco;
-        changed = true;
+        if (user.avatar_decoration_data?.asset !== deco.asset || user.avatar_decoration_data?.sku_id !== deco.sku_id) {
+            user.avatar_decoration_data = deco;
+            changed = true;
+        }
     }
     if (ov.nameplate && typeof ov.nameplate === "object" && ov.nameplate.asset) {
         const current = user.collectibles && typeof user.collectibles === "object" ? user.collectibles : {};
-        user.collectibles = {
-            ...current,
-            nameplate: {
-                sku_id: ov.nameplate.skuId,
-                asset: ov.nameplate.asset,
-                label: ov.nameplate.label ?? "",
-                palette: ov.nameplate.palette ?? "cobalt",
-            },
+        const nameplate = {
+            sku_id: ov.nameplate.skuId,
+            asset: ov.nameplate.asset,
+            label: ov.nameplate.label ?? "",
+            palette: ov.nameplate.palette ?? "cobalt",
         };
-        changed = true;
+        if (Object.entries(nameplate).some(([key, value]) => current.nameplate?.[key] !== value)) {
+            user.collectibles = { ...current, nameplate };
+            changed = true;
+        }
     }
     if (hasFlag(ov.flags, OverrideFlags.UseDefaultAvatar) && user.avatar !== null) {
         user.avatar = null;
@@ -341,16 +344,22 @@ function applyToMember(userId: string | undefined, member: Record<string, any> |
     return changed;
 }
 
-function applyToMemberList(members: unknown): boolean {
+function applyToMemberList(members: unknown, nested = false): boolean {
     if (!Array.isArray(members)) return false;
     let changed = false;
     for (const entry of members) {
+        if (nested && !entry?.member) continue;
         const m = entry?.member ?? entry;
         if (!m || typeof m !== "object") continue;
         if (applyToUserObject(m.user)) changed = true;
-        if (applyToMember(m.user?.id ?? m.user_id, m)) changed = true;
+        if (applyToMember(m.user?.id ?? m.user_id ?? entry.user_id, m)) changed = true;
     }
     return changed;
+}
+
+function applyGuildMembers(data: Record<string, any>) {
+    const changed = applyToMemberList(data?.members ?? data?.updated_members);
+    if (applyToMemberList(data?.voice_states ?? data?.updated_voice_states, true) || changed) return data;
 }
 
 function applySnapshot(data: Record<string, any>) {
@@ -363,7 +372,7 @@ function applySnapshot(data: Record<string, any>) {
     }
     if (Array.isArray(data.guilds)) {
         for (const guild of data.guilds) {
-            if (applyToMemberList(guild?.members)) changed = true;
+            if (applyGuildMembers(guild)) changed = true;
         }
     }
     if (Array.isArray(data.merged_members)) {
@@ -382,21 +391,23 @@ function applySnapshot(data: Record<string, any>) {
     if (changed) return data;
 }
 
-function applyToMessage(data: Record<string, any>): boolean {
-    if (!data || typeof data !== "object") return false;
-    let changed = applyToUserObject(data.author);
-    if (applyToMember(data.author?.id, data.member)) changed = true;
-    if (data.referenced_message && typeof data.referenced_message === "object") {
-        if (applyToUserObject(data.referenced_message.author)) changed = true;
-        if (applyToMember(data.referenced_message.author?.id, data.referenced_message.member)) changed = true;
+function applyToMessage(data: Record<string, any>) {
+    if (!data || typeof data !== "object") return;
+    const patch: Record<string, any> = {};
+    if (applyToUserObject(data.author)) patch.author = data.author;
+    if (applyToMember(data.author?.id, data.member)) patch.member = data.member;
+    const reply = data.referenced_message;
+    if (reply && typeof reply === "object") {
+        if (applyToUserObject(reply.author)) patch.referenced_message = reply;
+        if (applyToMember(reply.author?.id, reply.member)) patch.referenced_message = reply;
     }
     if (Array.isArray(data.mentions)) {
         for (const mention of data.mentions) {
-            if (applyToUserObject(mention)) changed = true;
-            if (applyToMember(mention?.id, mention?.member)) changed = true;
+            if (applyToUserObject(mention)) patch.mentions = data.mentions;
+            if (applyToMember(mention?.id, mention?.member)) patch.mentions = data.mentions;
         }
     }
-    return changed;
+    if (Object.keys(patch).length) return patch;
 }
 
 const settings = definePluginSettings({}).withPrivateSettings<{
@@ -908,6 +919,12 @@ definePlugin({
         "user-profile-overflow-menu": addEditUser,
     },
 
+    renderMessageAccessory({ message, channelId, messageId }) {
+        const patch = applyToMessage(message);
+        if (patch) updateMessage(channelId, messageId, patch);
+        return null;
+    },
+
     renderMemberListDecorator({ user }) {
         const hex = user?.id ? settings.plain.users?.[user.id]?.usernameColor : undefined;
         if (!hex || !/^[0-9a-f]{6}$/i.test(hex)) return null;
@@ -944,8 +961,11 @@ definePlugin({
             }
             if (changed) return data;
         },
-        GUILD_CREATE(data: Record<string, any>) {
-            if (applyToMemberList(data?.members)) return data;
+        GUILD_CREATE: applyGuildMembers,
+        PASSIVE_UPDATE_V1: applyGuildMembers,
+        PASSIVE_UPDATE_V2: applyGuildMembers,
+        THREAD_MEMBERS_UPDATE(data: Record<string, any>) {
+            if (applyToMemberList(data?.added_members, true)) return data;
         },
         GUILD_MEMBERS_CHUNK(data: Record<string, any>) {
             if (applyToMemberList(data?.members)) return data;

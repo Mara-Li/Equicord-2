@@ -6,6 +6,7 @@ import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { ChannelStore, FrecencyStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
+import { imageTarget } from "@utils/imageActions";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { deflateSync, inflateSync } from "fflate";
@@ -167,6 +168,13 @@ function persistFavorites(): void {
     publishFavorites();
 }
 
+const IS_ANIMATED = 1 << 5;
+
+function isAnimated(item: Record<string, any>) {
+    return item.animated || item.srcIsAnimated || item.content_type === "image/gif"
+        || /\.gif(?:[?#]|$)/i.test(item.url) || /\.gif(?:[?#]|$)/i.test(item.proxy_url ?? item.proxyURL);
+}
+
 function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: string): FavoriteEntry[] {
     const msg = rawMsg?.message_snapshots?.[0]?.message ?? rawMsg;
     if (!msg) return [];
@@ -185,9 +193,8 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
         found.push(entry);
     };
 
-    for (const a of msg.attachments ?? []) {
-        if (attachmentId && String(a?.id) !== attachmentId) continue;
-        if (a?.content_type === "image/gif" || /\.gif(?:[?#]|$)/i.test(a?.url)) continue;
+    function addAttachment(a: Record<string, any>) {
+        if (!a || (a.flags & IS_ANIMATED) || isAnimated(a)) return;
         const file = !/^(?:image|video)\//.test(a?.content_type ?? "") && !/\.(?:avif|jpe?g|png|webp|webm|mp4)$/i.test(a?.filename);
         add(a?.url || a?.proxy_url, a?.filename, {
             attachmentId: file ? a?.id : undefined,
@@ -201,6 +208,9 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
             preview: a?.proxy_url ?? a?.placeholder_url,
         });
     }
+    for (const a of msg.attachments ?? []) {
+        if (!attachmentId || String(a?.id) === attachmentId) addAttachment(a);
+    }
     if (attachmentId) return found;
     for (const e of msg.embeds ?? []) {
         if (!e || e.type === "gifv") continue;
@@ -213,7 +223,7 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
             continue;
         }
         for (const image of Array.isArray(e.images) && e.images.length ? e.images : [e.image]) {
-            if (!image?.url || image.animated || /\.gif(?:[?#]|$)/i.test(image.url)) continue;
+            if (!image?.url || isAnimated(image)) continue;
             add(image.url, e.title, {
                 preview: image.proxy_url ?? image.proxyURL, format: 1, width: image.width, height: image.height,
             });
@@ -242,10 +252,10 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
         for (const c of nodes) {
             if (!c || typeof c !== "object") continue;
             // Components V2 File (type 13) / Media Gallery (type 12)
-            if (c.file?.url) add(c.file.url, c.name || c.file.filename, {
-                attachmentId: c.id, size: c.size, contentType: c.file.content_type, description: c.description,
+            if (c.file?.url) addAttachment({
+                ...c.file, id: c.id, filename: c.name || c.file.filename, size: c.size, description: c.description,
             });
-            if (c.media?.url) add(c.media.url, c.description, {
+            if (c.media?.url && !isAnimated(c.media)) add(c.media.url, c.description, {
                 preview: c.media.proxy_url, width: c.media.width, height: c.media.height,
                 format: c.media.content_type?.startsWith("video/") ? 2 : 1,
             });
@@ -471,9 +481,9 @@ definePlugin({
 
         addMessageAccessory("FavoriteAnything", ({ message, messageId }) => {
             embedButtons.delete(messageId);
-            const embeds = message.message_snapshots?.[0]?.message?.embeds ?? message.embeds;
-            if (!Array.isArray(embeds) || !embeds.length) return null;
-            const items = extractEntries({ embeds }).filter(item => URL.parse(item.url)?.protocol === "https:");
+            const { attachments, embeds, components } = message.message_snapshots?.[0]?.message ?? message;
+            if (!attachments?.length && !embeds?.length && !components?.length) return null;
+            const items = extractEntries({ attachments, embeds, components }).filter(item => URL.parse(item.url)?.protocol === "https:");
             if (!items.length) return null;
             const buttons = new Map<string, FavoriteEntry>();
             const saved = new Set(favorites.map(entryKey));
@@ -505,12 +515,16 @@ definePlugin({
                 icon: "icons/Star.svg",
                 id: "vc-favorite-anything",
                 label: "Favorite Attachment",
-                render({ attachmentId }) {
+                render(context) {
+                    if (context.emojiId || context.stickerId) return null;
+                    const { attachmentId } = context;
+                    const selected = attachmentId && !context.messageId ? imageTarget(context) : undefined;
+                    if (selected && !selected.message) return null;
                     return {
                         async onClick(event) {
                             const runId = currentRunId;
-                            const message = await getContextMessage(event);
-                            if (active && currentRunId === runId) toggleFavorites(extractEntries(message, attachmentId), event.messageId);
+                            const message = selected?.message ?? await getContextMessage(event);
+                            if (active && currentRunId === runId) toggleFavorites(extractEntries(message, attachmentId), selected?.messageId ?? event.messageId);
                         },
                     };
                 },

@@ -4,6 +4,7 @@ import { RestAPI } from "@api/RestAPI";
 import { MessageStore, UserStore } from "@api/Stores";
 import { getCachedUser } from "@api/Users";
 import { Devs } from "@utils/constants";
+import { CODE_OR_SPOILER } from "@utils/inlineMarkdown";
 import { cacheMentionUser } from "@utils/native";
 import definePlugin from "@utils/types";
 
@@ -45,14 +46,15 @@ function cacheUser(user: Record<string, any>): void {
         const oldest = userCache.keys().next().value;
         if (oldest !== undefined) userCache.delete(oldest);
     }
-    userCache.set(user.id, user);
+    const { member, ...account } = user;
+    userCache.set(user.id, account);
 }
 
 function resolveCachedUser(id: string): Record<string, any> | undefined {
-    const cached = userCache.get(id);
-    if (cached) return cached;
     const fromStore = UserStore.getUser(id);
     if (fromStore?.username) return fromStore;
+    const cached = userCache.get(id);
+    if (cached) return cached;
     const nativeUser = getCachedUser(id);
     if (nativeUser?.username) {
         return {
@@ -63,6 +65,11 @@ function resolveCachedUser(id: string): Record<string, any> | undefined {
         };
     }
     return undefined;
+}
+
+function visibleContent(content?: string) {
+    if (typeof content !== "string" || !content.includes("<@")) return "";
+    return content.replace(/\\./g, " ").replace(CODE_OR_SPOILER, " ");
 }
 
 async function nextMention() {
@@ -94,11 +101,13 @@ async function nextMention() {
         }
         for (const [messageId, channelId] of sources.get(id) ?? []) {
             const message = MessageStore.getMessage(channelId, messageId);
-            if (!message?.content?.includes(`<@${id}>`) && !message?.content?.includes(`<@!${id}>`)) continue;
+            if (!message) continue;
+            const content = visibleContent(message.content);
+            if (!content.includes(`<@${id}>`) && !content.includes(`<@!${id}>`)) continue;
             const mentions = [...(message.mentions ?? [])];
             const index = mentions.findIndex(u => u?.id === id);
             if (index >= 0 && mentions[index].username) continue;
-            if (index >= 0) mentions[index] = user;
+            if (index >= 0) mentions[index] = { ...mentions[index], ...user };
             else mentions.push(user);
             updateMessage(channelId, messageId, { mentions });
         }
@@ -127,7 +136,8 @@ function resume() {
 }
 
 function hydrateMentions(msg: Record<string, any>, unresolved?: Set<string>): boolean {
-    if (typeof msg?.content !== "string" || !msg.content.includes("<@")) return false;
+    const content = visibleContent(msg?.content);
+    if (!content) return false;
     const existing = new Set<string>();
     if (Array.isArray(msg.mentions)) {
         for (const u of msg.mentions) {
@@ -140,14 +150,14 @@ function hydrateMentions(msg: Record<string, any>, unresolved?: Set<string>): bo
     let changed = false;
     MENTION_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = MENTION_RE.exec(msg.content)) !== null) {
+    while ((m = MENTION_RE.exec(content)) !== null) {
         const id = m[1];
         if (existing.has(id)) continue;
         const cached = resolveCachedUser(id);
         if (cached) {
             if (!Array.isArray(msg.mentions)) msg.mentions = [];
             const index = msg.mentions.findIndex((u: any) => u?.id === id);
-            if (index >= 0) msg.mentions[index] = cached;
+            if (index >= 0) msg.mentions[index] = { ...msg.mentions[index], ...cached };
             else msg.mentions.push(cached);
             existing.add(id);
             changed = true;

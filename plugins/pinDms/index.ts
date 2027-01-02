@@ -3,8 +3,9 @@ import * as DataStore from "@api/DataStore";
 import { addHeaderBarButton, updateHeaderBarButton } from "@api/HeaderBar";
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, UserStore } from "@api/Stores";
+import { ChannelStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { memberEvents } from "@utils/memberEvents";
 import { confirmAction, openModal } from "@utils/modal";
 import { openChannel } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -17,6 +18,7 @@ const PinOrder = {
 const DEFAULT_COLOR = 10070709;
 const LEGACY_STORE_KEY = "PinDMs_pinnedChannels";
 const latest = new Map<string, string>();
+const recipientNames = new Map<string, string>();
 let panelOwner = "";
 let page = 0;
 const PAGE_SIZE = 8;
@@ -123,13 +125,21 @@ function ensureDefaultCategory(categories: Category[]): Category {
     return created;
 }
 
+function adjacentPin(channels: string[], index: number, direction: -1 | 1): number {
+    for (let i = index + direction; i >= 0 && i < channels.length; i += direction) {
+        const channel = ChannelStore.getChannel(channels[i]);
+        if (channel?.type === 1 || channel?.type === 3) return i;
+    }
+    return -1;
+}
+
 function moveChannel(channelId: string, direction: -1 | 1): boolean {
     const categories = getCategories().map(c => ({ ...c, channels: [...c.channels] }));
     const cat = categories.find(c => c.channels.includes(channelId));
     if (!cat) return false;
     const idx = cat.channels.indexOf(channelId);
-    const nextIdx = idx + direction;
-    if (nextIdx < 0 || nextIdx >= cat.channels.length) return false;
+    const nextIdx = adjacentPin(cat.channels, idx, direction);
+    if (nextIdx < 0) return false;
     [cat.channels[idx], cat.channels[nextIdx]] = [cat.channels[nextIdx], cat.channels[idx]];
     saveCategories(categories);
     return true;
@@ -139,8 +149,7 @@ function canMoveChannel(channelId: string | undefined, direction: -1 | 1): boole
     if (!channelId) return false;
     const cat = getCategories().find(c => c.channels.includes(channelId));
     if (!cat) return false;
-    const nextIdx = cat.channels.indexOf(channelId) + direction;
-    return nextIdx >= 0 && nextIdx < cat.channels.length;
+    return adjacentPin(cat.channels, cat.channels.indexOf(channelId), direction) >= 0;
 }
 
 function channelRecipientIds(ch: Record<string, any> | undefined): string[] {
@@ -171,13 +180,28 @@ function categoryColor(color = DEFAULT_COLOR): string {
     return `#${color.toString(16).padStart(6, "0")}`;
 }
 
-function refreshPinnedChannel({ id }: { id: string }) {
+function refreshPinnedChannel({ id, channel_id }: { id?: string; channel_id?: string }) {
+    id ??= channel_id;
     if (!id || !isPinned(id)) return;
     refreshMemberListDecorators();
     if (panelOwner) renderPins();
 }
 
+function recipientName(id: string) {
+    const user = UserStore.getUser(id);
+    return user?.global_name || user?.username || id;
+}
+
+function recipientChanged(id?: string) {
+    return id && recipientNames.has(id) && recipientNames.get(id) !== recipientName(id);
+}
+
+function refreshRecipient(data: Record<string, any>) {
+    if (recipientChanged(data.user?.id ?? data.member?.user?.id)) renderPins();
+}
+
 function renderPins(): void {
+    recipientNames.clear();
     if (panelOwner !== currentUserId()) panelOwner = "";
     if (!panelOwner) {
         page = 0;
@@ -186,6 +210,7 @@ function renderPins(): void {
     }
     const children: Equicord.UiNode[] = [];
     const categories = getCategories();
+    const selected = SelectedChannelStore.getChannelId();
     for (const [index, category] of categories.entries()) {
         const { id, name, color, collapsed } = category;
         const actions: Equicord.UiNode[] = [
@@ -202,8 +227,8 @@ function renderPins(): void {
         children.push({
             type: "row", gap: 4, align: "center", wrap: true, children: actions,
         });
-        if (collapsed) continue;
         const channels = category.channels.flatMap(channelId => {
+            if (collapsed && channelId !== selected) return [];
             const channel = ChannelStore.getChannel(channelId);
             if (channel?.type !== 1 && channel?.type !== 3) return [];
             const cached = String(channel.last_message_id ?? "0").padStart(20, "0");
@@ -214,8 +239,9 @@ function renderPins(): void {
         if (settings.store.pinOrder !== PinOrder.Custom) channels.sort((a, b) => b.last.localeCompare(a.last));
         for (const { channelId, channel } of channels) {
             const label = channel.name || channelRecipientIds(channel).map(userId => {
-                const user = UserStore.getUser(userId);
-                return user?.global_name || user?.username || userId;
+                const name = recipientName(userId);
+                recipientNames.set(userId, name);
+                return name;
             }).join(", ");
             children.push({
                 type: "button", id: `dm-${channelId}`, label: label || channelId,
@@ -446,11 +472,15 @@ definePlugin({
         stopped = true;
         panelOwner = "";
         latest.clear();
+        recipientNames.clear();
         removeButton?.();
         removeButton = undefined;
     },
 
     gateway: {
+        ...memberEvents((_, members) => {
+            if (recipientNames.size && members.some(m => recipientChanged(m?.user?.id))) renderPins();
+        }),
         READY(data: { user?: { id?: string } }) {
             latest.clear();
             panelOwner = "";
@@ -460,15 +490,34 @@ definePlugin({
                 void migratePinsForUser(data.user.id);
             }
         },
-        MESSAGE_CREATE({ guild_id, channel_id, id }) {
-            if (guild_id || !channel_id || !id || !isPinned(channel_id)) return;
-            const next = String(id).padStart(20, "0");
-            if (next <= (latest.get(channel_id) ?? "")) return;
-            latest.set(channel_id, next);
-            if (panelOwner && settings.store.pinOrder !== PinOrder.Custom) renderPins();
+        MESSAGE_CREATE({ guild_id, channel_id, id, author }) {
+            if (!guild_id && channel_id && id && isPinned(channel_id)) {
+                const next = String(id).padStart(20, "0");
+                if (next > (latest.get(channel_id) ?? "")) {
+                    latest.set(channel_id, next);
+                    if (panelOwner && settings.store.pinOrder !== PinOrder.Custom) return renderPins();
+                }
+            }
+            if (recipientChanged(author?.id)) renderPins();
+        },
+        MESSAGE_UPDATE({ author }) {
+            if (recipientChanged(author?.id)) renderPins();
+        },
+        RELATIONSHIP_ADD: refreshRecipient,
+        RELATIONSHIP_UPDATE: refreshRecipient,
+        VOICE_STATE_UPDATE: refreshRecipient,
+        "equicord:channel-select"() {
+            if (panelOwner) renderPins();
         },
         CHANNEL_CREATE: refreshPinnedChannel,
         CHANNEL_UPDATE: refreshPinnedChannel,
+        CHANNEL_RECIPIENT_ADD: refreshPinnedChannel,
+        CHANNEL_RECIPIENT_REMOVE: refreshPinnedChannel,
+        READY_SUPPLEMENTAL({ lazy_private_channels }) {
+            if (!lazy_private_channels?.length) return;
+            refreshMemberListDecorators();
+            if (panelOwner) renderPins();
+        },
         CHANNEL_DELETE({ id }) {
             latest.delete(id);
             refreshPinnedChannel({ id });

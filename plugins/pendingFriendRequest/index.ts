@@ -116,7 +116,7 @@ definePlugin({
             updateRelationship(r);
         },
         RELATIONSHIP_UPDATE(r: { id?: string; type?: number; user?: { username?: string } }) {
-            updateRelationship(r);
+            if (r.type != null) updateRelationship(r);
         },
         RELATIONSHIP_REMOVE(r: { id?: string }) {
             if (typeof r?.id === "string") {

@@ -2,6 +2,7 @@ import { refreshMessageDecorations } from "@api/MessageDecorations";
 import { definePluginSettings } from "@api/Settings";
 import { GuildStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { memberEvents } from "@utils/memberEvents";
 import definePlugin, { OptionType } from "@utils/types";
 
 const DisplayStyle = {
@@ -110,29 +111,17 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { guilds?: Record<string, any>[]; }) {
-            if (!Array.isArray(data?.guilds)) return;
-            for (const g of data.guilds) {
-                if (typeof g?.id === "string" && Array.isArray(g.members)) {
-                    for (const m of g.members) recordMember(g.id, m);
-                }
+        ...memberEvents((guildId, members) => {
+            for (const member of members) recordMember(guildId, member);
+        }),
+        READY({ guilds, merged_members }) {
+            timeouts.clear();
+            if (!Array.isArray(guilds)) return;
+            for (const [index, guild] of guilds.entries()) {
+                if (!guild?.id) continue;
+                for (const member of guild.members ?? []) recordMember(guild.id, member);
+                for (const member of merged_members?.[index] ?? []) recordMember(guild.id, member);
             }
-        },
-        GUILD_CREATE(g: Record<string, any>) {
-            if (typeof g?.id === "string" && Array.isArray(g.members)) {
-                for (const m of g.members) recordMember(g.id, m);
-            }
-        },
-        GUILD_MEMBER_ADD(m: Record<string, any>) {
-            if (typeof m?.guild_id === "string") recordMember(m.guild_id, m);
-        },
-        GUILD_MEMBER_UPDATE(m: Record<string, any>) {
-            if (typeof m?.guild_id === "string") recordMember(m.guild_id, m);
-        },
-        GUILD_MEMBER_REMOVE(m: Record<string, any>) {
-            const guildId = typeof m?.guild_id === "string" ? m.guild_id : "";
-            const uid = m?.user?.id ?? m?.user_id;
-            if (guildId && uid) recordMember(guildId, { user_id: uid, communication_disabled_until: null });
         },
         GUILD_DELETE(g: Record<string, any>) {
             const guildId = typeof g?.id === "string" ? g.id : "";
@@ -140,23 +129,6 @@ definePlugin({
             const prefix = `${guildId}:`;
             for (const key of timeouts.keys()) {
                 if (key.startsWith(prefix)) timeouts.delete(key);
-            }
-        },
-        GUILD_MEMBERS_CHUNK(data: Record<string, any>) {
-            if (typeof data?.guild_id === "string" && Array.isArray(data.members)) {
-                for (const m of data.members) recordMember(data.guild_id, m);
-            }
-        },
-        GUILD_MEMBER_LIST_UPDATE(data: Record<string, any>) {
-            const guildId = typeof data?.guild_id === "string" ? data.guild_id : "";
-            if (!guildId || !Array.isArray(data?.ops)) return;
-            for (const op of data.ops) {
-                if (op?.item?.member) recordMember(guildId, op.item.member);
-                if (Array.isArray(op?.items)) {
-                    for (const item of op.items) {
-                        if (item?.member) recordMember(guildId, item.member);
-                    }
-                }
             }
         },
     },

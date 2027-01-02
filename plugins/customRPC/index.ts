@@ -205,12 +205,13 @@ function stopTimestampLoop(): void {
 function startTimestampLoop(): void {
     stopTimestampLoop();
     if (!settings.store.enablePresence) return;
+    startTimestamp = Date.now();
     const prof = getActiveProfile();
     if (!prof || prof.timestampMode !== TimestampMode.CUSTOM || !prof.startTime || !prof.endTime) return;
     const duration = prof.endTime - prof.startTime;
     if (duration <= 0) return;
 
-    loopAnchor = Date.now();
+    loopAnchor = startTimestamp;
     loopInterval = setInterval(() => {
         if (Date.now() >= loopAnchor + duration) {
             loopAnchor = Date.now();
@@ -488,7 +489,7 @@ const settings = definePluginSettings({
                             value: String(tsMode),
                             options: [
                                 { label: "None", value: String(TimestampMode.NONE) },
-                                { label: "Since discord open", value: String(TimestampMode.NOW) },
+                                { label: "Since profile activation", value: String(TimestampMode.NOW) },
                                 { label: "Same as your current time (not reset after 24h)", value: String(TimestampMode.TIME) },
                                 { label: "Custom", value: String(TimestampMode.CUSTOM) },
                             ],
@@ -673,7 +674,6 @@ definePlugin({
 
     async start() {
         active = true;
-        startTimestamp = Date.now();
         migrateProfiles();
         await migrateLegacyPresets();
         if (!active) return;
@@ -712,6 +712,7 @@ definePlugin({
         },
         READY() {
             if (settings.store.enablePresence && getActiveProfile()?.appName) {
+                startTimestamp = Date.now();
                 pushPresence();
             }
         },

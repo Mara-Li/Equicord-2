@@ -12,11 +12,18 @@ export async function loadTags(): Promise<Record<string, string[]>> {
     try {
         const parsed = JSON.parse(saved);
         if (!Array.isArray(parsed)) return tags;
+        const members = new Map<string, Set<string>>();
         for (const entry of parsed) {
             if (typeof entry?.tagName !== "string" || !Array.isArray(entry.userIds)) continue;
             const name = normalizeTag(entry.tagName);
-            if (name) tags[name] = entry.userIds.filter((id: unknown) => typeof id === "string" && /^\d+$/.test(id));
+            if (!name) continue;
+            const ids = members.get(name) ?? new Set<string>();
+            for (const id of entry.userIds) {
+                if (typeof id === "string" && /^\d+$/.test(id)) ids.add(id);
+            }
+            members.set(name, ids);
         }
+        for (const [name, ids] of members) tags[name] = [...ids];
     } catch {}
     return tags;
 }

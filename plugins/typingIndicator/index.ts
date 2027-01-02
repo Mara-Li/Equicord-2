@@ -107,7 +107,7 @@ function refresh() {
                     avatars: indicatorMode & IndicatorMode.Avatars ? visible.slice(0, 3).map(user => ({
                         id: user.id,
                         name: user.name,
-                        url: avatarUrlFor(user.id, { avatar: user.avatar, member: { avatar: user.memberAvatar } }, channel.guild_id).url,
+                        url: avatarUrlFor(user.id, { avatar: user.avatar, discriminator: user.discriminator, member: { avatar: user.memberAvatar } }, channel.guild_id).url,
                     })) : [],
                 };
                 continue;

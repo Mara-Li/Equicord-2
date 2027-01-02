@@ -15,13 +15,17 @@ export function reactorAvatar(user: Reactor, size: number) {
     return { type: "avatar" as const, userId: user.id, name, src, size };
 }
 
-export function reactorRow(user: Reactor, clickable: boolean, detail?: string): Equicord.UiNode {
+export function reactorRow(user: Reactor, clickable: boolean, timestamp?: string, label?: string): Equicord.UiNode {
     const avatar = reactorAvatar(user, 28);
     const { name } = avatar;
     const children: Equicord.UiNode[] = [
         avatar,
         clickable ? { type: "user_mention", userId: user.id, name } : { type: "text", text: name },
     ];
-    if (detail) children.push({ type: "text", text: detail, color: "muted" });
+    if (timestamp) {
+        const username = user.username ?? UserStore.getUser(user.id)?.username ?? user.id;
+        const time = username === name ? timestamp : username + " at " + timestamp;
+        children.push({ type: "text", text: label ? label + " · " + time : time, color: "muted" });
+    }
     return { type: "row", gap: 8, align: "center", wrap: true, children };
 }

@@ -2,15 +2,18 @@ import { definePluginSettings } from "@api/Settings";
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
 import { MessageStore, RelationshipStore } from "@api/Stores";
-import { inlineReply } from "@utils/inlineMarkdown";
-import { linkedChannel, messageLinks } from "@utils/messageLinks";
+import { messagePreview } from "@utils/inlineMarkdown";
+import { linkedChannel, linkedChannelEvents, messageLinks } from "@utils/messageLinks";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
 interface Target {
     channelId: string;
+    parentId?: string;
+    guildId?: string;
     sources: Set<string>;
     pending?: boolean;
+    missing?: boolean;
     preview?: Record<string, any>;
 }
 
@@ -21,6 +24,13 @@ function invalidate(id: string) {
     if (!target) return;
     targets.delete(id);
     for (const source of target.sources) refreshMessageAccessories(source);
+}
+
+function refreshChannel({ channelId }: { channelId: string }) {
+    for (const [id, target] of targets) {
+        if (target.channelId === channelId && target.missing && MessageStore.getMessage(channelId, id))
+            invalidate(id);
+    }
 }
 
 const settings = definePluginSettings({
@@ -58,8 +68,7 @@ const settings = definePluginSettings({
 function previewText(msg: Record<string, any>, compact: boolean, fallback?: string) {
     if (msg.deleted || (msg.author?.id && RelationshipStore.getRelationship(msg.author.id)?.type === 2)) return;
     const author = msg.author?.global_name || msg.author?.username || fallback;
-    const text = inlineReply(msg)
-        || (msg.attachments?.length ? "Attachment" : msg.embeds?.length ? "Embed" : "No text");
+    const text = messagePreview(msg) || "No text";
     const body = compact ? text.replace(/\s+/g, " ") : text;
     const tooltip = author ? author + (compact ? ": " : "\n") + body : body;
     return tooltip.length > 500 ? tooltip.slice(0, 499) + "…" : tooltip;
@@ -91,18 +100,22 @@ definePlugin({
                 if (tooltip) children.push({ type: "icon", size: 15, color: "muted", tooltip, icon: "icons/Chat.svg" });
             }
             for (const [id, channel] of links) {
-                if (channel !== channelId && !linkedChannel(channel)) continue;
+                const source = channel !== channelId ? linkedChannel(channel) : undefined;
+                if (channel !== channelId && !source) continue;
                 const reference = id === ref?.message_id && channel === (ref.channel_id ?? channelId);
                 const attached = reference && (forward ? message.message_snapshots?.[0]?.message : message.referenced_message);
                 let target = targets.get(id);
                 if (!target || target.channelId !== channel) {
                     if (targets.size >= 300) targets.delete(targets.keys().next().value!);
-                    target = { channelId: channel, sources: new Set() };
+                    target = { channelId: channel, guildId: source?.guild_id, sources: new Set() };
                     targets.set(id, target);
                 }
+                target.parentId = source?.parent_id;
                 if (target.sources.size >= 300) target.sources.delete(target.sources.values().next().value!);
                 target.sources.add(messageId);
-                const msg = MessageStore.getMessage(channel, id) ?? target.preview ?? attached;
+                const stored = MessageStore.getMessage(channel, id);
+                target.missing = !stored;
+                const msg = stored ?? target.preview ?? attached;
                 const tooltip = msg ? previewText(msg, compact, forward && reference ? "Forwarded message" : "Unknown User") : target.pending ? "Loading..." : "Preview message";
                 if (!tooltip) continue;
                 children.push({
@@ -121,12 +134,21 @@ definePlugin({
     },
 
     gateway: {
+        ...linkedChannelEvents(targets),
         READY() {
             targets.clear();
         },
+        RELATIONSHIP_ADD: () => refreshMessageAccessories(),
+        RELATIONSHIP_UPDATE: () => refreshMessageAccessories(),
+        RELATIONSHIP_REMOVE: () => refreshMessageAccessories(),
         USER_SETTINGS_PROTO_UPDATE() {
             if (settings.store.display === "auto" && targets.size) refreshMessageAccessories();
         },
+        MESSAGE_CREATE({ id, channel_id }) {
+            if (targets.get(id)?.channelId === channel_id) invalidate(id);
+        },
+        "equicord:messages-loaded": refreshChannel,
+        "equicord:channel-hydrated": refreshChannel,
         MESSAGE_UPDATE(data) {
             invalidate(data.id);
         },

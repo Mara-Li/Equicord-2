@@ -29,8 +29,8 @@ function upgradeImageUrl(rawUrl: unknown, width?: number, height?: number, path?
             url.searchParams.get("animated") !== "false" && /\.(?:gif|webp|a?png|avif)$/i.test(url.pathname);
         if (url.searchParams.get("animated") !== "false") url.searchParams.set("animated", freeze ? "false" : "true");
         if (url.searchParams.get("animated") === "false" && /\.gif$/i.test(url.pathname)) url.searchParams.set("format", "webp");
+        url.hostname = settings.store.originalImagesInChat ? "cdn.discordapp.com" : "media.discordapp.net";
         if (settings.store.originalImagesInChat) {
-            url.hostname = "cdn.discordapp.com";
             url.searchParams.delete("width");
             url.searchParams.delete("height");
             url.searchParams.delete("quality");
@@ -58,6 +58,12 @@ function upgradeImageUrl(rawUrl: unknown, width?: number, height?: number, path?
     }
 }
 
+function isImage(media: Record<string, any>) {
+    return typeof media.content_type === "string"
+        ? media.content_type.startsWith("image/")
+        : /\.(a?png|jpe?g|gif|webp|avif)(?:$|\?)/i.test(media.filename ?? media.url ?? media.proxy_url ?? "");
+}
+
 function upgradeMedia(media: Record<string, any> | undefined, path?: string) {
     if (!media?.proxy_url || (typeof media.content_type === "string" && !media.content_type.startsWith("image/"))) return;
     const next = upgradeImageUrl(media.proxy_url, media.width, media.height, path);
@@ -69,11 +75,7 @@ function imagePatch(msg: Record<string, any>, path?: string) {
     const patch: Record<string, any> = {};
     if (Array.isArray(msg.attachments)) {
         for (const [index, att] of msg.attachments.entries()) {
-            if (!att) continue;
-            const isImage =
-                (typeof att.content_type === "string" && att.content_type.startsWith("image/")) ||
-                (typeof att.content_type !== "string" && /\.(png|jpe?g|gif|webp|avif)(?:$|\?)/i.test(att.filename ?? att.url ?? ""));
-            if (!isImage) continue;
+            if (!att || !isImage(att)) continue;
             const next = upgradeMedia(att, path && `${path}/a/${att.id ?? index}`);
             if (next) {
                 patch.attachments ??= [...msg.attachments];
@@ -103,9 +105,10 @@ function imagePatch(msg: Record<string, any>, path?: string) {
             }
         }
     }
-    if (typeof msg.media?.content_type === "string") {
-        const media = upgradeMedia(msg.media, path);
-        if (media) patch.media = media;
+    for (const key of ["media", "file"]) {
+        if (!msg[key] || !isImage(msg[key])) continue;
+        const media = upgradeMedia(msg[key], path && `${path}/${key}`);
+        if (media) patch[key] = media;
     }
     for (const key of ["components", "items"]) {
         if (!Array.isArray(msg[key])) continue;

@@ -1,6 +1,6 @@
 import { addServerListElement, updateServerListElement } from "@api/ServerList";
 import { definePluginSettings } from "@api/Settings";
-import { GuildStore, PresenceStore, RelationshipStore } from "@api/Stores";
+import { GuildStore, PresenceStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -92,7 +92,7 @@ function refreshIndicatorLabel(nextMode?: number): void {
 
 function syncJoinRequestsFromReady(data: any): void {
     pendingJoinRequestGuildIds.clear();
-    const list = data?.user_guild_join_requests;
+    const list = data?.guild_join_requests ?? data?.user_guild_join_requests;
     if (!Array.isArray(list)) return;
     for (const req of list) {
         const guildId = String(req?.guild_id ?? "");
@@ -101,6 +101,17 @@ function syncJoinRequestsFromReady(data: any): void {
             pendingJoinRequestGuildIds.add(guildId);
         }
     }
+}
+
+function updateJoinRequest(data: Record<string, any>, event: string) {
+    const userId = data.request?.user_id ?? data.user_id;
+    if ((!userId && !event.startsWith("USER_")) || (userId && userId !== UserStore.getCurrentUser()?.id)) return;
+    const guildId = data.guild_id ?? data.request?.guild_id;
+    if (!guildId) return;
+    const status = data.status ?? data.request?.application_status;
+    if (event.endsWith("_DELETE") || status === "APPROVED" || status === "REJECTED") pendingJoinRequestGuildIds.delete(guildId);
+    else pendingJoinRequestGuildIds.add(guildId);
+    refreshIndicatorLabel();
 }
 
 definePlugin({
@@ -143,21 +154,10 @@ definePlugin({
         RELATIONSHIP_ADD() { refreshIndicatorLabel(); },
         RELATIONSHIP_REMOVE() { refreshIndicatorLabel(); },
         RELATIONSHIP_UPDATE() { refreshIndicatorLabel(); },
-        USER_GUILD_JOIN_REQUEST_UPDATE(data) {
-            const guildId = String(data?.request?.guild_id ?? data?.guild_id ?? "");
-            const status = String(data?.request?.application_status ?? data?.status ?? "");
-            if (guildId) {
-                if (status === "APPROVED" || status === "REJECTED") pendingJoinRequestGuildIds.delete(guildId);
-                else pendingJoinRequestGuildIds.add(guildId);
-                refreshIndicatorLabel();
-            }
-        },
-        USER_GUILD_JOIN_REQUEST_DELETE(data) {
-            const guildId = String(data?.guild_id ?? "");
-            if (guildId) {
-                pendingJoinRequestGuildIds.delete(guildId);
-                refreshIndicatorLabel();
-            }
-        },
+        GUILD_JOIN_REQUEST_CREATE: updateJoinRequest,
+        GUILD_JOIN_REQUEST_UPDATE: updateJoinRequest,
+        GUILD_JOIN_REQUEST_DELETE: updateJoinRequest,
+        USER_GUILD_JOIN_REQUEST_UPDATE: updateJoinRequest,
+        USER_GUILD_JOIN_REQUEST_DELETE: updateJoinRequest,
     },
 });

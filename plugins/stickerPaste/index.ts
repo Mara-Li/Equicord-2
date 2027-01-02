@@ -32,6 +32,10 @@ function refreshPreview() {
     });
 }
 
+function discardSticker({ id }: { id: string; }) {
+    if (stagedByChannel.delete(id) && selected === id) refreshPreview();
+}
+
 definePlugin({
     name: "StickerPaste",
     description: "Makes picking a sticker in the sticker picker insert it into the chatbox instead of instantly sending",
@@ -59,9 +63,11 @@ definePlugin({
             selected = channelId;
             refreshPreview();
         },
-        CHANNEL_DELETE({ id }) {
-            if (stagedByChannel.delete(id) && selected === id) refreshPreview();
-        },
+        GUILD_STICKERS_UPDATE: refreshPreview,
+        GUILD_CREATE: refreshPreview,
+        GUILD_DELETE: refreshPreview,
+        CHANNEL_DELETE: discardSticker,
+        THREAD_DELETE: discardSticker,
     },
 
     onBeforeRestRequest(req) {

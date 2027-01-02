@@ -10,7 +10,7 @@ import { loadTags, openDmForUser, queryTaggedUsers } from "../friendTags/search"
 
 const MAX_RESULTS = 20;
 
-let active = false;
+let picker: { modal: Equicord.CustomModalHandle; refresh(): void; } | undefined;
 
 function formatChannelLabel(channel: Record<string, any>): { title: string; subtitle: string; } {
     if (channel.guild_id) {
@@ -26,9 +26,8 @@ function formatChannelLabel(channel: Record<string, any>): { title: string; subt
     const recipients: any[] = Array.isArray(channel.recipients) && channel.recipients.length
         ? channel.recipients : Array.isArray(channel.recipient_ids) ? channel.recipient_ids : [];
     const users = recipients.map(recipient => {
-        if (recipient?.global_name || recipient?.username) return recipient;
         const id = typeof recipient === "string" ? recipient : recipient?.id;
-        return id && UserStore.getUser(id);
+        return (id && UserStore.getUser(id)) || recipient;
     });
     const names = users.map(user => user?.global_name || user?.username).filter(Boolean);
     return {
@@ -50,18 +49,24 @@ function getFrequentChannels(synced: Equicord.FrecencySettings | undefined) {
     return out.sort((a, b) => b.uses - a.uses);
 }
 
-let picker: Equicord.CustomModalHandle | undefined;
+function closePicker() {
+    picker?.modal.close();
+    picker = undefined;
+}
+
+function refreshPicker() {
+    picker?.refresh();
+}
 
 function openFrequentSwitcher(): void {
     if (picker) return;
     let query = "";
-    let closed = false;
-    const synced = FrecencyStore.getCurrentValue();
+    let synced = FrecencyStore.getCurrentValue();
     let channels = getFrequentChannels(synced);
     let tags: Record<string, string[]> | undefined;
     const buildBody = (): Equicord.UiNode => {
         const q = query.trim().toLowerCase();
-        const tagged = q.startsWith("&") ? tags : undefined;
+        const tagged = q.includes("&") ? tags : undefined;
         const results = tagged
             ? queryTaggedUsers(tagged, q).slice(0, MAX_RESULTS).map(item => ({
                 id: item.userId,
@@ -102,40 +107,52 @@ function openFrequentSwitcher(): void {
         size: "md",
         body: buildBody(),
         onClose() {
-            closed = true;
-            if (picker === modal) picker = undefined;
+            if (picker?.modal === modal) picker = undefined;
         },
         onAction(action, value) {
+            if (picker?.modal !== modal) return;
             if (action === "query") {
                 query = value ?? "";
                 modal.update({ body: buildBody() });
             } else if (tags && action.startsWith("dm:")) {
-                modal.close();
-                void openDmForUser(action.slice(3));
+                const id = action.slice(3);
+                if (!queryTaggedUsers(tags, query).some(item => item.userId === id)) {
+                    modal.update({ body: buildBody() });
+                    return;
+                }
+                closePicker();
+                void openDmForUser(id);
             } else if (action.startsWith("open:")) {
                 const id = action.slice(5);
                 const ch = ChannelStore.getChannel(id);
                 if (ch) {
                     openChannel?.(id, ch.guild_id ? String(ch.guild_id) : null);
-                    modal.close();
+                    closePicker();
                 }
             }
         },
     });
     if (!modal.native) return;
-    picker = modal;
+    picker = {
+        modal,
+        refresh() {
+            synced = FrecencyStore.getCurrentValue() ?? synced;
+            channels = getFrequentChannels(synced);
+            modal.update({ body: buildBody() });
+        },
+    };
     if (isPluginEnabled("FriendTags")) {
         void loadTags().then(value => {
-            if (closed || !active) return;
+            if (picker?.modal !== modal) return;
             tags = value;
             modal.update({ body: buildBody() });
         });
     }
     if (!synced) {
         void FrecencyStore.load().then(value => {
-            if (closed || !active) return;
-            channels = getFrequentChannels(value);
-            modal.update({ body: buildBody() });
+            if (picker?.modal !== modal) return;
+            synced = value;
+            refreshPicker();
         }).catch(() => {});
     }
 }
@@ -166,15 +183,35 @@ definePlugin({
         }),
     },
 
+    gateway: {
+        READY: closePicker,
+        READY_SUPPLEMENTAL: refreshPicker,
+        GUILD_CREATE: refreshPicker,
+        GUILD_UPDATE: refreshPicker,
+        GUILD_DELETE: refreshPicker,
+        RELATIONSHIP_ADD: refreshPicker,
+        RELATIONSHIP_UPDATE: refreshPicker,
+        RELATIONSHIP_REMOVE: refreshPicker,
+        CHANNEL_CREATE: refreshPicker,
+        CHANNEL_UPDATE: refreshPicker,
+        CHANNEL_DELETE: refreshPicker,
+        CHANNEL_RECIPIENT_ADD: refreshPicker,
+        CHANNEL_RECIPIENT_REMOVE: refreshPicker,
+        THREAD_CREATE: refreshPicker,
+        THREAD_UPDATE: refreshPicker,
+        THREAD_DELETE: refreshPicker,
+        THREAD_LIST_SYNC: refreshPicker,
+        USER_SETTINGS_PROTO_UPDATE(data) {
+            if ((data.settings ?? data).type === 2) refreshPicker();
+        },
+    },
+
     start() {
-        active = true;
         addKeyListener("keydown", handleKeydown);
     },
 
     stop() {
-        active = false;
-        picker?.close();
-        picker = undefined;
+        closePicker();
         removeKeyListener("keydown", handleKeydown);
     },
 });

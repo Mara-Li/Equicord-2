@@ -75,6 +75,7 @@ function loadEntries(): KeywordEntry[] {
         .map((e, i) => {
             let whitelist = Array.isArray(e.whitelist) ? e.whitelist.map(String) : [];
             let blacklist = Array.isArray(e.blacklist) ? e.blacklist.map(String) : [];
+            if (e.ignoreBots == null) migrated = true;
             if (Array.isArray(e.listIds) && typeof e.listType === "string") {
                 if (e.listType === "Whitelist") whitelist = e.listIds.map(String);
                 else blacklist = e.listIds.map(String);
@@ -84,7 +85,7 @@ function loadEntries(): KeywordEntry[] {
                 id: typeof e.id === "string" && e.id ? e.id : `kw-${i}`,
                 regex: typeof e.regex === "string" ? e.regex : "",
                 ignoreCase: Boolean(e.ignoreCase),
-                ignoreBots: e.ignoreBots !== undefined ? Boolean(e.ignoreBots) : Boolean(settings.store.ignoreBots),
+                ignoreBots: Boolean(e.ignoreBots ?? settings.store.ignoreBots),
                 whitelist,
                 blacklist,
                 listPriority: (e.listPriority === "Whitelist" ? "Whitelist" : "BlackList") as ListType,
@@ -121,13 +122,8 @@ function validateRegex(regex: string): string | null {
     }
 }
 
-function findMatch(msg: Record<string, any>, entries: KeywordEntry[]) {
-    if (entries.length === 0) return;
-
-    const guildId = resolveGuildId(msg);
+function findMatch(msg: Record<string, any>, author: { id?: string; bot?: boolean; } | undefined, entries: KeywordEntry[], guildId?: string) {
     const channelId: string = msg.channel_id ?? "";
-    const cached = (!msg.author && channelId && msg.id) ? MessageStore.getMessage(channelId, String(msg.id)) : undefined;
-    const author = msg.author ?? cached?.author;
     const authorId: string = author?.id ? String(author.id) : "";
     const isBot = Boolean(author?.bot);
     const texts = [msg.content];
@@ -174,20 +170,26 @@ function findMatch(msg: Record<string, any>, entries: KeywordEntry[]) {
 
 function processIncomingMessage(data: Record<string, any>, history?: { entries: KeywordEntry[]; logs: LoggedMessage[]; }) {
     if (!data) return;
-    const match = findMatch(data, history?.entries ?? loadEntries());
+    const entries = history?.entries ?? loadEntries();
+    if (!entries.length || (typeof data.content !== "string" && !Array.isArray(data.embeds))) return;
+    const channelGuildId = resolveGuildId(data);
+    const partial = !data.author || data.mentions === undefined || data.content === undefined || !data.timestamp || !channelGuildId;
+    const cached = !history && data.channel_id && data.id && partial
+        ? MessageStore.getMessage(String(data.channel_id), String(data.id))
+        : undefined;
+    const authorObj = data.author ?? cached?.author;
+    const guildId = channelGuildId ?? cached?.guild_id;
+    const match = findMatch(data, authorObj, entries, guildId);
     if (match === undefined) return;
     const currentUserId = getSelfId();
     if (currentUserId) {
+        if (data.mentions === undefined && Array.isArray(cached?.mentions)) data.mentions = cached.mentions;
         if (!Array.isArray(data.mentions)) data.mentions = [];
         if (!data.mentions.some((u: any) => String(u?.id) === currentUserId)) {
             data.mentions.push({ id: currentUserId });
             if (history) updateMessage(data.channel_id, data.id, { mentions: data.mentions });
         }
     }
-    const cached = (!data.author && data.channel_id && data.id)
-        ? MessageStore.getMessage(String(data.channel_id), String(data.id))
-        : undefined;
-    const authorObj = data.author ?? cached?.author;
     const authorId = authorObj?.id ? String(authorObj.id) : "";
     if (!currentUserId || authorId !== currentUserId) {
         const author = authorObj?.global_name || authorObj?.username || "Unknown";
@@ -203,7 +205,7 @@ function processIncomingMessage(data: Record<string, any>, history?: { entries: 
                 content: preview,
                 highlight: match.highlight,
                 channelId: String(data.channel_id ?? ""),
-                guildId: resolveGuildId(data),
+                guildId,
                 timestamp: String(data.timestamp ?? cached?.timestamp ?? new Date().toISOString()),
             });
             if (history) return data;
@@ -485,7 +487,7 @@ function handleAction(action: string, value?: string): void {
             id: makeId(),
             regex: "",
             ignoreCase: false,
-            ignoreBots: settings.store.ignoreBots,
+            ignoreBots: true,
             whitelist: [],
             blacklist: [],
             listPriority: "BlackList",
@@ -560,6 +562,7 @@ definePlugin({
     settings,
 
     start() {
+        loadEntries();
         equicord.ui.inboxTabs.add("keywords", {
             label: "Keywords",
             node: renderInbox(loadLog()),

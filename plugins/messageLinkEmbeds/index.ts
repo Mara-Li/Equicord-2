@@ -1,14 +1,16 @@
 import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, MessageStore } from "@api/Stores";
+import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { messageMarkdown } from "@utils/inlineMarkdown";
-import { linkedChannel, messageLinks } from "@utils/messageLinks";
+import { componentPreview, messageMarkdown } from "@utils/inlineMarkdown";
+import { avatarUrlFor } from "@utils/mentionAccessory";
+import { linkedChannel, linkedChannelEvents, messageLinks } from "@utils/messageLinks";
 import { openChannel } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const TENOR_RE = /^https:\/\/(?:www\.)?tenor\.com\//;
+const DISCORD_IMAGE = /^https:\/\/(?:media\.discordapp\.net\/|cdn\.discordapp\.com\/attachments\/)/;
 const MAX_CACHE = 300;
 
 interface CachedLinkedMsg {
@@ -16,15 +18,28 @@ interface CachedLinkedMsg {
     authorName: string;
     authorAvatar?: string;
     content: string;
+    components?: (string | Equicord.UiNode)[];
+    files: string[];
+    stickers: Equicord.UiNode[];
     mentions: Record<string, any>[];
     timestamp?: string;
-    images: string[];
+    images: Map<string, { width: number; height: number }>;
     guildId: string;
     channelId: string;
+    parentId?: string;
+    recipientId?: string;
     messageId: string;
     authorId?: string;
     attachmentsCount: number;
     embedsCount: number;
+    embedText: {
+        author: string;
+        title: string;
+        description: string;
+        fields: { name: string; value: string; inline: boolean }[];
+        pictures: Equicord.UiNode[];
+        footer: string;
+    }[];
     requiresRich: boolean;
 }
 
@@ -60,30 +75,118 @@ function noContent(attachments: number, embeds: number): string {
     return `[no content, ${attachments} attachment${attachments !== 1 ? "s" : ""} and ${embeds} embed${embeds !== 1 ? "s" : ""}]`;
 }
 
+function previewText(value: unknown) {
+    return typeof value === "string" ? value.replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]") : "";
+}
+
+function imageSource(image: Record<string, any>, seen: Set<string>) {
+    if (!image || image.spoiler || seen.size >= 10) return;
+    const src = image.proxy_url ?? image.proxyURL ?? image.url;
+    if (typeof src !== "string" || !DISCORD_IMAGE.test(src)) return;
+    if (src.includes("/SPOILER_") || seen.has(src)) return;
+    seen.add(src);
+    return src;
+}
+
+function previewImage(src: string, width: number, height: number, compact: boolean) {
+    const image: Equicord.UiNode = { type: "image", src, width: compact ? 180 : 300, animated: /\.gif(?:[?#]|$)/i.test(src) };
+    if (Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0) {
+        const limit = compact && width > height ? 400 : 300;
+        const scale = Math.min(1, limit / Math.max(width, height));
+        image.width = Math.max(1, Math.round(width * scale));
+        image.height = Math.max(1, Math.round(height * scale));
+    }
+    return image;
+}
+
 function toCachedMessage(msg: Record<string, any>, fallbackGuildId: string, fallbackChannelId: string): CachedLinkedMsg {
     const author = msg.author ?? {};
     const attachments: Record<string, any>[] = Array.isArray(msg.attachments) ? msg.attachments : [];
     const embeds: Record<string, any>[] = Array.isArray(msg.embeds) ? msg.embeds : [];
-    const components: unknown[] = Array.isArray(msg.components) ? msg.components : [];
-
-    const media = attachments.filter(a =>
-        !a?.filename?.startsWith("SPOILER_") && (a?.content_type?.startsWith?.("image/") || /\.(png|jpe?g|gif|webp)$/i.test(a?.filename ?? "")),
-    );
-    for (const embed of embeds) {
-        if (embed?.type === "image" || (embed?.type === "gifv" && !TENOR_RE.test(embed.url ?? ""))) {
-            const image = embed.image ?? embed.thumbnail;
-            if (image) media.push(image);
+    const preview = componentPreview(msg);
+    let components: CachedLinkedMsg["components"];
+    const seen = new Set<string>();
+    const files: string[] = [];
+    const media: Record<string, any>[] = [];
+    if (preview) {
+        components = [];
+        for (const part of preview.parts) {
+            if (typeof part === "string") {
+                components.push(previewText(part));
+            } else if (!part.media) {
+                components.push({ type: "text", text: part.file.filename, size: 14 });
+            } else if (part.file.content_type?.startsWith?.("image/")) {
+                const src = imageSource(part.file, seen);
+                if (src) components.push(previewImage(src, part.file.width, part.file.height, false));
+            }
+        }
+    } else {
+        for (const file of attachments) {
+            if (!file || file.spoiler || file.filename?.startsWith?.("SPOILER_")) continue;
+            const image = file.content_type ? file.content_type.startsWith?.("image/") : /\.(png|jpe?g|gif|webp)$/i.test(file.filename ?? "");
+            if (image) media.push(file);
+            else if (typeof file.filename === "string" && file.filename && files.length < 10) files.push(file.filename);
         }
     }
-    const images = new Set<string>();
+    const stickers: Equicord.UiNode[] = [];
+    if (!components && Array.isArray(msg.sticker_items)) {
+        for (const sticker of msg.sticker_items.slice(0, 3)) {
+            if (!/^\d{1,20}$/.test(sticker?.id)) continue;
+            const name = typeof sticker.name === "string" && sticker.name || "Sticker";
+            const format = sticker.format_type;
+            if (format !== 1 && format !== 2 && format !== 4) {
+                stickers.push({ type: "text", text: name });
+                continue;
+            }
+            stickers.push({
+                type: "image", size: 160, radius: 0, tooltip: name, animated: format !== 1,
+                src: `https://media.discordapp.net/stickers/${sticker.id}.${format === 4 ? "gif" : "png"}?size=160`,
+            });
+        }
+    }
+    const embedText: CachedLinkedMsg["embedText"] = [];
+    for (const embed of embeds) {
+        if (!embed || embed.spoiler) continue;
+        if (embedText.length < 10) {
+            const author = previewText(embed.author?.name);
+            const title = previewText(embed.title);
+            const description = previewText(embed.description);
+            const footer = previewText(embed.footer?.text);
+            const fields = [];
+            if (Array.isArray(embed.fields)) {
+                for (const field of embed.fields.slice(0, 25)) {
+                    const name = previewText(field?.name);
+                    const value = previewText(field?.value);
+                    if (name && value) fields.push({ name, value, inline: field.inline === true });
+                }
+            }
+            const pictures: Equicord.UiNode[] = [];
+            if (embed.type === "rich") {
+                for (const image of [embed.thumbnail, embed.image]) {
+                    const src = imageSource(image, seen);
+                    if (src) pictures.push(previewImage(src, image.width, image.height, false));
+                }
+            }
+            if (author || title || description || fields.length || pictures.length || footer) {
+                embedText.push({ author, title, description, fields, pictures, footer });
+            }
+        }
+        if (embed?.type === "image" || (embed?.type === "gifv" && !TENOR_RE.test(embed.url ?? ""))) {
+            const image = embed.image ?? embed.thumbnail;
+            if (image?.spoiler || embed.url?.includes?.("/SPOILER_")) continue;
+            if (embed.type === "gifv" && typeof embed.url === "string" && DISCORD_IMAGE.test(embed.url) && /\.gif(?:[?#]|$)/i.test(embed.url)) {
+                media.push({ url: embed.url, width: image?.width, height: image?.height });
+            } else if (image) media.push(image);
+        }
+    }
+    const images = new Map<string, { width: number; height: number }>();
     for (const image of media) {
-        const src = image.proxy_url ?? image.proxyURL ?? image.url;
-        if (typeof src !== "string" || !/^https:\/\/(?:media\.discordapp\.net\/|cdn\.discordapp\.com\/attachments\/)/.test(src)) continue;
-        if (!src.includes("/SPOILER_")) images.add(src);
-        if (images.size === 10) break;
+        if (seen.size >= 10) break;
+        const src = imageSource(image, seen);
+        if (src) images.set(src, { width: image.width, height: image.height });
     }
 
-    const requiresRich = components.length > 0
+    const requiresRich = !!components || (Array.isArray(msg.components) && msg.components.length > 0)
         || attachments.some(a => !a?.content_type?.startsWith?.("image/"))
         || embeds.some(e => e?.type !== "image" && (e?.type !== "gifv" || TENOR_RE.test(String(e?.url ?? ""))));
 
@@ -93,10 +196,14 @@ function toCachedMessage(msg: Record<string, any>, fallbackGuildId: string, fall
         authorAvatar: author.id && author.avatar
             ? `https://cdn.discordapp.com/avatars/${author.id}/${author.avatar}.${String(author.avatar).startsWith("a_") ? "gif" : "png"}`
             : undefined,
-        content: typeof msg.content === "string" ? msg.content.replace(/\|\|[\s\S]*?(?:\|\||$)/g, "[spoiler]") : "",
+        content: previewText(msg.content),
+        components,
+        stickers,
+        files,
+        embedText,
         mentions: Array.isArray(msg.mentions) ? msg.mentions : [],
         timestamp: typeof msg.timestamp === "string" ? msg.timestamp : undefined,
-        images: [...images],
+        images,
         guildId: typeof msg.guild_id === "string" ? msg.guild_id : fallbackGuildId,
         channelId: typeof msg.channel_id === "string" ? msg.channel_id : fallbackChannelId,
         messageId: String(msg.id),
@@ -116,15 +223,33 @@ function storeCachedMessage(entry: CachedLinkedMsg): void {
     messageCache.set(key, entry);
 }
 
-function channelLocationLabel(guildId: string, channelId: string): string {
+function channelLocation(guildId: string, channelId: string) {
     const ch = ChannelStore.getChannel(channelId);
-    if (ch?.type === 1) return "Direct Message";
-    if (ch?.type === 3) return ch.name ? `Group DM - ${ch.name}` : "Group DM";
+    if (ch?.type === 1) {
+        const recipient = ch.recipient_ids?.[0] ?? ch.recipients?.[0];
+        const id = typeof recipient === "string" ? recipient : recipient?.id;
+        const user = id && UserStore.getUser(id);
+        const member = ch.recipients?.[0];
+        const display = user?.global_name === undefined ? member?.global_name : user.global_name;
+        const name = display || user?.username || member?.username;
+        return {
+            recipientId: id,
+            label: name ? `Direct Message - @${name}` : "Direct Message",
+            src: id && (user || member) ? avatarUrlFor(id, { ...member, ...user }).url : undefined,
+        };
+    }
+    if (ch?.type === 3) return {
+        label: ch.name ? `Group DM - ${ch.name}` : "Group DM",
+        src: ch.icon ? `https://cdn.discordapp.com/channel-icons/${channelId}/${ch.icon}.png?size=64` : undefined,
+    };
     const resolvedGuildId = ch?.guild_id ?? (guildId !== "@me" ? guildId : undefined);
     const guild = resolvedGuildId ? GuildStore.getGuild(resolvedGuildId) : undefined;
-    if (guild?.name && ch?.name) return `${guild.name} - #${ch.name}`;
-    if (ch?.name) return `Server - #${ch.name}`;
-    return guildId === "@me" ? "Direct Message" : `Jump to message #${channelId}`;
+    const label = ch?.name ? `${guild?.name || "Server"} - #${ch.name}`
+        : guildId === "@me" ? "Direct Message" : `Jump to message #${channelId}`;
+    const src = guild?.icon
+        ? `https://cdn.discordapp.com/icons/${resolvedGuildId}/${guild.icon}.${guild.icon.startsWith("a_") ? "gif" : "webp"}?size=64`
+        : undefined;
+    return { label, src };
 }
 
 function resolveLink(channelId: string, messageId: string, authorId: string) {
@@ -186,7 +311,9 @@ function renderLinks(content: string, authorId: string, ancestors: string[], pat
             });
             continue;
         }
-        if (!linkedChannel(channel) || !isAllowed(entry.guildId, channel, authorId)) continue;
+        const source = linkedChannel(channel);
+        if (!source || !isAllowed(entry.guildId, channel, authorId)) continue;
+        entry.parentId = source.parent_id;
         if (entry.sources.size >= MAX_CACHE) entry.sources.delete(entry.sources.values().next().value!);
         entry.sources.add(ancestors[0]);
         const compact = isCompact(entry);
@@ -195,25 +322,60 @@ function renderLinks(content: string, authorId: string, ancestors: string[], pat
         author.push({ type: "text", text: entry.authorName, weight: 600, size: 14 });
         const sent = new Date(entry.timestamp ?? NaN);
         if (!Number.isNaN(sent.getTime())) author.push({ type: "text", text: sent.toLocaleString(), color: "muted", size: 12 });
-        const text = entry.content || noContent(entry.attachmentsCount, entry.embedsCount);
+        const imageOnly = !entry.requiresRich && entry.images.size && entry.attachmentsCount <= entry.images.size;
+        const components = compact ? undefined : entry.components;
+        const hasBody = imageOnly || (!compact && (components?.length || entry.files.length || entry.images.size || entry.embedText.length || entry.stickers.length));
+        const text = entry.content || (hasBody ? "" : noContent(entry.attachmentsCount, entry.embedsCount));
         const size = compact ? 13 : 14;
         const guildId = entry.guildId === "@me" ? undefined : entry.guildId;
         const children: Equicord.UiNode[] = [
             { type: "row", gap: 6, children: author },
-            messageMarkdown(text, guildId, entry.mentions, size),
         ];
-        for (const src of entry.images) {
-            children.push({ type: "image", src, width: compact ? 180 : 300, animated: /\.gif(?:[?#]|$)/i.test(src) });
+        if (text) children.push(messageMarkdown(text, guildId, entry.mentions, size));
+        if (!compact) {
+            for (const part of components ?? []) {
+                children.push(typeof part === "string" ? messageMarkdown(part, guildId, entry.mentions, size) : part);
+            }
+            for (const text of entry.files) children.push({ type: "text", text, size });
+            children.push(...entry.stickers);
+            for (const { author, title, description, fields, pictures, footer } of entry.embedText) {
+                const body: Equicord.UiNode[] = [];
+                if (author) body.push({ type: "text", text: author, weight: 600, size: 12 });
+                if (title) body.push({ type: "text", text: title, weight: 600, size });
+                if (description) body.push(messageMarkdown(description, guildId, entry.mentions, size));
+                let row: Equicord.UiNode[] = [];
+                for (const { name, value, inline } of fields) {
+                    const label: Equicord.UiNode = { type: "text", text: name, weight: 600, size };
+                    const content = messageMarkdown(value, guildId, entry.mentions, size);
+                    if (!inline) {
+                        body.push(label, content);
+                        row = [];
+                        continue;
+                    }
+                    if (!row.length) body.push({ type: "row", gap: 12, wrap: true, align: "start", children: row });
+                    row.push({ type: "stack", gap: 4, flexGrow: 1, children: [label, content] });
+                    if (row.length === 3) row = [];
+                }
+                body.push(...pictures);
+                if (footer) body.push({ type: "text", text: footer, size: 12, color: "muted" });
+                children.push({ type: "card", gap: 4, children: body });
+            }
+        }
+        for (const [src, { width, height }] of entry.images) {
+            if (compact && entry.components) break;
+            children.push(previewImage(src, width, height, compact));
         }
         const action = path + key;
         if (!compact && ancestors.length < 3 && entry.authorId) {
             children.push(...renderLinks(entry.content, entry.authorId, [...ancestors, id], action + "/"));
         }
+        const { label, src, recipientId } = channelLocation(entry.guildId, entry.channelId);
+        entry.recipientId = recipientId;
         children.push({
             type: "row", gap: 4, action: openChannel ? action : undefined,
             children: [
-                { type: "icon", icon: "icons/Link.svg", size: 13 },
-                { type: "text", text: channelLocationLabel(entry.guildId, entry.channelId), color: "link", size: 12 },
+                src ? { type: "image", src, size: 16, radius: 8 } : { type: "icon", icon: "icons/Link.svg", size: 13 },
+                { type: "text", text: label, color: "link", size: 12 },
             ],
         });
         nodes.push(compact || !settings.store.messageBackgroundColor
@@ -338,6 +500,7 @@ definePlugin({
     },
 
     gateway: {
+        ...linkedChannelEvents(messageCache),
         READY: clearCache,
         MESSAGE_UPDATE(data) {
             invalidate(data.channel_id, data.id);

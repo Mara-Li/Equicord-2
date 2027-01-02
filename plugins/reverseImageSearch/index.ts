@@ -1,6 +1,6 @@
 import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
-import { MessageStore, SelectedChannelStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { imageTarget } from "@utils/imageActions";
 import { openExternal } from "@utils/native";
 import definePlugin from "@utils/types";
 
@@ -14,23 +14,21 @@ const Engines: Record<string, string> = {
     ImgOps: "https://imgops.com/start?url=",
 };
 
-const searchMenu: NavContextMenuPatchCallback = (children, { navId, channelId, messageId, attachmentId }) => {
-    if (!channelId && attachmentId) channelId = SelectedChannelStore.getChannelId() ?? undefined;
-    if (!channelId) return;
-    const message = messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
-    if (!message && !attachmentId) return;
-    const attachments = message?.attachments ?? [];
-    let attachment = attachmentId
+const searchMenu: NavContextMenuPatchCallback = (children, context) => {
+    const { navId, attachmentId } = context;
+    let { message } = imageTarget(context);
+    if (attachmentId && context.messageId && navId !== "message" && !message?.attachments?.some((item: any) => item.id === attachmentId)) {
+        message = imageTarget({ ...context, messageId: undefined }).message;
+    }
+    if (!message) return;
+    const attachments = message.attachments ?? [];
+    const attachment = attachmentId
         ? attachments.find((item: any) => item.id === attachmentId)
         : attachments.length === 1 ? attachments[0] : undefined;
-    if (attachmentId && !attachment && navId !== "message") {
-        for (const cached of MessageStore.getMessages(channelId)) {
-            attachment = cached.attachments?.find((item: any) => item.id === attachmentId);
-            if (attachment) break;
-        }
-    }
     if (attachmentId && !attachment) return;
-    if (attachment && !attachment.content_type?.startsWith("image/") && !/\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(attachment.filename)) return;
+    if (attachment && (attachment.content_type
+        ? !/^image\//i.test(attachment.content_type)
+        : !/\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(attachment.filename))) return;
 
     const embed = !attachments.length && message?.embeds?.length === 1 ? message.embeds[0] : undefined;
     const image = attachment ?? embed?.image ?? embed?.thumbnail;

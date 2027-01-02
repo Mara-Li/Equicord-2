@@ -1,9 +1,9 @@
 import { findGroupChildrenByChildId, type NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { pickFiles } from "@api/Files";
 import { canvas, decode, text } from "@api/Images";
-import { MessageStore, SelectedChannelStore } from "@api/Stores";
+import { SelectedChannelStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
-import { imageActions } from "@utils/imageActions";
+import { imageActions, imageTarget } from "@utils/imageActions";
 import { editorButton, imageEditor } from "@utils/imageEditor";
 import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
@@ -412,12 +412,12 @@ async function remix(url?: string, channelId = SelectedChannelStore.getChannelId
     }
 }
 
-const imageMenu: NavContextMenuPatchCallback = (children, { channelId, messageId, attachmentId }) => {
-    if (!channelId || !messageId || children.flat().some(row => row?.id === "vc-remix")) return;
-    const message = MessageStore.getMessage(channelId, messageId);
-    const files = (message?.attachments ?? []).filter((file: { content_type?: string; }) =>
-        !file.content_type || /^image\/(png|jpe?g|webp)$/i.test(file.content_type));
-    const rows = imageActions(files, attachmentId, /\.(png|jpe?g|webp)$/i,
+const imageMenu: NavContextMenuPatchCallback = (children, context) => {
+    if (children.flat().some(row => row?.id === "vc-remix")) return;
+    const { channelId, message, attachmentId } = imageTarget(context);
+    if (!message?.attachments) return;
+    const rows = imageActions(message.attachments, attachmentId,
+        file => file.content_type ? /^image\/(png|jpe?g|webp)$/i.test(file.content_type) : /\.(png|jpe?g|webp)$/i.test(file.filename),
         "vc-remix", "Remix", url => void remix(url, channelId));
     const group = findGroupChildrenByChildId("copy-text", children);
     if (group) group.splice(group.findIndex(row => row.id === "copy-text") + 1, 0, ...rows);

@@ -28,6 +28,21 @@ function recordMember(guildId: string, m: Record<string, any>): void {
     });
 }
 
+function recordNestedMember(guildId: string, entry: Record<string, any>): void {
+    if (entry?.member) recordMember(guildId, { user_id: entry.user_id, ...entry.member });
+}
+
+function recordMessage({ guild_id, channel_id, author, member, mentions }: Record<string, any>): void {
+    if (!member && !mentions?.length) return;
+    const guildId = resolveGuildId(channel_id, guild_id);
+    if (typeof guildId !== "string") return;
+    if (author && member) recordMember(guildId, { ...member, user: author });
+    if (!Array.isArray(mentions)) return;
+    for (const user of mentions) {
+        if (user?.member) recordMember(guildId, { ...user.member, user });
+    }
+}
+
 function recordGuild(g: Record<string, any>): void {
     if (typeof g?.id !== "string") return;
     if (Array.isArray(g.channels)) {
@@ -35,15 +50,36 @@ function recordGuild(g: Record<string, any>): void {
             if (typeof ch?.id === "string") channelToGuild.set(ch.id, g.id);
         }
     }
-    if (Array.isArray(g.roles)) {
+    const roles = Array.isArray(g.roles) && (g.roles.length || g.data_mode !== "partial")
+        ? g.roles : g.partial_updates?.roles;
+    if (Array.isArray(roles) && (roles.length || roles === g.roles)) {
         const map = new Map<string, string>();
-        for (const r of g.roles) {
+        for (const r of roles) {
             if (typeof r?.id === "string" && typeof r?.name === "string") map.set(r.id, r.name);
         }
         guildRoles.set(g.id, map);
     }
+    if (Array.isArray(g.voice_states)) {
+        for (const voice of g.voice_states) recordNestedMember(g.id, voice);
+    }
     if (Array.isArray(g.members)) {
         for (const m of g.members) recordMember(g.id, m);
+    }
+}
+
+interface GuildSnapshot {
+    guilds?: Record<string, any>[];
+    merged_members?: Record<string, any>[][];
+}
+
+function recordGuilds(data: GuildSnapshot): void {
+    if (!Array.isArray(data?.guilds)) return;
+    for (const [index, guild] of data.guilds.entries()) {
+        recordGuild(guild);
+        const members = data.merged_members?.[index];
+        if (typeof guild?.id === "string" && Array.isArray(members)) {
+            for (const member of members) recordMember(guild.id, member);
+        }
     }
 }
 
@@ -90,7 +126,8 @@ function getMembersInRole(guildId: string, roleId: string): Array<{ id: string; 
     const found: Array<{ id: string; name: string }> = [];
     for (const [uid, member] of members.entries()) {
         if (roleId === guildId || member.roles.includes(roleId)) {
-            found.push({ id: uid, name: member.nick || member.name });
+            const user = member.nick ? undefined : UserStore.getUser(uid);
+            found.push({ id: uid, name: member.nick || user?.global_name || user?.username || member.name });
         }
     }
     return found;
@@ -201,18 +238,21 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { guilds?: Record<string, any>[]; merged_members?: Record<string, any>[][]; }) {
+        READY(data: GuildSnapshot) {
             channelToGuild.clear();
             guildRoles.clear();
             guildMembers.clear();
-            if (!Array.isArray(data?.guilds)) return;
-            for (const [index, guild] of data.guilds.entries()) {
-                recordGuild(guild);
-                const members = data.merged_members?.[index];
-                if (guild?.id && Array.isArray(members)) {
-                    for (const member of members) recordMember(guild.id, member);
-                }
-            }
+            recordGuilds(data);
+        },
+        READY_SUPPLEMENTAL: recordGuilds,
+        PASSIVE_UPDATE_V1(data: Record<string, any>) {
+            recordGuild({ id: data?.guild_id, members: data?.members, voice_states: data?.voice_states });
+        },
+        PASSIVE_UPDATE_V2(data: Record<string, any>) {
+            recordGuild({ id: data?.guild_id, members: data?.updated_members, voice_states: data?.updated_voice_states });
+        },
+        VOICE_STATE_UPDATE(voice: Record<string, any>) {
+            if (typeof voice?.guild_id === "string") recordNestedMember(voice.guild_id, voice);
         },
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);
@@ -286,19 +326,14 @@ definePlugin({
                 }
             }
         },
-        MESSAGE_CREATE(msg: Record<string, any>) {
-            if (typeof msg?.guild_id === "string" && msg?.author && msg?.member) {
-                recordMember(msg.guild_id, { ...msg.member, user: msg.author });
-            }
-        },
-        MESSAGE_REACTION_ADD({ guild_id, member }) {
-            if (guild_id && member) recordMember(guild_id, member);
+        MESSAGE_CREATE: recordMessage,
+        MESSAGE_UPDATE: recordMessage,
+        MESSAGE_REACTION_ADD(data) {
+            if (data.guild_id) recordNestedMember(data.guild_id, data);
         },
         THREAD_MEMBERS_UPDATE({ guild_id, added_members }) {
             if (!guild_id || !Array.isArray(added_members)) return;
-            for (const entry of added_members) {
-                if (entry?.member) recordMember(guild_id, entry.member);
-            }
+            for (const entry of added_members) recordNestedMember(guild_id, entry);
         },
     },
 

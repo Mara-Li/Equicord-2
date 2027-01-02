@@ -149,6 +149,9 @@ definePlugin({
         USER_GUILD_SETTINGS_UPDATE: refresh,
         THREAD_UPDATE: refresh,
         THREAD_MEMBER_UPDATE: refresh,
+        THREAD_MEMBERS_UPDATE({ id }) {
+            if (unread.has(id)) publish(id);
+        },
         THREAD_LIST_SYNC: refresh,
         GUILD_CREATE: refresh,
     },

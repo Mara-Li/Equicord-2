@@ -1,7 +1,9 @@
 import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
-import { MessageStore, SelectedChannelStore } from "@api/Stores";
+import { MessageStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
+import { imageTarget } from "@utils/imageActions";
+import { componentPreview } from "@utils/inlineMarkdown";
 import { openModal } from "@utils/modal";
 import { showToast, spawnMpv } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -35,26 +37,23 @@ function discordMediaUrl(value: unknown): string | undefined {
     }
 }
 
-function isMediaUrl(value: unknown): boolean {
-    const href = discordMediaUrl(value);
-    if (!href) return false;
-    return MEDIA_EXTENSION.test(new URL(href).pathname);
-}
-
 function videos(message: Record<string, any> | undefined, attachmentId?: string) {
     const results = new Map<string, string>();
     if (!message) return results;
-    const attachments: Record<string, any>[] = Array.isArray(message.attachments) ? message.attachments : [];
+    const source = message.message_snapshots?.[0]?.message ?? message;
+    const components = componentPreview(source);
+    const attachments: Record<string, any>[] = components ? components.parts.flatMap(part => typeof part === "string" ? [] : [part.file])
+        : Array.isArray(source.attachments) ? source.attachments : [];
     for (const attachment of attachments) {
         if (attachmentId && attachment.id !== attachmentId) continue;
-        const isTypedMedia = /^video\//.test(attachment.content_type ?? "");
-        if (isTypedMedia || isMediaUrl(attachment.url) || isMediaUrl(attachment.proxy_url)) {
-            const url = discordMediaUrl(attachment.url) ?? discordMediaUrl(attachment.proxy_url);
-            if (url) results.set(url, attachment.filename || "Video " + (results.size + 1));
-        }
+        const original = discordMediaUrl(attachment.url);
+        const proxy = discordMediaUrl(attachment.proxy_url);
+        const url = [original, proxy].find(href => href && MEDIA_EXTENSION.test(new URL(href).pathname))
+            ?? (/^video\//.test(attachment.content_type ?? "") ? original ?? proxy : undefined);
+        if (url) results.set(url, attachment.filename || "Video " + (results.size + 1));
     }
-    if (attachmentId) return results;
-    for (const embed of message.embeds ?? []) {
+    if (attachmentId || components) return results;
+    for (const embed of source.embeds ?? []) {
         if (embed.type === "gifv") continue;
         const url = discordMediaUrl(embed.video?.proxy_url) ?? discordMediaUrl(embed.video?.url);
         if (url && !results.has(url)) results.set(url, embed.title || "Video " + (results.size + 1));
@@ -71,18 +70,11 @@ function launchInMpv(url: string): void {
 }
 
 function contextMenuPatch(groupId: string): NavContextMenuPatchCallback {
-    return (children, { navId, channelId, messageId, attachmentId, emojiId }) => {
-        if (!channelId && attachmentId) channelId = SelectedChannelStore.getChannelId() ?? undefined;
-        if (!channelId || emojiId) return;
-        if (!messageId && attachmentId) {
-            messageId = MessageStore.getMessages(channelId).find(msg =>
-                msg.attachments?.some((file: { id: string; }) => file.id === attachmentId)
-            )?.id;
-        }
-        if (!messageId) return;
-        const message = MessageStore.getMessage(channelId, messageId);
+    return (children, context) => {
+        const { channelId, messageId, message, attachmentId } = imageTarget(context);
+        if (!channelId || !messageId || !message) return;
         if (!attachmentId) {
-            if (navId !== "image-context" || message?.attachments?.length || message?.embeds?.length !== 1) return;
+            if (context.navId !== "image-context" || message.attachments?.length || message.embeds?.length !== 1) return;
             const content = message.content?.trim();
             if (content && content !== message.embeds[0].url) return;
         }
