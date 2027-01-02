@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::components::gpui::{Div, Gpui, surface_hooks};
-use crate::plugin_api::notifications;
+use crate::components::gpui::{Div, Gpui, animation_frame};
+use crate::plugin_api::surface_classes::{PREVENT_DEFAULT, STOP_PROPAGATION};
+use crate::plugin_api::typing_tweaks;
 
 static CHANNELS: RwLock<Option<BTreeMap<u64, Arc<Indicator>>>> = RwLock::new(None);
 
@@ -72,32 +73,37 @@ fn dot_opacities(elapsed: Option<u128>) -> [f32; 3] {
 }
 
 impl Indicator {
-    pub(super) fn render(&self, g: &Gpui) -> Div {
+    pub(super) fn render(&self, g: &Gpui, channel: u64) -> Div {
         let mut row = g.style(g.flex(g.div()), |style| {
             style.put(style.layout.align_items, 4u8);
             style.px::<1>(style.layout.size + 8, 20.0);
             style.flex_shrink(0.0);
         });
         for (index, (user, name, url)) in self.avatars.iter().enumerate() {
-            let avatar = notifications::loaded_image(url)
-                .map(|(asset, _)| g.rounded_image(asset, 16.0))
-                .or_else(|| g.native_avatar(*user, name, 0));
-            if let Some(avatar) = avatar {
-                let avatar = g.style(avatar, |style| {
-                    if index > 0
-                        && let Some(margin) = style.layout.margin
-                    {
-                        style.px::<1>(margin + 24, -4.0);
-                    }
-                    style.flex_shrink(0.0);
-                });
-                row = g.child(row, avatar);
-            }
+            let avatar = typing_tweaks::avatar(g, *user, name, Some(url));
+            let avatar = g.style(avatar, |style| {
+                if index > 0
+                    && let Some(margin) = style.layout.margin
+                {
+                    style.px::<1>(margin + 24, -4.0);
+                }
+                style.put(style.layout.mouse_cursor, 5u8);
+            });
+            let avatar = g.attach_row_click(avatar, [*user, channel], |[user, channel], bounds, window, app| {
+                if for_channel(channel).is_some_and(|row| row.avatars.iter().any(|entry| entry.0 == user))
+                    && let Some(guild) = crate::api::state::channel_guild_id(channel)
+                    && super::account_panel_server_profile::open_server_profile(app, window, guild, user, bounds)
+                {
+                    PREVENT_DEFAULT | STOP_PROPAGATION
+                } else {
+                    0
+                }
+            });
+            row = g.child(row, avatar);
         }
         if self.dots {
             static START: OnceLock<Instant> = OnceLock::new();
-            let elapsed =
-                surface_hooks::animation_frame().map(|now| now.duration_since(*START.get_or_init(|| now)).as_millis());
+            let elapsed = animation_frame().map(|now| now.duration_since(*START.get_or_init(|| now)).as_millis());
             let mut dots = g.style(g.flex(g.div()), |style| {
                 style.put(style.layout.align_items, 4u8);
                 style.px::<2>(style.layout.gap, 2.0);
@@ -119,7 +125,7 @@ impl Indicator {
             }
             row = g.child(row, dots);
         }
-        g.child(row, g.cover_button("channel-typing", &self.tooltip, 0, |_| {}))
+        g.with_tooltip(row, "channel-typing", &self.tooltip)
     }
 }
 

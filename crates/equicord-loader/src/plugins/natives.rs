@@ -425,7 +425,7 @@ fn spawn_mpv(args: &Value) -> Result<Value, String> {
     Err(error)
 }
 
-pub(super) fn sanitize_download_filename(raw: &str) -> String {
+pub(crate) fn sanitize_download_filename(raw: &str) -> String {
     let base = raw.split(['/', '\\']).next_back().unwrap_or(raw);
     let clean: String = base
         .chars()
@@ -743,6 +743,7 @@ try {
         Ok(Value::Null)
     });
     register("openExternal", open_external);
+    register("searchIconSource", super::icon_viewer::search);
     register("spawnMpv", spawn_mpv);
     register("downloadToDownloads", download_to_downloads);
     register("messageLoggerFiles", super::message_logger::request);
@@ -752,7 +753,12 @@ try {
     );
     register("downloadAttachments", super::download_all_attachments::download);
     register("transcribeVoiceMessage", super::voice_message_transcriber::start);
+    register("cancelVoiceTranscription", super::voice_message_transcriber::cancel);
     register("voiceModelCache", super::voice_message_transcriber::model_cache);
+    register("voiceRecording", |args| {
+        let id = args[0].as_u64().ok_or("Missing dialog")?;
+        Ok(crate::components::plugin_modal::voice_recording(id).unwrap_or(Value::Null))
+    });
     register("showItemInFolder", show_item_in_folder);
     register("copyToClipboard", copy_to_clipboard);
     register("readClipboard", read_clipboard);

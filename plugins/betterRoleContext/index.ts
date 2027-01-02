@@ -50,7 +50,7 @@ definePlugin({
                 id: "vc-edit-role",
                 label: "Edit Role",
                 nativeAction: "editRole",
-                before: "Copy Role ID",
+                before: ["copy-role-id", "Copy Role ID"],
                 render(context) {
                     const target = roleTarget(context);
                     if (!target || !PermissionStore.can(PermissionsBits.MANAGE_ROLES, target.guild)) return null;
@@ -61,7 +61,7 @@ definePlugin({
                 icon: "icons/PaintPalette.svg",
                 id: "vc-copy-role-color",
                 label: "Copy Role Color",
-                before: "Copy Role ID",
+                before: ["copy-role-id", "Copy Role ID"],
                 render(context) {
                     const target = roleTarget(context);
                     if (!target) return null;

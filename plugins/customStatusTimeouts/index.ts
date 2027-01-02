@@ -34,18 +34,20 @@ const settings = definePluginSettings({
 });
 
 const expiry = getUserSettingLazy<string>("status", "statusExpiresAtMs");
-let updating = false;
+const updating = new Set<string>();
 
-async function setTimeoutForStatus(duration: number) {
-    if (updating) return;
-    updating = true;
+async function setTimeoutForStatus(userId: string, duration: number, status?: string) {
+    if (UserStore.getCurrentUser()?.id !== userId || updating.has(userId)) return;
+    updating.add(userId);
     try {
-        await expiry.updateSetting(duration ? String(Date.now() + duration) : "0");
-        showToast?.(duration ? "Status timeout updated" : "Status timeout removed", "success");
+        const statusExpiresAtMs = duration ? String(Date.now() + duration) : "0";
+        if (status) await equicord.userSettings.updateGroup("status", { status, statusExpiresAtMs });
+        else await expiry.updateSetting(statusExpiresAtMs);
+        if (UserStore.getCurrentUser()?.id === userId) showToast?.(duration ? "Status timeout updated" : "Status timeout removed", "success");
     } catch {
-        showToast?.("Could not update status timeout", "danger");
+        if (UserStore.getCurrentUser()?.id === userId) showToast?.("Could not update status timeout", "danger");
     } finally {
-        updating = false;
+        updating.delete(userId);
     }
 }
 
@@ -76,10 +78,10 @@ function presets() {
     const items = [...choices].sort(([a], [b]) => a - b);
     if (showForeverOnTop) items.unshift([0, "Forever"]);
     else items.push([0, "Forever"]);
-    return items.map(([duration, label]) => ({
-        id: "status-duration-" + duration,
+    return (status?: string) => items.map(([duration, label]) => ({
+        id: status ? `status-duration-${status}-${duration}` : "status-duration-" + duration,
         label,
-        onClick: () => { if (userId && UserStore.getCurrentUser()?.id === userId) void setTimeoutForStatus(duration); },
+        onClick: () => { if (userId) void setTimeoutForStatus(userId, duration, status); },
     }));
 }
 
@@ -91,7 +93,22 @@ definePlugin({
     settings,
     contextMenus: {
         account(children) {
-            children.push({ id: "status-duration", label: "Status Duration", children: presets() });
+            const durations = presets();
+            const statuses = new Map([
+                ["online", "online"],
+                ["idle", "idle"],
+                ["do not disturb", "dnd"],
+                ["invisible", "invisible"],
+            ]);
+            let attached = 0;
+            for (const row of children.flat()) {
+                if (!row?.canAddSubmenu || row.children?.length) continue;
+                const status = statuses.get((row.accountLabel ?? row.label)?.toLowerCase() ?? "");
+                if (!status) continue;
+                row.children = durations(status);
+                attached++;
+            }
+            if (attached !== statuses.size) children.push({ id: "status-duration", label: "Status Duration", children: durations() });
         },
     },
 });

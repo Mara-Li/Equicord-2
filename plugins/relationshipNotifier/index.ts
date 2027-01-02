@@ -120,6 +120,14 @@ function notify(text: string, userId?: string, iconUrl?: string) {
     if (settings.store.notices) showNotice({ message: text, color: "WARNING" });
 }
 
+async function notifyUser(id: string, name: string | undefined, text: (name: string) => string) {
+    if (name) return notify(text(name), id);
+    const current = generation;
+    const user = await RestAPI.get(`/users/${id}`).then(res => res.body).catch(() => undefined);
+    if (current !== generation) return;
+    notify(text(user?.username ?? id), id, user?.avatar ? `https://cdn.discordapp.com/avatars/${id}/${user.avatar}.png` : undefined);
+}
+
 function save() {
     if (!me) return;
     void DataStore.setMany([
@@ -138,7 +146,7 @@ function groupName(group: Group, users?: Map<string, string>) {
 }
 
 function track({ id, type, user }: Relationship) {
-    const name = user?.username ?? lists.friends[id] ?? lists.requests[id] ?? getCachedUser(id)?.username ?? id;
+    const name = user?.username || lists.friends[id] || lists.requests[id] || getCachedUser(id)?.username || "";
     delete lists.friends[id];
     delete lists.requests[id];
     if (type === 1) lists.friends[id] = name;
@@ -229,16 +237,18 @@ async function syncAndRunChecks(ready?: Ready) {
             }
         }
         if (settings.store.friends) {
-            for (const id of oldFriends?.friends ?? Object.keys(legacy?.friends ?? {})) {
-                const name = getCachedUser(id)?.username ?? legacy?.friends[id] ?? id;
-                if (!(id in lists.friends)) notify(`You are no longer friends with ${name}.`, id);
+            const removed: string[] = (oldFriends?.friends ?? Object.keys(legacy?.friends ?? {})).filter((id: string) => !(id in lists.friends));
+            for (const id of removed) {
+                await notifyUser(id, getCachedUser(id)?.username ?? legacy?.friends[id], name => `You are no longer friends with ${name}.`);
+                if (current !== generation) return;
             }
         }
         if (settings.store.friendRequestCancels) {
             const kept = new Set(relationships.filter(r => [1, 2, 3, 4].includes(r.type)).map(r => r.id));
             for (const id of oldFriends?.requests ?? Object.keys(legacy?.requests ?? {})) {
-                const name = getCachedUser(id)?.username ?? legacy?.requests[id] ?? id;
-                if (!kept.has(id)) notify(`Friend request from ${name} has been revoked.`, id);
+                if (kept.has(id)) continue;
+                await notifyUser(id, getCachedUser(id)?.username ?? legacy?.requests[id], name => `Friend request from ${name} has been revoked.`);
+                if (current !== generation) return;
             }
         }
     } catch (e) {
@@ -370,13 +380,13 @@ definePlugin({
         RELATIONSHIP_REMOVE({ id, type }: Relationship) {
             const wasFriend = Object.hasOwn(lists.friends, id);
             const wasIncoming = Object.hasOwn(lists.requests, id);
-            const name = lists.friends[id] ?? lists.requests[id] ?? getCachedUser(id)?.username;
+            const name = lists.friends[id] || lists.requests[id] || getCachedUser(id)?.username;
             delete lists.friends[id];
             delete lists.requests[id];
             save();
-            if (consumeSelfRemoved(id) || name == null) return;
-            if ((type === 1 || wasFriend) && settings.store.friends) notify(`${name} removed you as a friend.`, id);
-            else if ((type === 3 || wasIncoming) && settings.store.friendRequestCancels) notify(`A friend request from ${name} has been removed.`, id);
+            if (consumeSelfRemoved(id)) return;
+            if ((type === 1 || wasFriend) && settings.store.friends) void notifyUser(id, name, name => `${name} removed you as a friend.`);
+            else if ((type === 3 || wasIncoming) && settings.store.friendRequestCancels) void notifyUser(id, name, name => `A friend request from ${name} has been removed.`);
         },
     },
 });

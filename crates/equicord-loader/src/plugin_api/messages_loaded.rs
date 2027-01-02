@@ -1,6 +1,6 @@
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 
 use serde_json::json;
 
@@ -108,7 +108,7 @@ extern "C-unwind" fn detour(a: usize, b: usize, c: usize, d: usize, e: usize, f:
     seen([a, b, c, d, e, f][pages] as *const [usize; 3]);
     // SAFETY: set before the entry is patched, and the locator checked that the handler reads at most six arguments.
     let original: extern "C-unwind" fn(usize, usize, usize, usize, usize, usize) -> usize =
-        unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
+        unsafe { std::mem::transmute(TRAMPOLINE.load(std::sync::atomic::Ordering::Acquire)) };
     original(a, b, c, d, e, f)
 }
 

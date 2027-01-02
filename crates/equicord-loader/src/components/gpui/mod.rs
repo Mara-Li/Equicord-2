@@ -1640,6 +1640,7 @@ fn prepare_controls(image: &Image) -> Result<(), String> {
             let set: std::collections::HashSet<String> = icons.iter().map(|(name, _)| name.clone()).collect();
             let _ = ICON_SET.set(set);
             let _ = ICONS.set(icons);
+            crate::plugins::icon_viewer::prepare(image);
         }
         Err(err) => crate::log(&format!("settings: native icon names unavailable: {err}")),
     }
@@ -1890,11 +1891,37 @@ pub(super) fn observe_composer_expression(window: *mut c_void) {
     );
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-pub(crate) use surface_refs::composer_focused;
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) use {surface_refs::composer_focused, surface_transition::animate_text_color};
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-pub(crate) use surface_transition::animate_text_color;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use surface_hooks::{animation_frame, current_draw_view};
+
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn current_draw_view() -> u64 {
+    Gpui::rendered_view_id(surface_scene::DRAW_WINDOW.get() as *mut _)
+}
+
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn animation_frame() -> Option<std::time::Instant> {
+    let window = surface_scene::DRAW_WINDOW.get();
+    // SAFETY: with_native_draw and render_with_app scope both borrows to the draw callback.
+    if window == 0
+        || unsafe { surface_animation::reduce_motion(IMAGE_APP.get()) || !surface_animation::request_frame(window) }
+    {
+        return None;
+    }
+    Some(std::time::Instant::now())
+}
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn composer_controls_pinned() -> bool {
@@ -2156,8 +2183,7 @@ impl Gpui {
             icon,
             disabled,
             None,
-            action,
-            &BUTTON_CALLBACK,
+            Some((action, &BUTTON_CALLBACK)),
         )
     }
 
@@ -2183,8 +2209,7 @@ impl Gpui {
             icon,
             false,
             None,
-            action,
-            &BUTTON_FOR_CALLBACK,
+            Some((action, &BUTTON_FOR_CALLBACK)),
         )
     }
 
@@ -2227,8 +2252,7 @@ impl Gpui {
             icon,
             false,
             tooltip,
-            [click as usize, arg, len],
-            &OWNED_BUTTON_FOR_CALLBACK,
+            Some(([click as usize, arg, len], &OWNED_BUTTON_FOR_CALLBACK)),
         )
     }
 
@@ -2254,8 +2278,7 @@ impl Gpui {
             None,
             disabled,
             None,
-            action,
-            &BUTTON_FOR_CALLBACK,
+            Some((action, &BUTTON_FOR_CALLBACK)),
         )
     }
 
@@ -2268,7 +2291,18 @@ impl Gpui {
         action: [usize; 3],
         vtable: &'static CallbackVtable,
     ) -> Div {
-        self.any_button_with(parent, id, label, variant, 1, false, None, false, None, action, vtable)
+        self.any_button_with(
+            parent,
+            id,
+            label,
+            variant,
+            1,
+            false,
+            None,
+            false,
+            None,
+            Some((action, vtable)),
+        )
     }
 
     fn tooltip_fields() -> Option<(usize, usize)> {
@@ -2289,8 +2323,7 @@ impl Gpui {
         icon: Option<&'static str>,
         disabled: bool,
         tooltip: Option<&str>,
-        action: [usize; 3],
-        vtable: &'static CallbackVtable,
+        callback: Option<([usize; 3], &'static CallbackVtable)>,
     ) -> Div {
         let controls = CONTROLS.get().unwrap();
         let builders = &controls.builders;
@@ -2346,7 +2379,7 @@ impl Gpui {
                 }
                 button.0[position] = 0;
             }
-            if !disabled {
+            if !disabled && let Some((action, vtable)) = callback {
                 self.callback(button.0.as_mut_ptr().add(builders.button_click), action, vtable);
             }
             let child_fn = BASICS.get().unwrap().div_child_button;
@@ -2961,7 +2994,7 @@ impl Gpui {
     /// An invisible button over the whole of the div it is put in, for the tooltip and the click.
     pub fn cover_button(&self, arg: &'static str, tooltip: &str, size: u8, click: fn(&'static str)) -> Div {
         let action = [click as usize, arg.as_ptr() as usize, arg.len()];
-        self.cover(arg, tooltip, size, action, &BUTTON_FOR_CALLBACK)
+        self.cover(arg, tooltip, size, Some((action, &BUTTON_FOR_CALLBACK)))
     }
 
     pub fn cover_button_owned(&self, id: &'static str, arg: &str, tooltip: &str, size: u8, click: fn(&str)) -> Div {
@@ -2970,9 +3003,15 @@ impl Gpui {
             id,
             tooltip,
             size,
-            [click as usize, arg, len],
-            &OWNED_BUTTON_FOR_CALLBACK,
+            Some(([click as usize, arg, len], &OWNED_BUTTON_FOR_CALLBACK)),
         )
+    }
+
+    pub(crate) fn with_tooltip(&self, content: Div, id: &'static str, tooltip: &str) -> Div {
+        if tooltip.is_empty() || Self::tooltip_fields().is_none() {
+            return content;
+        }
+        self.child(content, self.cover(id, tooltip, 0, None))
     }
 
     fn cover(
@@ -2980,8 +3019,7 @@ impl Gpui {
         id: &'static str,
         tooltip: &str,
         size: u8,
-        action: [usize; 3],
-        vtable: &'static CallbackVtable,
+        callback: Option<([usize; 3], &'static CallbackVtable)>,
     ) -> Div {
         let button = self.any_button_with(
             self.div(),
@@ -2993,8 +3031,7 @@ impl Gpui {
             None,
             false,
             (!tooltip.is_empty()).then_some(tooltip),
-            action,
-            vtable,
+            callback,
         );
         self.style(self.flex(button), |style| {
             style.put(style.layout.align_items, 4u8); // Center

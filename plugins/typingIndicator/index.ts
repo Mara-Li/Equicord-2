@@ -52,6 +52,14 @@ const settings = definePluginSettings({
 });
 
 const typing = trackTyping(refresh);
+const messages = [
+    "**{a}** is typing...",
+    "**{a}** and **{b}** are typing...",
+    "**{a}**, **{b}** and **{c}** are typing...",
+    "**Several people** are typing...",
+];
+let labelLocale: string | undefined;
+let labels: Record<string, string> = {};
 let remove: (() => void) | undefined;
 
 function refresh() {
@@ -60,6 +68,11 @@ function refresh() {
     const children: Equicord.UiNode[] = [];
     const rows: Record<string, Equicord.ChannelTypingIndicator> = {};
     if ((setChannelTyping || guild) && typing.channels.size) {
+        const locale = equicord.userSettings.getSetting<string>("localization", "locale") ?? "en-US";
+        if (locale !== labelLocale) {
+            labelLocale = locale;
+            labels = locale === "en-US" ? {} : equicord.userSettings.nativeLabels({ chat: messages });
+        }
         const { indicatorMode, includeCurrentChannel, includeMutedChannels, includeIgnoredUsers, includeBlockedUsers } = settings.store;
         const self = UserStore.getCurrentUser()?.id;
         const guilds = includeMutedChannels ? [] : GuildStore.getGuildSettings();
@@ -79,11 +92,14 @@ function refresh() {
             if (!visible.length) continue;
             const [a, b, c] = visible;
             let tooltip: string;
-            if (visible.length === 1) tooltip = `${a.name} is typing...`;
-            else if (visible.length === 2) tooltip = `${a.name} and ${b.name} are typing...`;
-            else if (visible.length === 3) tooltip = `${a.name}, ${b.name}, and ${c.name} are typing...`;
-            else if (isPluginEnabled("TypingTweaks")) tooltip = `${a.name}, ${b.name}, and ${visible.length - 2} others are typing...`;
-            else tooltip = "Several people are typing...";
+            if (visible.length > 3 && isPluginEnabled("TypingTweaks")) {
+                tooltip = `${a.name}, ${b.name}, and ${visible.length - 2} others are typing...`;
+            } else {
+                const key = messages[Math.min(visible.length, 4) - 1];
+                const names = { a, b, c };
+                const format = labels[key] ?? (visible.length === 3 ? "{a}, {b}, and {c} are typing..." : key);
+                tooltip = format.replace(/\*\*/g, "").replace(/\{([abc])\}/g, (_, id: keyof typeof names) => names[id].name);
+            }
             if (setChannelTyping) {
                 rows[id] = {
                     tooltip,

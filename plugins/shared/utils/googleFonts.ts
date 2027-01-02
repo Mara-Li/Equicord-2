@@ -35,3 +35,17 @@ export async function searchGoogleFonts(query: string): Promise<GoogleFontResult
         return [];
     }
 }
+
+export async function loadGoogleFont(family: string, weight?: number): Promise<Uint8Array> {
+    const encoded = encodeURIComponent(family).replace(/%20/g, "+");
+    const css = await fetch(`https://fonts.googleapis.com/css2?family=${encoded}${weight ? `:wght@${weight}` : ""}&display=swap`, {
+        headers: { "User-Agent": "Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_8; en-us) AppleWebKit/533.21.1" },
+    });
+    const link = css.ok && (await css.text()).match(/url\(["']?(https:\/\/fonts\.gstatic\.com\/[^\s"')]+\.[ot]tf)["']?\)/)?.[1];
+    if (!link) throw new Error("No compatible font file found.");
+    const response = await fetch(link);
+    if (!response.ok) throw new Error("Could not download the font.");
+    const bytes = await response.bytes();
+    if (!bytes.length || bytes.length > 4 << 20) throw new Error("Choose a font under 4 MiB.");
+    return bytes;
+}

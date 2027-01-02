@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -69,6 +69,7 @@ enum Edit {
         draft: String,
         start: usize,
         end: usize,
+        caret: Option<usize>,
         text: String,
     },
 }
@@ -408,14 +409,18 @@ unsafe fn editor(pane: usize, cx: &usize) -> Option<([u64; 4], &[u8], [usize; 2]
         }
         let selection = EDITS
             .get()
+            .filter(|edits| state.add(edits.marked_tag).read() == 0)
             .map(|edits| (state.add(edits.selection) as *const [usize; 2]).read_unaligned())
-            .filter(|[start, end]| start < end && *end <= len)
+            .filter(|[start, end]| start <= end && *end <= len)
             .unwrap_or_default();
         Some((handle, std::slice::from_raw_parts(pointer as *const u8, len), selection))
     }
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 pub(crate) unsafe fn counts(pane: usize, cx: usize) -> Option<(usize, usize)> {
     let (_, bytes, selection) = unsafe { editor(pane, &*(cx as *const usize)) }?;
     let text = std::str::from_utf8(bytes).ok()?;
@@ -453,7 +458,9 @@ pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
         .get(&channel)
         .map_or(!bytes.is_empty(), |draft| draft.text.as_bytes() != bytes);
     if !changed && !switched {
-        if previous.is_some_and(|pane| pane.selection != selection) {
+        if previous.is_some_and(|pane| {
+            pane.selection != selection && (pane.selection[0] != pane.selection[1] || selection[0] != selection[1])
+        }) {
             let Some(draft) = drafts.get(&channel) else { return };
             let selected = selection_length(&draft.text, selection);
             let length = draft.text.encode_utf16().count();
@@ -471,7 +478,17 @@ pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
     }
     let text = String::from_utf8_lossy(bytes).into_owned();
     let selected = selection_length(&text, selection);
-    let data = json!({ "channelId": channel.to_string(), "draft": text, "selected": selected }).to_string();
+    let mut data = json!({ "channelId": channel.to_string(), "draft": text, "selected": selected });
+    if let Some(pane) = previous.filter(|pane| pane.channel == channel)
+        && let Some(range) = inserted_range(
+            drafts.get(&channel).map_or("", |draft| &draft.text),
+            pane.selection,
+            &text,
+            selection,
+        )
+    {
+        data["inserted"] = json!(range);
+    }
     if changed {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -479,7 +496,20 @@ pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
         drafts.insert(channel, Draft { text, timestamp });
     }
     drop(drafts);
-    gateway::emit("equicord:draft-change", &data);
+    gateway::emit("equicord:draft-change", &data.to_string());
+}
+
+fn inserted_range(old: &str, [from, to]: [usize; 2], text: &str, [start, end]: [usize; 2]) -> Option<[usize; 2]> {
+    if start != end
+        || from >= end
+        || from > to
+        || old.get(..from)? != text.get(..from)?
+        || old.get(to..)? != text.get(end..)?
+    {
+        return None;
+    }
+    let offset = text[..from].encode_utf16().count();
+    Some([offset, offset + text[from..end].encode_utf16().count()])
 }
 
 fn selection_length(text: &str, [start, end]: [usize; 2]) -> usize {
@@ -598,7 +628,67 @@ pub(crate) unsafe fn paste_link(state: *mut u8, item: *const [usize; 3], cx: *co
     true
 }
 
-pub(crate) fn attach_image(channel: u64, bytes: &[u8]) -> Result<(), String> {
+fn image_path(dir: &Path, extension: &str, name: &str) -> Result<PathBuf, String> {
+    let nonce = getrandom::u64().map_err(|e| e.to_string())?;
+    let id = format!("image-{nonce:016x}");
+    let stem = name.split('.').next().unwrap_or_default().trim().to_ascii_uppercase();
+    if name.len() > 180
+        || name != natives::sanitize_download_filename(name)
+        || Path::new(name).extension().and_then(|s| s.to_str()) != Some(extension)
+        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| matches!(n, "¹" | "²" | "³") || n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+    {
+        return Ok(dir.join(format!("{id}.{extension}")));
+    }
+    let folder = dir.join(id);
+    std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+    Ok(folder.join(name))
+}
+
+fn expire_images(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("image-"))
+        else {
+            continue;
+        };
+        if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let folder = path.extension().is_none() && entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let image = if folder {
+            let Ok(mut files) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            let (Some(Ok(file)), None) = (files.next(), files.next()) else {
+                continue;
+            };
+            file.path()
+        } else {
+            path.clone()
+        };
+        if matches!(image.extension().and_then(|s| s.to_str()), Some("png" | "gif"))
+            && let Ok(meta) = image.symlink_metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && modified.elapsed().is_ok_and(|age| age.as_secs() > 7 * 86400)
+        {
+            let _ = std::fs::remove_file(image);
+            if folder {
+                let _ = std::fs::remove_dir(path);
+            }
+        }
+    }
+}
+
+pub(crate) fn attach_image(channel: u64, bytes: &[u8], name: &str) -> Result<(), String> {
     use std::io::Write;
     if channel == 0 || channel != extensions::live_context().channel_id {
         return Err("Open the original chat or save the image instead.".into());
@@ -611,30 +701,8 @@ pub(crate) fn attach_image(channel: u64, bytes: &[u8]) -> Result<(), String> {
     let dir = crate::home().join("cache").join("composer-images");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // Phoenix reads staged files asynchronously. Expire only our generated images.
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some(id) = name
-                .strip_prefix("image-")
-                .and_then(|s| s.strip_suffix(".png").or_else(|| s.strip_suffix(".gif")))
-            else {
-                continue;
-            };
-            if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata()
-                && meta.is_file()
-                && let Ok(modified) = meta.modified()
-                && modified.elapsed().is_ok_and(|age| age.as_secs() > 7 * 86400)
-            {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-    let nonce = getrandom::u64().map_err(|e| e.to_string())?;
-    let path = dir.join(format!("image-{nonce:016x}.{extension}"));
+    expire_images(&dir);
+    let path = image_path(&dir, extension, name)?;
     let filename = path.to_str().ok_or("Invalid cache path")?.to_owned();
     let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
     let result = (|| {
@@ -656,7 +724,10 @@ pub(crate) fn attach_image(channel: u64, bytes: &[u8]) -> Result<(), String> {
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&path);
+        if let Some(parent) = path.parent().filter(|p| *p != dir) {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
     result
 }
@@ -693,6 +764,26 @@ fn main_input() -> Option<(u64, [u64; 4])> {
         return None;
     }
     latest_pane(channel, false).map(|pane| (channel, pane.handle))
+}
+
+fn draft_match(draft: &str, needle: &str, position: Option<&Value>) -> Option<(usize, Option<usize>)> {
+    let Some(position) = position else {
+        return Some((draft.rfind(needle)?, None));
+    };
+    let byte = |index: u64| {
+        let mut offset = 0;
+        for (i, ch) in draft.char_indices() {
+            if offset == index {
+                return Some(i);
+            }
+            offset += ch.len_utf16() as u64;
+        }
+        (offset == index).then_some(draft.len())
+    };
+    let start = byte(position["start"].as_u64()?)?;
+    let caret = byte(position["caret"].as_u64()?)?;
+    (draft[start..].starts_with(needle) && (start..=start + needle.len()).contains(&caret))
+        .then_some((start, Some(caret)))
 }
 
 fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String> {
@@ -736,9 +827,15 @@ fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String
                         draft,
                         start,
                         end,
+                        caret,
                         text,
                     } => {
-                        if extensions::live_context().channel_id != *channel {
+                        if extensions::live_context().channel_id != *channel
+                            || caret.is_some_and(|pos| {
+                                state.add(edits.marked_tag).read() != 0
+                                    || state.add(edits.selection).cast::<[usize; 2]>().read_unaligned() != [pos, pos]
+                            })
+                        {
                             return;
                         }
                         let [ptr, len] = (state.add(fields.text) as *const [usize; 2]).read_unaligned();
@@ -864,7 +961,7 @@ pub fn install(image: &Image) -> String {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or("missing text to replace")?;
-                let Some(start) = draft.rfind(needle) else {
+                let Some((start, caret)) = draft_match(draft, needle, args.get(4)) else {
                     return Ok(Value::Null);
                 };
                 edit(args, |text| Edit::Replace {
@@ -872,6 +969,7 @@ pub fn install(image: &Image) -> String {
                     draft: draft.to_owned(),
                     start,
                     end: start + needle.len(),
+                    caret,
                     text,
                 })
             });
@@ -980,6 +1078,75 @@ mod tests {
             panes.insert(2, previous);
         }
         MAIN_CHANNEL.store(old, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn staged_images_keep_unique_paths_and_expire_only_generated_files() {
+        use super::{expire_images, image_path};
+        use std::fs;
+
+        let dir = crate::api::settings_model::tests::Home::new("staged-images");
+        fs::create_dir_all(&*dir).unwrap();
+        let first = image_path(&dir, "png", "Quote - Alice.png").unwrap();
+        let second = image_path(&dir, "png", "Quote - Alice.png").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.file_name().unwrap(), "Quote - Alice.png");
+        assert_eq!(second.file_name(), first.file_name());
+        assert_eq!(first.parent().unwrap().parent(), Some(&*dir));
+        for name in [
+            "",
+            "../quote.png",
+            r"dir\quote.png",
+            "foo:bar.png",
+            "wrong.gif",
+            "NUL.png",
+        ] {
+            let path = image_path(&dir, "png", name).unwrap();
+            assert_eq!(path.parent(), Some(&*dir));
+            assert!(path.file_name().unwrap().to_str().unwrap().starts_with("image-"));
+        }
+        let old = image_path(&dir, "gif", "").unwrap();
+        let other = dir.join("other.png");
+        for path in [&first, &old, &other] {
+            let file = fs::File::create_new(path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        fs::write(&second, "new").unwrap();
+        expire_images(&dir);
+        assert!(!old.exists());
+        assert!(!first.parent().unwrap().exists());
+        assert!(second.exists());
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn draft_replacements_target_the_typed_occurrence() {
+        use super::draft_match;
+        use serde_json::json;
+
+        let draft = "🦀brb brb";
+        assert_eq!(draft_match(draft, "brb", None), Some((8, None)));
+        let at = |start: u64, caret: u64| draft_match(draft, "brb", Some(&json!({ "start": start, "caret": caret })));
+        assert_eq!(at(2, 5), Some((4, Some(7))));
+        assert_eq!(at(6, 9), Some((8, Some(11))));
+        assert_eq!(at(1, 5), None);
+        assert_eq!(at(2, 6), None);
+        assert_eq!(at(3, 5), None);
+        assert_eq!(at(6, 10), None);
+    }
+
+    #[test]
+    fn draft_insertions_match_the_previous_selection_in_utf16() {
+        use super::inserted_range;
+
+        assert_eq!(inserted_range("", [0, 0], "a", [1, 1]), Some([0, 1]));
+        assert_eq!(inserted_range("a🦀b", [5, 5], "a🦀é🦀b", [11, 11]), Some([3, 6]));
+        assert_eq!(inserted_range("word", [1, 3], "wed", [2, 2]), Some([1, 2]));
+        assert_eq!(inserted_range("word", [1, 3], "wd", [1, 1]), None);
+        assert_eq!(inserted_range("word", [4, 4], "wore", [4, 4]), None);
+        assert_eq!(inserted_range("ab", [1, 1], "axc", [2, 2]), None);
+        assert_eq!(inserted_range("ab", [1, 1], "axb", [1, 2]), None);
+        assert_eq!(inserted_range("a🦀", [2, 2], "a🦀!", [6, 6]), None);
     }
 
     #[test]

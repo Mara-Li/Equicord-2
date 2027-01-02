@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,7 @@ use super::gpui::{
     Div, Gpui, MODAL_SIZE_LG, MODAL_SIZE_MD, MODAL_SIZE_SM, MODAL_SIZE_XL, Places, SharedString, close_view_modal,
     forget_text_inputs, interned_placeholder, open_custom_view_modal, redraw_view, set_view_modal_meta, slider_value,
 };
+use crate::plugins::voice_messages::record::Recorder;
 
 const MODAL_PLACE_PREFIX: &str = "modal\x1f";
 const MOST_PLACES: usize = 1024;
@@ -29,6 +30,7 @@ static PLACE_IDS: Places<MOST_PLACES> = Places::new();
 /// The place each node of the open modal holds, by its kind, its id (or action) and which occurrence of that it is.
 static PLACE_KEYS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 static PLACES_FULL_LOGGED: AtomicBool = AtomicBool::new(false);
+static AUTO_FOCUSED: AtomicBool = AtomicBool::new(false);
 static INPUT_ACTIONS: Mutex<BTreeMap<&'static str, String>> = Mutex::new(BTreeMap::new());
 
 thread_local! {
@@ -180,6 +182,8 @@ fn prepare_previews(node: &mut Value, previews: &mut Vec<Arc<Preview>>, depth: u
 #[derive(Clone)]
 struct ActivePluginModal {
     preview: Option<Arc<Preview>>,
+    voice_drop: Option<(u32, std::path::PathBuf)>,
+    recorder: Option<Recorder>,
     mode: ModalMode,
     previews: Vec<Arc<Preview>>,
     title: String,
@@ -263,6 +267,10 @@ pub(crate) fn node_text_color(g: &Gpui, color: Option<&str>, fallback: [f32; 4])
         })
 }
 
+fn icon_color(g: &Gpui, raw: Option<&str>) -> [f32; 4] {
+    node_text_color(g, raw, parse_color(raw, MUTED))
+}
+
 pub(crate) fn parse_color(raw: Option<&str>, fallback: [f32; 4]) -> [f32; 4] {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return fallback;
@@ -343,6 +351,22 @@ pub(super) fn dispatch_modal_action(action: &str, value: Option<&str>, pointer: 
 }
 
 fn on_modal_button(action: &str) {
+    if action.starts_with("record-") {
+        let mut active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(modal) = active.as_mut()
+            && matches!(&modal.mode, ModalMode::Custom { owner, .. } if owner == "VoiceMessages")
+        {
+            match action {
+                "record-open" => modal.recorder = Some(Recorder::open()),
+                "record-cancel" => modal.recorder = None,
+                _ => {
+                    if let Some(recorder) = &modal.recorder {
+                        recorder.click(action);
+                    }
+                }
+            }
+        }
+    }
     dispatch_modal_action(action, None, None);
 }
 
@@ -421,19 +445,20 @@ fn button_place(kind: PlaceKind, name: &str, action: &str) -> Option<&'static st
     }
 }
 
-fn input_place(id: &str, action: &str) -> Option<&'static str> {
+fn input_place(id: &str, action: &str, auto_focus: bool) -> Option<(&'static str, bool)> {
     let place = place(PlaceKind::Input, id)?;
     INPUT_ACTIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(place, action.to_owned());
-    Some(place)
+    Some((place, auto_focus && !AUTO_FOCUSED.swap(true, Ordering::Relaxed)))
 }
 
 /// Forget the places, typed text and input actions of the modal that was open, so the next one starts afresh.
 fn forget_places() {
     super::settings::tabs::plugins::mask_component_input();
     *PLACE_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    AUTO_FOCUSED.store(false, Ordering::Relaxed);
     forget_text_inputs(MODAL_PLACE_PREFIX);
     INPUT_ACTIONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
@@ -481,6 +506,8 @@ pub fn open_custom(id: u64, owner: String, title: String, size: Option<&str>, bo
         .unwrap_or_else(|e| e.into_inner())
         .replace(ActivePluginModal {
             preview: None,
+            voice_drop: None,
+            recorder: None,
             mode: ModalMode::Custom { id, owner },
             previews,
             title,
@@ -677,6 +704,55 @@ pub fn update_custom(
     true
 }
 
+pub(crate) fn voice_recording(id: u64) -> Option<Value> {
+    let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    let modal = active.as_ref()?;
+    if !matches!(&modal.mode, ModalMode::Custom { id: current, owner } if *current == id && owner == "VoiceMessages") {
+        return None;
+    }
+    Some(modal.recorder.as_ref()?.status())
+}
+
+pub(crate) fn voice_modal() -> Option<u64> {
+    let active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    match &active.as_ref()?.mode {
+        ModalMode::Custom { id, owner } if owner == "VoiceMessages" => Some(*id),
+        _ => None,
+    }
+}
+
+pub(crate) fn drop_voice_file(id: u64, path: &str) -> Option<u32> {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let mut active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    let modal = active.as_mut()?;
+    let ModalMode::Custom { id: current, owner } = &modal.mode else {
+        return None;
+    };
+    if *current != id || owner != "VoiceMessages" || !modal.footer.iter().any(|item| item["action"] == "choose") {
+        return None;
+    }
+    let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+    modal.voice_drop = Some((ticket, path.into()));
+    drop(active);
+    crate::bridge::dispatch_event(
+        "equicord:modal-action",
+        json!({
+            "owner": "VoiceMessages", "id": id, "action": "drop", "value": ticket.to_string()
+        }),
+    );
+    Some(ticket)
+}
+
+pub(crate) fn take_voice_drop(owner: &str, ticket: u32) -> Option<std::path::PathBuf> {
+    let mut active = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
+    let modal = active.as_mut()?;
+    if owner != "VoiceMessages" || !matches!(&modal.mode, ModalMode::Custom { owner: current, .. } if current == owner)
+    {
+        return None;
+    }
+    modal.voice_drop.take_if(|(id, _)| *id == ticket).map(|(_, path)| path)
+}
+
 fn current_custom(id: u64, owner: &str) -> bool {
     let guard = ACTIVE_MODAL.lock().unwrap_or_else(|e| e.into_inner());
     matches!(
@@ -745,6 +821,8 @@ pub fn open_scrollable_alert(title: String, message: String) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .replace(ActivePluginModal {
             preview: None,
+            voice_drop: None,
+            recorder: None,
             mode: ModalMode::ScrollableAlert,
             previews: Vec::new(),
             title,
@@ -802,6 +880,8 @@ pub fn open_scrollable_confirm(id: u64, owner: String, title: String, message: S
         .unwrap_or_else(|e| e.into_inner())
         .replace(ActivePluginModal {
             preview: None,
+            voice_drop: None,
+            recorder: None,
             mode: ModalMode::ScrollableConfirm { id, owner },
             previews: Vec::new(),
             title,
@@ -956,7 +1036,9 @@ pub(super) fn apply_box_style(g: &Gpui, mut div: Div, node: &Value) -> (Div, Opt
     });
 
     if hover && !active {
-        div = g.hover_background(div, HOVER_PILL);
+        let raw = node["hoverBackground"].as_str();
+        let color = node_text_color(g, raw, parse_color(raw, HOVER_PILL));
+        div = g.hover_background(div, color);
     }
     (div, background)
 }
@@ -1460,7 +1542,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             if let Some(icon_path) = g.valid_icon(node) {
                 let size = node["size"].as_f64().unwrap_or(16.0) as f32;
                 let raw = node["color"].as_str();
-                let color = node_text_color(g, raw, parse_color(raw, MUTED));
+                let color = icon_color(g, raw);
                 g.hover_icon(icon_path, size, color, color)
             } else {
                 g.div()
@@ -1596,7 +1678,7 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             let placeholder =
                 interned_placeholder(node["placeholder"].as_str().unwrap_or_default()).unwrap_or_default();
             let id = node["id"].as_str().filter(|id| !id.is_empty()).unwrap_or(action);
-            let Some(place) = input_place(id, action) else {
+            let Some((place, focus)) = input_place(id, action, node["autoFocus"] == true) else {
                 return g.text(value, 13.0, 0.0, MUTED);
             };
             let holder = || {
@@ -1607,7 +1689,15 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
             (node["multiline"] == true)
                 .then(|| g.text_area(holder, place, value, placeholder, on_modal_input))
                 .flatten()
-                .or_else(|| g.text_input(holder, place, value, placeholder, on_modal_input))
+                .or_else(|| {
+                    let label = interned_placeholder(node["label"].as_str().unwrap_or_default()).unwrap_or_default();
+                    g.labeled_text_input(holder, place, value, placeholder, label, on_modal_input)
+                })
+                .inspect(|_| {
+                    if focus {
+                        g.focus_text_input(place);
+                    }
+                })
                 .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED))
         }
         "slider" => {
@@ -1708,6 +1798,24 @@ pub(super) fn render_node(g: &Gpui, node: &Value, depth: usize) -> Div {
                 let tooltip = node["tooltip"].as_str().unwrap_or(label);
                 let (_, _, bg) = Gpui::slot_icon_colors(node);
                 return g.slot_glyph_button_owned(place, action, tooltip, image, box_size, 4.0, bg, on_modal_button);
+            }
+            if !disabled && let Some(raw) = node["colorValue"].as_str() {
+                let [h, s, l, a] = icon_color(g, Some(raw));
+                let rgba = super::theme_engine::hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0).round() as u8);
+                return g.button_for_icon_owned(
+                    g.div(),
+                    place,
+                    &format!("{rgba:08x}{action}"),
+                    label,
+                    variant,
+                    size,
+                    g.valid_icon(node),
+                    |arg| {
+                        if let Some((value, action)) = arg.split_at_checked(8) {
+                            dispatch_modal_action(action, Some(value), None);
+                        }
+                    },
+                );
             }
             modal_button(g, place, action, label, variant, size, disabled, g.valid_icon(node))
         }
@@ -1813,6 +1921,19 @@ fn render_active_modal(g: &Gpui, _title: &str) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_buttons_resolve_the_preview_color() {
+        let g = Gpui;
+        for (name, expected) in [("theme:text-muted", MUTED), ("positive", GREEN), ("default", TEXT)] {
+            assert_eq!(icon_color(&g, Some(name)), expected);
+        }
+        let [h, s, l, a] = icon_color(&g, Some("#ff113388"));
+        assert_eq!(
+            super::super::theme_engine::hsl_to_rgba_u32(h * 360.0, s, l, (a * 255.0).round() as u8),
+            0xff113388
+        );
+    }
 
     #[test]
     fn modal_previews_release_button_thumbnails_and_reject_oversize_images() {
@@ -1922,12 +2043,15 @@ mod tests {
         let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
         forget_places();
         begin_render();
-        let a = input_place("a", "save a").unwrap();
-        let b = input_place("b", "save b").unwrap();
+        let (a, focus) = input_place("a", "save a", false).unwrap();
+        assert!(!focus);
+        let (b, focus) = input_place("b", "save b", true).unwrap();
+        assert!(focus);
+        assert!(!input_place("c", "save c", true).unwrap().1);
         begin_render();
         let button = button_place(PlaceKind::Button, "nobody", "click").unwrap();
-        assert_eq!(input_place("a", "save a"), Some(a));
-        assert_eq!(input_place("b", "save b"), Some(b));
+        assert_eq!(input_place("a", "save a", false), Some((a, false)));
+        assert_eq!(input_place("b", "save b", true), Some((b, false)));
         assert!(![a, b].contains(&button));
         assert_eq!(input_action(a).as_deref(), Some("save a"));
     }
@@ -2024,6 +2148,37 @@ mod tests {
     }
 
     #[test]
+    fn voice_drops_belong_to_one_open_dialog_and_can_only_be_read_once() {
+        let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
+        *ACTIVE_MODAL.lock().unwrap() = Some(ActivePluginModal {
+            previews: Vec::new(),
+            preview: None,
+            voice_drop: None,
+            recorder: None,
+            mode: ModalMode::Custom {
+                id: 9,
+                owner: "VoiceMessages".into(),
+            },
+            title: String::new(),
+            size: MODAL_SIZE_SM,
+            body: json!({}),
+            footer: vec![json!({"action":"choose"})],
+        });
+        assert_eq!(voice_modal(), Some(9));
+        assert_eq!(drop_voice_file(8, "wrong.wav"), None);
+        let old = drop_voice_file(9, "old.wav").unwrap();
+        let ticket = drop_voice_file(9, "sample.ogg").unwrap();
+        assert_eq!(take_voice_drop("VoiceMessages", old), None);
+        assert_eq!(take_voice_drop("Other", ticket), None);
+        assert_eq!(take_voice_drop("VoiceMessages", ticket), Some("sample.ogg".into()));
+        assert_eq!(take_voice_drop("VoiceMessages", ticket), None);
+        let ticket = drop_voice_file(9, "closed.wav").unwrap();
+        forget_owner("VoiceMessages");
+        assert_eq!(voice_modal(), None);
+        assert_eq!(take_voice_drop("VoiceMessages", ticket), None);
+    }
+
+    #[test]
     fn preview_is_scoped_to_its_modal_and_released_after_the_last_render() {
         let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut bytes = std::io::Cursor::new(Vec::new());
@@ -2034,6 +2189,8 @@ mod tests {
         *ACTIVE_MODAL.lock().unwrap() = Some(ActivePluginModal {
             previews: Vec::new(),
             preview: None,
+            voice_drop: None,
+            recorder: None,
             mode: ModalMode::Custom {
                 id: 9,
                 owner: "Test".into(),
@@ -2085,10 +2242,14 @@ mod tests {
         let _modal = MODAL.lock().unwrap_or_else(|e| e.into_inner());
         forget_places();
         begin_render();
-        let a = input_place("a", "save a").unwrap();
+        let (a, focus) = input_place("a", "save a", true).unwrap();
+        assert!(focus);
         super::super::gpui::remember_text_input(a);
         open_custom(2, "nobody".to_owned(), "Second".to_owned(), None, json!({}), Vec::new());
         assert!(!super::super::gpui::has_text_input(a));
         assert_eq!(input_action(a), None);
+        begin_render();
+        assert!(input_place("a", "save a", true).unwrap().1);
+        forget_places();
     }
 }

@@ -1,3 +1,6 @@
+#[path = "status_editor.rs"]
+mod status;
+
 use core::ffi::c_void;
 use core::mem::transmute;
 use std::borrow::Cow;
@@ -178,6 +181,8 @@ struct Inputs {
     input_child: usize,
 }
 static INPUTS: OnceLock<Inputs> = OnceLock::new();
+static FIELD_FOCUS: OnceLock<usize> = OnceLock::new();
+static INPUT_LABEL: OnceLock<usize> = OnceLock::new();
 struct PasswordInput {
     editor_at: usize,
     set_masked: usize,
@@ -185,7 +190,7 @@ struct PasswordInput {
 static PASSWORD_INPUT: OnceLock<PasswordInput> = OnceLock::new();
 
 enum InputKind {
-    Text,
+    Text { label: &'static str },
     Area,
     Password { masked: bool },
 }
@@ -2311,6 +2316,117 @@ fn prepare_placeholder(image: &Image, inputs: &Inputs) -> Result<usize, String> 
     }
 }
 
+fn text_input_label(image: &Image, new: usize, child: usize) -> Result<usize, String> {
+    let site = anchor(image, b"ti-helper")?;
+    let (start, end) = image.function_bounds(site).ok_or("text input story missing")?;
+    let first = usize::from(!image.arm64);
+    let mut previous = None;
+    let mut labels = Vec::new();
+    flow::walk::<()>(image, start, end, |ins, state| {
+        let target = match ins.op {
+            Op::Call(ops::Target::Direct(at)) => Some(at),
+            Op::Call(ops::Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+            Op::Call(_) => None,
+            _ => return ControlFlow::Continue(()),
+        };
+        if ins.at > site
+            && previous == Some(new)
+            && let Some(setter) = target
+            && matches!(state.argument(first), Value::Stack(_))
+            && let Value::Address(text) = state.argument(first + 1)
+            && let Value::Constant(len) = state.argument(first + 2)
+            && let Some(label @ (b"Example Label" | b"Read Only" | b"Character count")) = image.read(text, len as usize)
+        {
+            labels.push((label, setter));
+        }
+        previous = target;
+        ControlFlow::Continue(())
+    });
+    let [
+        (b"Example Label", setter),
+        (b"Read Only", second),
+        (b"Character count", third),
+    ] = labels[..]
+    else {
+        return Err("text input labels missing".into());
+    };
+    if setter != second || setter != third {
+        return Err("text input label setters disagree".into());
+    }
+    let (_, end) = image.function_bounds(setter).ok_or("text input label setter missing")?;
+    if output_size(image, setter, end - setter) != Some(text_input_size(image, child)?) {
+        return Err("text input label size differs".into());
+    }
+    arguments::forwards(image, setter, first + 3).map_err(|err| err.describe("text input label"))?;
+    Ok(setter)
+}
+
+fn field_focus(image: &Image, lookup: EntityLookup, editor: usize) -> Result<usize, String> {
+    let release = image
+        .function_start(anchor(image, b"focus handle missing")?)
+        .ok_or("focus handle release missing")?;
+    let entities = Value::Offset {
+        from: Holder::Loaded {
+            from: flow::Root::Argument(2),
+            offset: 0,
+        },
+        offset: lookup.entities as i64,
+    };
+    let key = |offset| Value::Loaded {
+        from: Holder::Argument(0),
+        offset: offset as i64,
+        size: 4,
+    };
+    let app = Value::Loaded {
+        from: Holder::Argument(2),
+        offset: 0,
+        size: 8,
+    };
+    let mut matches =
+        crate::patches::locate::functions_referencing(image, b"mana_gpui::components::rich_text::state::RichTextState")
+            .into_iter()
+            .filter(|&start| {
+                let Some((_, end)) = image.function_bounds(start) else {
+                    return false;
+                };
+                if end - start > 0x400 {
+                    return false;
+                }
+                let mut read = false;
+                let mut handle = None;
+                flow::walk(image, start, end, |ins, state| {
+                    let target = match ins.op {
+                        Op::Call(ops::Target::Direct(at)) => Some(at),
+                        Op::Call(ops::Target::Slot(slot)) => image.slot(slot, Slots::InCode),
+                        _ => None,
+                    };
+                    let Some(target) = target else {
+                        return ControlFlow::Continue(());
+                    };
+                    if target == lookup.function {
+                        read = state.argument(0) == entities
+                            && state.argument(1) == key(editor)
+                            && state.argument(2) == key(editor + 4);
+                    } else if read
+                        && state.argument(0) == Value::Argument(1)
+                        && matches!(state.argument(1), Value::Stack(_))
+                        && state.argument(2) == app
+                    {
+                        handle = Some(state.argument(1));
+                    } else if target == release && handle == Some(state.argument(0)) {
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                })
+                .is_some()
+            });
+    let (Some(focus), None) = (matches.next(), matches.next()) else {
+        return Err("field focus is not unique".into());
+    };
+    arguments::forwards(image, focus, 3).map_err(|err| err.describe("field focus"))?;
+    Ok(focus)
+}
+
 fn prepare_password_input(image: &Image, inputs: &Inputs) -> Result<PasswordInput, String> {
     // The visibility action's callback table carries the same editor toggle in two forms.
     let tables = image
@@ -3955,6 +4071,12 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
         return Ok(());
     }
     let inputs = prepare_inputs(image, lookup)?;
+    match text_input_label(image, inputs.input_new, inputs.input_child) {
+        Ok(label) => {
+            let _ = INPUT_LABEL.set(label);
+        }
+        Err(err) => crate::log(&format!("settings: input labels unavailable: {err}")),
+    }
     match prepare_placeholder(image, &inputs) {
         Ok(placeholder) => {
             let _ = PLACEHOLDER.set(placeholder);
@@ -3967,6 +4089,27 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
         }
         Err(err) => crate::log(&format!("settings: multiline inputs unavailable: {err}")),
     }
+    let editor = inputs.value_at + size_of::<SharedString>();
+    match image.cached_locate(
+        "gpui::field_focus",
+        |&focus, w| {
+            w.proof_code(lookup.function);
+            w.usize(lookup.entities);
+            w.usize(editor);
+            w.code(focus);
+        },
+        |r| {
+            (r.usize()? == lookup.entities && r.usize()? == editor)
+                .then(|| r.code())
+                .flatten()
+        },
+        || field_focus(image, lookup, editor),
+    ) {
+        Ok(focus) => {
+            let _ = FIELD_FOCUS.set(focus);
+        }
+        Err(err) => crate::log(&format!("settings: input autofocus unavailable: {err}")),
+    }
     match prepare_password_input(image, &inputs) {
         Ok(password) => {
             let _ = PASSWORD_INPUT.set(password);
@@ -3975,7 +4118,11 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
     }
     INPUTS
         .set(inputs)
-        .map_err(|_| "text inputs already prepared".to_owned())
+        .map_err(|_| "text inputs already prepared".to_owned())?;
+    if let Err(error) = status::install(image, lookup) {
+        crate::log(&format!("StatusPresets: {error}"));
+    }
+    Ok(())
 }
 
 #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
@@ -4340,6 +4487,39 @@ impl Gpui {
             .map(|input| (input, false))
     }
 
+    pub(crate) fn focus_text_input(&self, id: &str) {
+        let (Some(inputs), Some(&focus)) = (INPUTS.get(), FIELD_FOCUS.get()) else {
+            return;
+        };
+        let app = RENDER_APP.load(Ordering::Relaxed);
+        let window = RENDER_WINDOW.load(Ordering::Relaxed);
+        if app == 0 || window == 0 {
+            return;
+        }
+        let Some(handle) = FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|field| field.handle)
+        else {
+            return;
+        };
+        let [generation, slot] = [0, 4].map(|at| u32::from_le_bytes(handle[at..at + 4].try_into().unwrap()));
+        // SAFETY: The live FieldState owns the editor. Its focus method borrows the render window and Context.
+        unsafe {
+            let lookup: extern "C" fn(usize, u32, u32) -> *mut u8 = transmute(inputs.lookup.function);
+            let state = lookup(app + inputs.lookup.entities, generation, slot);
+            if state.is_null() {
+                return;
+            }
+            let mut context = [0usize; 5];
+            context[0] = app;
+            std::ptr::copy_nonoverlapping(handle.as_ptr(), context.as_mut_ptr().add(1).cast(), handle.len());
+            let focus: extern "C-unwind" fn(*mut u8, usize, *mut usize) = transmute(focus);
+            focus(state, window, context.as_mut_ptr());
+        }
+    }
+
     pub fn text_input(
         &self,
         parent: impl FnOnce() -> Div,
@@ -4348,7 +4528,19 @@ impl Gpui {
         placeholder: &'static str,
         edited: fn(&'static str, &str),
     ) -> Option<Div> {
-        self.field_input(parent, id, value, placeholder, edited, InputKind::Text)
+        self.labeled_text_input(parent, id, value, placeholder, "", edited)
+    }
+
+    pub(crate) fn labeled_text_input(
+        &self,
+        parent: impl FnOnce() -> Div,
+        id: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        label: &'static str,
+        edited: fn(&'static str, &str),
+    ) -> Option<Div> {
+        self.field_input(parent, id, value, placeholder, edited, InputKind::Text { label })
     }
 
     pub fn password_input(
@@ -4386,11 +4578,11 @@ impl Gpui {
         let inputs = INPUTS.get()?;
         let password = match kind {
             InputKind::Password { masked } => Some((PASSWORD_INPUT.get()?, masked)),
-            InputKind::Text | InputKind::Area => None,
+            InputKind::Text { .. } | InputKind::Area => None,
         };
         let [element_new, element_add] = match kind {
             InputKind::Area => *AREAS.get()?,
-            InputKind::Text | InputKind::Password { .. } => [inputs.input_new, inputs.input_child],
+            InputKind::Text { .. } | InputKind::Password { .. } => [inputs.input_new, inputs.input_child],
         };
         let (app, window) = (
             RENDER_APP.load(Ordering::Relaxed),
@@ -4475,6 +4667,47 @@ impl Gpui {
             {
                 let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(element_new);
                 new(input.0.as_mut_ptr(), &fields[id].handle);
+            }
+            #[cfg(target_arch = "aarch64")]
+            arm64::call_sret(
+                element_new,
+                input.0.as_mut_ptr(),
+                [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
+            );
+            if let InputKind::Text { label } = kind
+                && !label.is_empty()
+                && let Some(&setter) = INPUT_LABEL.get()
+            {
+                let mut labeled = InputBuffer([0; 0x400]);
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let set: extern "C-unwind" fn(*mut u8, *mut u8, *const u8, usize) = transmute(setter);
+                    set(
+                        labeled.0.as_mut_ptr(),
+                        input.0.as_mut_ptr(),
+                        label.as_ptr(),
+                        label.len(),
+                    );
+                }
+                #[cfg(target_arch = "aarch64")]
+                arm64::call_sret(
+                    setter,
+                    labeled.0.as_mut_ptr(),
+                    [
+                        input.0.as_mut_ptr() as usize,
+                        label.as_ptr() as usize,
+                        label.len(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+                input = labeled;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
                 if let InputKind::Area = kind {
                     let mut element = [0u64; 4];
                     let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(element_add);
@@ -4487,11 +4720,6 @@ impl Gpui {
             }
             #[cfg(target_arch = "aarch64")]
             {
-                arm64::call_sret(
-                    element_new,
-                    input.0.as_mut_ptr(),
-                    [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
-                );
                 if let InputKind::Area = kind {
                     let mut element = [0u64; 4];
                     arm64::call_sret(
@@ -4559,8 +4787,7 @@ impl Gpui {
             None,
             false,
             Some(text),
-            action,
-            callback,
+            Some((action, callback)),
         ))
     }
 
@@ -4659,8 +4886,7 @@ impl Gpui {
             icon,
             disabled,
             None,
-            action,
-            &ASK_CALLBACK,
+            Some((action, &ASK_CALLBACK)),
         ))
     }
 
@@ -4826,6 +5052,35 @@ mod tests {
         pins.address("profile.drop", profile_drop(&p).unwrap());
 
         let i = prepare_inputs(&image, entity.lookup).unwrap_or_else(|refusal| refused("inputs", refusal));
+        let basics = super::super::locate::basics(&image).unwrap();
+        let editor = status::locate(&image, entity.lookup, basics.div_child)
+            .unwrap_or_else(|refusal| refused("status editor", refusal));
+        assert!(
+            status::locate(
+                &image,
+                EntityLookup {
+                    entities: entity.lookup.entities + 8,
+                    ..entity.lookup
+                },
+                basics.div_child
+            )
+            .is_err()
+        );
+        assert!(status::locate(&image, entity.lookup, basics.div_child_text).is_err());
+        pins.address("status.render", editor.render);
+        pins.address("status.caller", editor.caller);
+        pins.address("status.body", editor.body);
+        pins.address("status.save", editor.save);
+        pins.pin("status.field_offset", Offset(editor.field));
+        pins.pin("status.timer_offset", Offset(editor.timer));
+        let editor_at = i.value_at + size_of::<SharedString>();
+        pins.address(
+            "inputs.label",
+            text_input_label(&image, i.input_new, i.input_child).unwrap(),
+        );
+        assert!(text_input_label(&image, i.field_new, i.input_child).is_err());
+        pins.address("inputs.focus", field_focus(&image, i.lookup, editor_at).unwrap());
+        assert!(field_focus(&image, i.lookup, editor_at + 8).is_err());
         pins.address("inputs.lookup", i.lookup.function);
         pins.address("inputs.field_new", i.field_new);
         pins.address("inputs.field_value", i.field_value);

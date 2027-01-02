@@ -13,6 +13,7 @@ use crate::bridge::b64_decode;
 
 #[derive(Default)]
 struct UserSettingsState {
+    account: Option<String>,
     settings: Map<String, Value>,
     proto: Option<String>,
     folder_colors: OnceLock<BTreeMap<u64, u32>>,
@@ -30,8 +31,20 @@ fn with_mut(f: impl FnOnce(&mut UserSettingsState)) {
 
 pub fn ingest(event: &str, data: &Value) {
     match event {
-        "READY" => {
+        "READY" | "USER_UPDATE" => {
+            let user = if event == "READY" { &data["user"] } else { data };
             with_mut(|s| {
+                if let Some(id) = user["id"].as_str()
+                    && s.account.as_deref() != Some(id)
+                {
+                    *s = UserSettingsState {
+                        account: Some(id.to_owned()),
+                        ..Default::default()
+                    };
+                }
+                if event != "READY" {
+                    return;
+                }
                 if let Some(obj) = data.get("user_settings").and_then(Value::as_object) {
                     s.settings = obj.clone();
                 }
@@ -69,9 +82,12 @@ pub fn ingest(event: &str, data: &Value) {
     }
 }
 
-pub fn fill_proto(result: Result<String, String>) -> Result<bool, String> {
+pub fn fill_proto(account: Option<&str>, result: Result<String, String>) -> Result<bool, String> {
     let mut guard = STATE.write().map_err(|_| "User settings are unavailable")?;
     let state = guard.get_or_insert_with(UserSettingsState::default);
+    if state.account.as_deref() != account {
+        return Err("Account changed".to_owned());
+    }
     if state.proto.as_ref().is_some_and(|proto| !proto.is_empty()) {
         return Ok(false);
     }
@@ -158,14 +174,22 @@ pub fn get_setting(group: &str, name: &str) -> Value {
     proto::get(&b64_decode(proto.as_str().unwrap_or_default()), group, name).unwrap_or_default()
 }
 
-pub fn update_setting(group: &str, name: &str, value: &Value) -> Value {
+pub fn update_group(group: &str, fields: &Value) -> Value {
+    let Some(fields) = fields.as_object().filter(|map| !map.is_empty()) else {
+        return json!({ "error": "No settings to update" });
+    };
     let mut result = json!({ "error": "User settings are not loaded yet" });
     with_mut(|s| {
         let Some(proto) = &s.proto else { return };
-        let Some((next, patch)) = proto::set(&b64_decode(proto), group, name, value) else {
-            result = json!({ "error": format!("Unknown user setting {group}.{name}") });
-            return;
-        };
+        let mut next = b64_decode(proto);
+        let mut patch = Vec::new();
+        for (name, value) in fields {
+            let Some(encoded) = proto::set(&next, group, name, value) else {
+                result = json!({ "error": format!("Unknown user setting {group}.{name}") });
+                return;
+            };
+            (next, patch) = encoded;
+        }
         result = json!({ "settings": base64_encode(&patch) });
         s.proto = Some(base64_encode(&next));
     });

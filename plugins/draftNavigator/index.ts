@@ -25,9 +25,11 @@ function getChannelDetails(channel: any, channelId: string) {
     }
 
     if (channel.type === 1 || channel.type === 3) {
-        const recipients = (Array.isArray(channel.recipients) ? channel.recipients : []).map((recipient: any) => {
-            const user = typeof recipient === "string" ? UserStore.getUser(recipient) : recipient;
-            return user?.global_name || user?.username || String(recipient?.id ?? recipient);
+        const members = channel.recipients ?? channel.recipient_ids;
+        const recipients = (Array.isArray(members) ? members : []).map(recipient => {
+            const id = recipient?.id ?? recipient;
+            const user = UserStore.getUser(id) ?? recipient;
+            return user?.global_name || user?.username || String(id);
         }).join(", ");
         return {
             name: channel.name || recipients || "Direct message",
@@ -67,7 +69,7 @@ function buildBody(): Equicord.UiNode {
         type: "stack",
         gap: 12,
         children: [
-            { type: "input", id: "draft-search", value: search, placeholder: "Search channels, servers, or draft text", action: "search" },
+            { type: "input", id: "draft-search", label: "Search drafts", autoFocus: true, value: search, placeholder: "Search channels, servers, or draft text", action: "search" },
             { type: "text", text: `${count} ${drafts.length === 1 ? "draft" : "drafts"}`, size: 12, color: "muted" },
             results.length
                 ? {
@@ -104,44 +106,48 @@ function buildBody(): Equicord.UiNode {
     };
 }
 
+function closeDraftNavigator() {
+    modal?.close();
+    modal = undefined;
+    account = undefined;
+    search = "";
+}
+
 function refreshDrafts() {
     if (!modal) return;
-    if (account !== UserStore.getCurrentUser()?.id) {
-        modal.close();
-        return;
-    }
+    if (account !== UserStore.getCurrentUser()?.id) return closeDraftNavigator();
     modal.update({ body: buildBody() });
 }
 
 function openDraftNavigator() {
-    modal?.close();
+    closeDraftNavigator();
     account = UserStore.getCurrentUser()?.id;
-    search = "";
-    modal = openModal({
+    const opened = openModal({
         title: "Draft Navigator",
         size: "md",
         body: buildBody(),
         footer: [{ id: "draft-close", label: "Close", variant: "secondary", action: "close" }],
         onAction(action, value) {
-            if (action === "close" || account !== UserStore.getCurrentUser()?.id) {
-                modal?.close();
-                return;
-            }
+            if (modal !== opened) return;
+            if (action === "close" || account !== UserStore.getCurrentUser()?.id) return closeDraftNavigator();
             if (action.startsWith("jump:")) {
                 const [, channelId] = action.split(":");
                 const channel = ChannelStore.getChannel(channelId);
                 if (!channel) return refreshDrafts();
                 openChannel?.(channelId, channel.guild_id || null);
-                modal?.close();
-                return;
+                return closeDraftNavigator();
             }
             if (action === "search") search = value ?? "";
-            modal?.update({ body: buildBody() });
+            opened.update({ body: buildBody() });
         },
         onClose() {
+            if (modal !== opened) return;
             modal = undefined;
+            account = undefined;
+            search = "";
         },
     });
+    if (opened.native) modal = opened;
 }
 
 definePlugin({
@@ -173,7 +179,7 @@ definePlugin({
     stop() {
         removeBtn?.();
         removeBtn = undefined;
-        modal?.close();
+        closeDraftNavigator();
     },
 
     gateway: {

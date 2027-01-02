@@ -1,3 +1,5 @@
+mod pending;
+
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -154,6 +156,18 @@ fn locate(image: &Image) -> Option<(usize, usize)> {
     Some((site, target))
 }
 
+unsafe fn pane_channel(pane: *const u8) -> Option<u64> {
+    // SAFETY: both callers hold a live pane. The setter checks the tag before reading the channel.
+    unsafe {
+        let valid = if cfg!(target_arch = "aarch64") {
+            pane.cast::<u64>().read_unaligned() != 0
+        } else {
+            pane.cast::<u32>().read_unaligned() == 1
+        };
+        valid.then(|| pane.add(8).cast::<u64>().read_unaligned())
+    }
+}
+
 extern "C-unwind" fn begin(pane: *const u8, reply: *mut u8, cx: usize) {
     type Begin = extern "C-unwind" fn(*const u8, *mut u8, usize);
     // SAFETY: The call site passes the pane, its local copy of the reply and the context.
@@ -164,16 +178,12 @@ extern "C-unwind" fn begin(pane: *const u8, reply: *mut u8, cx: usize) {
         }
         // SAFETY: The setter reads the pane tag before its channel and skips cleared replies.
         let (channel, message, author, show) = unsafe {
-            let valid_pane = if cfg!(target_arch = "aarch64") {
-                pane.cast::<u64>().read_unaligned() != 0
-            } else {
-                pane.cast::<u32>().read_unaligned() == 1
-            };
-            if !valid_pane || reply.cast::<u64>().read_unaligned() == u64::MAX {
+            let Some(channel) = pane_channel(pane) else { return };
+            if reply.cast::<u64>().read_unaligned() == u64::MAX {
                 return;
             }
             (
-                pane.add(8).cast::<u64>().read_unaligned(),
+                channel,
                 reply.add(MESSAGE).cast::<u64>().read_unaligned(),
                 reply.add(AUTHOR).cast::<u64>().read_unaligned(),
                 reply.add(TOGGLE).read(),
@@ -214,7 +224,8 @@ pub fn install(image: &Image) -> String {
         ORIGINAL.store(target, Ordering::Release);
         Ok(())
     }) {
-        Ok(()) => format!("no_reply_mention: hooked at {site:#x}"),
+        Ok(()) if pending::install(image, target) => format!("no_reply_mention: hooked at {site:#x}"),
+        Ok(()) => format!("no_reply_mention: hooked at {site:#x}, reply reader unavailable"),
         Err(err) => format!("no_reply_mention: {err}"),
     }
 }
@@ -264,5 +275,8 @@ fn locates_pending_reply_before_the_manual_toggle() {
         let mut pins = crate::utils::pins::Pins::open(&image, "no_reply_mention");
         pins.address("site", site);
         pins.address("begin", target);
+        let read = pending::reader(&image, target).unwrap_or_else(|| panic!("{env}: reply reader missing"));
+        assert!(pending::reader(&image, read).is_none());
+        pins.address("read", read);
     }
 }

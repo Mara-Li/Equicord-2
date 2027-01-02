@@ -3,11 +3,14 @@ import { showNotification } from "@api/Notifications";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, Settings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
+import { listThemes, writeTheme } from "@api/Styles";
 import { copyToClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
+import { openInviteModal } from "@utils/discord";
 import { log } from "@utils/Logger";
+import { avatarUrlFor } from "@utils/mentionAccessory";
 import { confirmAction, openModal } from "@utils/modal";
-import { openExternal, showToast } from "@utils/native";
+import { openExternal, openUserProfile, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const TOKEN_KEY = "ThemeLibrary_uniqueToken:";
@@ -128,6 +131,11 @@ const settings = definePluginSettings({
     },
 });
 
+interface Author {
+    discord_name: string;
+    discord_snowflake?: string;
+}
+
 interface Theme {
     name: string;
     content?: string;
@@ -138,7 +146,9 @@ interface Theme {
     tags?: string[];
     thumbnail_url?: string;
     likes?: number;
-    author?: { discord_name: string; } | { discord_name: string; }[];
+    author?: Author | Author[];
+    last_updated?: string;
+    guild?: { name: string; invite_link?: string; } | null;
     id?: string;
     requiresThemeAttributes?: boolean;
 }
@@ -178,8 +188,135 @@ function themeLink(theme: Theme) {
     return theme.id && theme.id !== "preview" && /^[\w-]+$/.test(theme.id) ? `${API_URL}/${theme.id}` : "";
 }
 
-function authors(theme: Theme) {
-    return (Array.isArray(theme.author) ? theme.author : [theme.author]).map(author => author?.discord_name).filter(Boolean).join(", ");
+function themeAuthors(theme: Theme) {
+    return [theme.author].flat().filter(author => author?.discord_name) as Author[];
+}
+
+function themeSource(theme: Theme) {
+    try {
+        return new TextDecoder().decode(Uint8Array.from(atob(theme.content ?? ""), char => char.charCodeAt(0)));
+    } catch {
+        return "";
+    }
+}
+
+function themeMeta(source: string, key: string) {
+    return source.match(/\/\*\*[\s\S]*?\*\//)?.[0].match(new RegExp(`@${key}[ \\t]+([^\\r\\n*]+)`))?.[1].trim();
+}
+
+function webUrl(text?: string) {
+    const url = text && URL.parse(text.split(/\s/)[0]);
+    return url && /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.href : undefined;
+}
+
+function saveTheme(theme: Theme, source: string) {
+    try {
+        writeTheme(`${theme.name}.theme.css`, source);
+        showToast?.(`Downloaded ${theme.name}!`, "success");
+    } catch (error) {
+        log.error("Failed to download theme", error);
+        showToast?.(`Failed to download ${theme.name}!`, "critical");
+    }
+}
+
+function openThemeInfo(theme: Theme) {
+    const source = themeSource(theme);
+    const version = themeMeta(source, "version");
+    const donate = webUrl(themeMeta(source, "donate"));
+    const invite = (theme.guild?.invite_link || themeMeta(source, "invite"))?.split("/").pop();
+    const updated = Math.floor(Date.parse(theme.last_updated ?? "") / 1000);
+    const kind = theme.type ?? "theme";
+    const count = likes.get(String(theme.id))?.likes ?? theme.likes ?? 0;
+    const authors = themeAuthors(theme);
+    const users = new Map<string, Record<string, any>>();
+
+    const section = (title: string, ...children: Equicord.UiNode[]): Equicord.UiNode =>
+        ({ type: "stack", gap: 6, children: [{ type: "heading", title }, ...children] });
+
+    const details = () => {
+        const sections = [section(authors.length > 1 ? "Authors" : "Author", ...authors.map((author): Equicord.UiNode => {
+            const id = author.discord_snowflake;
+            const user = id ? users.get(id) ?? UserStore.getUser(id) : undefined;
+            const name = user?.username ?? author.discord_name;
+            return {
+                type: "row", align: "center", gap: 8, radius: 4, hover: Boolean(id), action: id && "user:" + id,
+                children: [
+                    { type: "avatar", userId: id, name, size: 32, src: id && user ? avatarUrlFor(id, user).url : undefined },
+                    { type: "text", text: name },
+                ],
+            };
+        }))];
+        if (version) sections.push(section("Version", { type: "text", text: version }));
+        sections.push(section("Likes", { type: "text", text: count ? `${count} users liked this ${kind}!` : `Nobody liked this ${kind} yet.` }));
+        if (donate) sections.push(section("Donate",
+            { type: "text", text: "You can support the author by donating below!" },
+            { type: "button", id: "tl-donate", label: "Donate", icon: "icons/HeartOutline.svg", action: "donate" },
+        ));
+        if (theme.guild || invite) sections.push(section("Support Server",
+            ...(theme.guild ? [{ type: "text" as const, text: theme.guild.name }] : []),
+            { type: "button", id: "tl-join", label: "Join Discord Server", action: "join", disabled: !invite },
+        ));
+        sections.push(section("Source", { type: "button", id: "tl-view", label: "View Theme Source", action: "view", disabled: !source }));
+        if (theme.tags?.length) sections.push(section("Tags", { type: "text", text: theme.tags.join(", ") }));
+        if (theme.requiresThemeAttributes) sections.push({ type: "notice", color: "warn", text: "This theme requires the ThemeAttributes plugin!" });
+        if (updated) sections.push({ type: "markdown", text: `This theme was last updated <t:${updated}:F> (<t:${updated}:R>)` });
+        return {
+            title: `${theme.name} details`,
+            body: { type: "scroll", id: "tl-info", gap: 16, maxHeight: 480, children: sections } satisfies Equicord.UiNode,
+            footer: [
+                { label: "Close", variant: "secondary", action: "close" },
+                { label: "Download", variant: "primary", action: "download", disabled: !source },
+            ] satisfies Equicord.CustomModalFooterButton[],
+        };
+    };
+
+    let viewing = false;
+    const modal = openModal({
+        ...details(),
+        size: "md",
+        onAction(action) {
+            if (action === "close") modal.close();
+            else if (action === "donate" && donate) openExternal?.(donate);
+            else if (action === "join" && invite) {
+                openInviteModal(invite).catch(() => showToast?.("Invalid or expired invite!", "critical"));
+            } else if (action === "view") {
+                viewing = true;
+                modal.update({
+                    title: "Theme Source",
+                    body: { type: "scroll", id: "tl-code", height: 480, children: [{ type: "code", text: source, selectable: true }] },
+                    footer: [
+                        { label: "Back", variant: "secondary", action: "back" },
+                        { label: "Copy to Clipboard", variant: "primary", action: "copy" },
+                    ],
+                });
+            } else if (action === "back") {
+                viewing = false;
+                modal.update(details());
+            } else if (action === "copy") {
+                if (copyToClipboard?.(source)) showToast?.("Copied to Clipboard", "success");
+            } else if (action === "download") {
+                const file = `${theme.name}.theme.css`;
+                if (!listThemes().some(name => name.toLowerCase() === file.toLowerCase())) return saveTheme(theme, source);
+                confirmAction({
+                    title: "Conflict!",
+                    body: `A theme with the same name already exists in your themes directory! Do you want to overwrite it?\n\n${file}`,
+                    confirmText: "Overwrite",
+                    onConfirm: () => saveTheme(theme, source),
+                });
+            } else if (action.startsWith("user:")) {
+                openUserProfile?.(action.slice(5));
+            }
+        },
+    });
+
+    for (const { discord_snowflake: id } of authors) {
+        if (!id || !/^\d+$/.test(id) || UserStore.getUser(id)) continue;
+        RestAPI.get(`/users/${id}`).then(({ body }) => {
+            if (!body?.username) return;
+            users.set(id, body);
+            if (!viewing) modal.update(details());
+        }).catch(() => log.warn("Could not load a theme author"));
+    }
 }
 
 function toggleTheme(link: string) {
@@ -240,15 +377,39 @@ definePlugin({
 
             const installed = new Set<string>(Settings.themeLinks ?? []);
             const query = search.trim().toLowerCase();
-            const results = themes.filter(theme => {
+            const sorted = filter === "Most Liked" ? [...themes].sort((a, b) => (b.likes ?? 0) - (a.likes ?? 0)) : themes;
+            const results = sorted.filter(theme => {
                 const tags = Array.isArray(theme.tags) ? theme.tags.map(tag => String(tag).toLowerCase()) : [];
-                if (query && !tags.includes(query) && ![theme.name, theme.description, authors(theme)].some(text => text.toLowerCase().includes(query))) return false;
+                if (query && !tags.includes(query) && ![theme.name, theme.description, ...themeAuthors(theme).map(author => author.discord_name)].some(text => text.toLowerCase().includes(query))) return false;
                 if (filter === "Installed" || filter === "Not Installed") return installed.has(themeLink(theme)) === (filter === "Installed");
                 return filter === "All" || filter === "Most Liked" || tags.includes(filter.toLowerCase()) || theme.type?.toLowerCase() === filter.toLowerCase();
             });
-            if (filter === "Most Liked") results.sort((a, b) => (b.likes ?? 0) - (a.likes ?? 0));
             const pages = Math.max(1, Math.ceil(results.length / pageSize));
             page = Math.min(page, pages - 1);
+            const themeCard = (theme: Theme, slot: string): Equicord.UiNode => {
+                const index = themes!.indexOf(theme);
+                const link = themeLink(theme);
+                const added = installed.has(link);
+                const disabled = !link || !theme.content;
+                const vote = likes.get(String(theme.id));
+                const card: Equicord.UiNode[] = [{ type: "heading", title: theme.name }];
+                if (!slot && theme.thumbnail_url?.startsWith("https://")) card.push({ type: "image", src: theme.thumbnail_url, width: 320, height: 160, radius: 6 });
+                card.push(
+                    { type: "text", text: theme.description },
+                    { type: "row", gap: 8, children: [
+                        { type: "button", id: `tl-toggle-${slot}${index}`, action: "toggle:" + index, label: added ? "Remove Theme" : "Add Theme", variant: added ? "danger" : "positive", disabled },
+                        { type: "button", id: `tl-info-${slot}${index}`, action: "info:" + index, label: "Theme Info" },
+                        { type: "button", id: `tl-like-${slot}${index}`, action: "like:" + index, label: `${vote?.hasLiked ? "Unlike" : "Like"} (${vote?.likes ?? theme.likes ?? 0})`, disabled: !link || pending.has(String(theme.id)) },
+                        { type: "button", id: `tl-source-${slot}${index}`, action: "source:" + index, label: "View Source", disabled },
+                    ] },
+                );
+                return { type: "card", gap: 6, children: card };
+            };
+            children.push(
+                { type: "heading", title: filter === "Most Liked" ? "Most Liked" : "Newest Additions" },
+                ...sorted.slice(0, 2).map(theme => themeCard(theme, "top-")),
+                { type: "heading", title: "Themes" },
+            );
             children.push({
                 type: "row", gap: 8, children: [
                     { type: "input", id: "tl-search", placeholder: "Search themes", value: search, action: "search" },
@@ -256,25 +417,7 @@ definePlugin({
                 ],
             });
             if (!results.length) children.push({ type: "text", text: "No matching themes" });
-            for (const theme of results.slice(page * pageSize, (page + 1) * pageSize)) {
-                const index = themes.indexOf(theme);
-                const link = themeLink(theme);
-                const added = installed.has(link);
-                const disabled = !link || !theme.content;
-                const vote = likes.get(String(theme.id));
-                const card: Equicord.UiNode[] = [{ type: "heading", title: theme.name }];
-                if (theme.thumbnail_url?.startsWith("https://")) card.push({ type: "image", src: theme.thumbnail_url, width: 320, height: 160, radius: 6 });
-                card.push(
-                    { type: "text", text: theme.description },
-                    { type: "row", gap: 8, children: [
-                        { type: "button", id: "tl-toggle-" + index, action: "toggle:" + index, label: added ? "Remove Theme" : "Add Theme", variant: added ? "danger" : "positive", disabled },
-                        { type: "button", id: "tl-info-" + index, action: "info:" + index, label: "Theme Info" },
-                        { type: "button", id: "tl-like-" + index, action: "like:" + index, label: `${vote?.hasLiked ? "Unlike" : "Like"} (${vote?.likes ?? theme.likes ?? 0})`, disabled: !link || pending.has(String(theme.id)) },
-                        { type: "button", id: "tl-source-" + index, action: "source:" + index, label: "View Source", disabled },
-                    ] },
-                );
-                children.push({ type: "card", gap: 6, children: card });
-            }
+            children.push(...results.slice(page * pageSize, (page + 1) * pageSize).map(theme => themeCard(theme, "")));
             if (pages > 1) children.push({
                 type: "row", gap: 8, children: [
                     { type: "button", id: "tl-prev", action: "prev", label: "Previous", disabled: page === 0 },
@@ -300,12 +443,7 @@ definePlugin({
                 if (!theme) return;
                 const link = themeLink(theme);
                 if (kind === "info") {
-                    const details = [
-                        authors(theme), theme.description, theme.version && "Version " + theme.version,
-                        theme.release_date?.slice(0, 10), theme.tags?.join(", "),
-                        theme.requiresThemeAttributes && "Requires ThemeAttributes",
-                    ].filter(Boolean);
-                    openModal({ title: theme.name, body: { type: "text", text: details.join("\n\n") } });
+                    openThemeInfo(theme);
                 } else if (kind === "like" && link) {
                     const id = String(theme.id);
                     if (pending.has(id)) return;
@@ -336,15 +474,7 @@ definePlugin({
                         equicord.refreshSettingsTab();
                     }
                 } else if (kind === "source" && link && theme.content) {
-                    let source: string | undefined;
-                    try {
-                        const header = atob(theme.content).match(/\/\*\*[\s\S]*?\*\//)?.[0];
-                        source = header?.match(/@source[ \t]+([^\s*]+)/)?.[1];
-                    } catch {
-                        source = undefined;
-                    }
-                    const url = source && URL.parse(source);
-                    openExternal?.(url && /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.href : link);
+                    openExternal?.(webUrl(themeMeta(themeSource(theme), "source")) ?? link);
                 } else if (kind === "toggle" && link && theme.content) {
                     if (theme.requiresThemeAttributes && !Settings.plugins.ThemeAttributes?.enabled) {
                         confirmAction({

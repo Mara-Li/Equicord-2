@@ -12,7 +12,7 @@ mod defaults;
 
 const EXPERIMENT: &[u8] = b"2026-10-video-player-playback-speed";
 const STOCK: [f32; 7] = [0.5, 0.75, 1.0, 1.2, 1.5, 2.0, 3.0];
-static SPEEDS: [f32; 14] = [
+pub(super) static SPEEDS: [f32; 14] = [
     0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5,
 ];
 static READERS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];

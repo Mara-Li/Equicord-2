@@ -296,7 +296,9 @@ mod native {
     use crate::components::gpui;
     use crate::utils::arguments::{Abi, Refusal, abi, forwards};
     use crate::utils::arm64::{self, Addressing, Ins};
-    use crate::utils::hook::{Hook, replace_direct_call};
+    #[cfg(target_arch = "x86_64")]
+    use crate::utils::hook::Hook;
+    use crate::utils::hook::replace_direct_call;
     use crate::utils::image::{Callees, Image};
     use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, Register};
 

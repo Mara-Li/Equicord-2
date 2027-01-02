@@ -193,7 +193,8 @@ function renderLinks(content: string, authorId: string, ancestors: string[], pat
         const author: Equicord.UiNode[] = [];
         if (!compact) author.push({ type: "avatar", userId: entry.authorId, name: entry.authorName, src: entry.authorAvatar, size: 24 });
         author.push({ type: "text", text: entry.authorName, weight: 600, size: 14 });
-        if (entry.timestamp) author.push({ type: "text", text: entry.timestamp.slice(0, 16).replace("T", " "), color: "muted", size: 12 });
+        const sent = new Date(entry.timestamp ?? NaN);
+        if (!Number.isNaN(sent.getTime())) author.push({ type: "text", text: sent.toLocaleString(), color: "muted", size: 12 });
         const text = entry.content || noContent(entry.attachmentsCount, entry.embedsCount);
         const size = compact ? 13 : 14;
         const guildId = entry.guildId === "@me" ? undefined : entry.guildId;

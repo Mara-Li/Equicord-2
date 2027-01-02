@@ -249,6 +249,7 @@ mod tests {
 
     #[test]
     fn audio_previews_remove_the_local_copy_on_drop() {
+        let _home = crate::api::settings_model::tests::Home::new("pcm");
         let mix = Mix::stage(b"OggS test audio").unwrap();
         let path = mix.0.clone();
         assert_eq!(path.extension().unwrap(), "ogg");

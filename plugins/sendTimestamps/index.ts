@@ -160,6 +160,26 @@ definePlugin({
     tags: ["Chat", "Commands"],
     settings,
 
+    settingsAboutComponent: () => ({
+        type: "stack",
+        gap: 8,
+        children: [
+            { type: "text", text: "To quickly send time only timestamps, include timestamps formatted as `HH:MM` (including the backticks!) in your message." },
+            { type: "text", text: "See below for examples. If you need anything more specific, use the Insert Timestamp button in the chat bar!" },
+            { type: "heading", title: "Examples" },
+            ...["12:00", "3:51", "17:59", "24:00", "12:00 AM", "0:13PM"].map((sample): Equicord.UiNode => ({
+                type: "row",
+                gap: 6,
+                align: "center",
+                children: [
+                    { type: "code", text: sample },
+                    { type: "text", text: "→" },
+                    { type: "markdown", text: parseTime("`" + sample + "`") },
+                ],
+            })),
+        ],
+    }),
+
     start() {
         removeBtn = addChatBarButton("send-timestamp", {
             chat: "any",

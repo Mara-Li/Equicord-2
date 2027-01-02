@@ -161,7 +161,7 @@ export function imageEditor() {
                     const name = editor.filename + (gif ? ".gif" : ".png");
                     if (sending && editor.send) await editor.send(name, bytes, () => current === modal);
                     else if (action === "attach") {
-                        if (!editor.channelId || !attachImage || !await attachImage(editor.channelId, bytes)) return;
+                        if (!editor.channelId || !attachImage || !await attachImage(editor.channelId, bytes, name)) return;
                     } else if (!await saveBytes(name, bytes)) return;
                     if (current === modal) close();
                 } catch (e) {

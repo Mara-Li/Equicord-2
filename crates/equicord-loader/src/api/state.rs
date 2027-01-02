@@ -132,6 +132,7 @@ const HYDRATE_TTL: Duration = Duration::from_secs(60);
 struct ClientState {
     me: Option<Box<str>>,
     me_id: Option<String>,
+    premium_type: Option<u64>,
     ready_accounts: Vec<u64>,
     server_trace: Vec<String>,
     status: String,
@@ -221,6 +222,7 @@ impl Default for ClientState {
         Self {
             me: None,
             me_id: None,
+            premium_type: None,
             ready_accounts: Vec::new(),
             server_trace: Vec::new(),
             status: "online".to_owned(),
@@ -700,6 +702,7 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
         "icon": field("icon").cloned().unwrap_or(Value::Null),
         "owner_id": field("owner_id").cloned().unwrap_or(Value::Null),
         "rules_channel_id": field("rules_channel_id"),
+        "default_message_notifications": field("default_message_notifications"),
         "features": field("features").cloned().unwrap_or_else(|| json!([])),
         "premium_tier": field("premium_tier"),
         "roles": array_field("roles"),
@@ -1014,7 +1017,12 @@ fn apply_reaction(event: &str, data: &Value, message: &mut Value, own: bool) -> 
 }
 
 /// Applies an inbound post-hook Gateway event payload to the shared Rust client state.
+#[cfg(test)]
 pub fn ingest(event: &str, data_json: &str) {
+    ingest_gateway(event, data_json, None);
+}
+
+pub(super) fn ingest_gateway(event: &str, data_json: &str, original_user: Option<&Value>) {
     if !interested(event) {
         return;
     }
@@ -1066,6 +1074,7 @@ pub fn ingest(event: &str, data_json: &str) {
             state.presence_order.clear();
             state.messages.clear();
             state.message_channel_order.clear();
+            state.premium_type = original_user.unwrap_or(&data["user"])["premium_type"].as_u64();
             if let Some(user) = data.get("user") {
                 if state.me_id.as_deref() != user.get("id").and_then(Value::as_str) {
                     crate::plugin_api::composer::clear_account();
@@ -1230,8 +1239,12 @@ pub fn ingest(event: &str, data_json: &str) {
             if let Some(id) = data.get("id").and_then(Value::as_str) {
                 if state.me_id.as_deref() != Some(id) {
                     crate::plugin_api::composer::clear_account();
+                    state.premium_type = None;
                 }
                 state.me_id = Some(id.to_owned());
+            }
+            if let Some(tier) = original_user.unwrap_or(&data).get("premium_type") {
+                state.premium_type = tier.as_u64();
             }
             state.me = Some(compact(&data));
             record_user(state, &data);
@@ -1484,6 +1497,7 @@ pub fn ingest(event: &str, data_json: &str) {
 pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
     match op {
         "me" => with_state(|s| s.me.as_deref().unwrap_or("null").to_owned()).unwrap_or_else(|| "null".to_owned()),
+        "premiumType" => json!(with_state(|s| s.premium_type).flatten()).to_string(),
         "sessionPlatforms" => with_state(|s| s.session_platforms.as_deref().unwrap_or("null").to_owned())
             .unwrap_or_else(|| "null".to_owned()),
         "status" => with_state(|s| {
@@ -2360,6 +2374,7 @@ pub fn message_override(message_id: u64) -> Option<MessageRowOverride> {
 }
 
 /// Override just the body when its text color differs from the reply preview.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub fn reply_body_highlight(message_id: u64) -> Option<bool> {
     let guard = MESSAGE_OVERRIDES.read().ok()?;
     let row = guard.as_ref()?.map.get(&message_id)?;

@@ -48,7 +48,7 @@ const searchMenu: NavContextMenuPatchCallback = (children, { navId, channelId, m
             ...Object.entries(Engines).map(([engine, url]) => ({
                 id: `search-image-${engine}`,
                 label: engine,
-                icon: engine === "Google" ? "icons/GoogleNeutral.svg" : undefined,
+                icon: `https://icons.duckduckgo.com/ip3/${new URL(url).hostname}.ico`,
                 onClick() {
                     openExternal?.(url + encoded);
                 },

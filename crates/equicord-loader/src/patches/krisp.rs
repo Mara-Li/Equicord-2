@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use crate::utils::hook::Hook;
@@ -38,7 +38,6 @@ type NtMapViewFn = unsafe extern "system" fn(
 
 static CS_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static MV_TRAMP: AtomicUsize = AtomicUsize::new(0);
-static DONE: AtomicBool = AtomicBool::new(false);
 static FLAGS_OFFSET: AtomicU64 = AtomicU64::new(0);
 static ORIGINAL_FLAGS: AtomicU32 = AtomicU32::new(0);
 static SECTIONS: RwLock<Option<HashSet<usize>>> = RwLock::new(None);
@@ -76,8 +75,7 @@ extern "system" fn create_section_detour(
 ) -> i32 {
     // Only an upgraded read-only Discord.exe section is tagged, so the later write
     // can only land on a copy-on-write page, never read-only or file-backed shared.
-    let upgrade =
-        !DONE.load(Ordering::Relaxed) && protect & 0xFF == PAGE_READONLY && !file.is_null() && is_discord_exe(file);
+    let upgrade = protect & 0xFF == PAGE_READONLY && !file.is_null() && is_discord_exe(file);
     let protect = if upgrade {
         protect & !0xFF | PAGE_WRITECOPY
     } else {
@@ -95,13 +93,15 @@ extern "system" fn create_section_detour(
             file,
         )
     };
-    if status >= 0 && upgrade && !section_handle.is_null() {
+    if status >= 0 && !section_handle.is_null() {
         let section = unsafe { *section_handle } as usize;
-        SECTIONS
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashSet::new)
-            .insert(section);
+        let mut sections = SECTIONS.write().unwrap_or_else(|e| e.into_inner());
+        if upgrade {
+            sections.get_or_insert_with(HashSet::new).insert(section);
+        } else if let Some(sections) = sections.as_mut() {
+            // Windows reuses the handle values of closed sections.
+            sections.remove(&section);
+        }
     }
     status
 }
@@ -131,8 +131,7 @@ extern "system" fn map_view_detour(
     } else {
         (unsafe { *view_size }) as u64
     };
-    let covers = !DONE.load(Ordering::Relaxed)
-        && protect & 0xFF == PAGE_READONLY
+    let covers = protect & 0xFF == PAGE_READONLY
         && start <= off
         && (want == 0 || off + 2 <= start.saturating_add(want))
         && SECTIONS
@@ -181,7 +180,6 @@ extern "system" fn map_view_detour(
                 // SAFETY: the view is copy-on-write, so this restores the original flags
                 // in a private page copy; both bytes are inside the view.
                 unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, 2) };
-                DONE.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -307,4 +305,99 @@ pub fn watch_media_library(on_load: fn(usize, usize) -> String) -> String {
         return format!("DLL notification refused ({status:#x})");
     }
     format!("waiting for {MEDIA_LIBRARY}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::io::AsRawHandle;
+
+    use super::super::repatch::load_config::{load_flags, tests as load_config_tests};
+    use super::*;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn UnmapViewOfFile(base: *const c_void) -> i32;
+    }
+
+    const SECTION_QUERY_AND_MAP_READ: u32 = 0x05;
+    const SEC_COMMIT: u32 = 0x0800_0000;
+    const VIEW_UNMAP: u32 = 2;
+
+    fn mapped_flags(exe: &std::path::Path, offset: FileOffset) -> u16 {
+        let file = std::fs::File::open(exe).unwrap();
+        let mut section = std::ptr::null_mut();
+        let status = create_section_detour(
+            &mut section,
+            SECTION_QUERY_AND_MAP_READ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            PAGE_READONLY,
+            SEC_COMMIT,
+            file.as_raw_handle(),
+        );
+        assert!(status >= 0, "NtCreateSection {status:#x}");
+        let (mut base, mut start, mut size) = (std::ptr::null_mut(), 0i64, 0usize);
+        // SAFETY: a pseudo handle.
+        let process = unsafe { GetCurrentProcess() };
+        let status = map_view_detour(
+            section,
+            process,
+            &mut base,
+            0,
+            0,
+            &mut start,
+            &mut size,
+            VIEW_UNMAP,
+            0,
+            PAGE_READONLY,
+        );
+        assert!(status >= 0, "NtMapViewOfSection {status:#x}");
+        // SAFETY: the view covers the whole file, and both handles are ours to close.
+        unsafe {
+            let flags = base.cast::<u8>().add(offset.0 as usize).cast::<u16>().read_unaligned();
+            UnmapViewOfFile(base);
+            CloseHandle(section);
+            flags
+        }
+    }
+
+    #[test]
+    fn every_read_of_the_exe_sees_the_original_flags() {
+        let original = DependentFlags(load_config_tests::SHIPPED_FLAGS);
+        let patched = original.with_app_dir();
+        let folder = std::env::temp_dir().join(format!("equicord-krisp-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join("Discord.exe");
+        std::fs::write(
+            &exe,
+            load_config_tests::discord_exe(load_config_tests::BUILD, 0x3010, patched.0),
+        )
+        .unwrap();
+        let offset = load_flags(&exe).unwrap().offset;
+
+        EXE_NAME.set("\\discord.exe".to_owned()).unwrap();
+        FLAGS_OFFSET.store(offset.0, Ordering::Relaxed);
+        ORIGINAL_FLAGS.store(u32::from(original.0), Ordering::Relaxed);
+        let nt: Vec<u16> = "ntdll.dll".encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: known exports of a module that is always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleW(nt.as_ptr());
+            CS_TRAMP.store(
+                GetProcAddress(ntdll, c"NtCreateSection".as_ptr().cast()) as usize,
+                Ordering::Release,
+            );
+            MV_TRAMP.store(
+                GetProcAddress(ntdll, c"NtMapViewOfSection".as_ptr().cast()) as usize,
+                Ordering::Release,
+            );
+        }
+
+        let seen: Vec<u16> = (0..3).map(|_| mapped_flags(&exe, offset)).collect();
+        let on_disk = load_flags(&exe).unwrap().value;
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(seen, [original.0; 3]);
+        assert_eq!(on_disk, patched);
+    }
 }

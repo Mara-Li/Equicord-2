@@ -16,7 +16,7 @@ export function createMessageDisplay() {
             if (previous && previous.original !== original) displayed.delete(messageId);
             if (text === original) return restore(messageId);
             if (previous && previous.original === original && previous.text === text) return;
-            if (!displayed.has(messageId) && displayed.size >= 32) restore(displayed.keys().next().value!);
+            if (!displayed.has(messageId) && displayed.size >= 100) restore(displayed.keys().next().value!);
             if (updateMessage(channelId, messageId, { __equicordDisplayContent: { original, text } })) {
                 displayed.set(messageId, { channelId, original, text });
             }

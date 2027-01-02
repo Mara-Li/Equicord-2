@@ -146,6 +146,9 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 #[test]
 fn full_vc_pfp_only_changes_the_requested_size_while_enabled() {
+    let _lock = settings_model::tests::LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     extern "C-unwind" fn capture(
         user: u64,
         has_guild: u64,

@@ -24,6 +24,7 @@ const enum UserNotificationSetting {
     ALL_MESSAGES = 0,
     ONLY_MENTIONS = 1,
     NO_MESSAGES = 2,
+    SERVER_DEFAULT = 3,
 }
 
 const NOTIFICATION_LABELS: Record<number, string> = {
@@ -41,11 +42,16 @@ const muteActions = [
 let generation = 0;
 
 function getState(guildId: string): GuildNotifState {
-    return guildSettings.get(guildId) ?? {
+    const state = guildSettings.get(guildId) ?? {
         muted: false,
-        message_notifications: UserNotificationSetting.ONLY_MENTIONS,
+        message_notifications: UserNotificationSetting.SERVER_DEFAULT,
         suppress_everyone: false,
         suppress_roles: false,
+    };
+    if (state.message_notifications !== UserNotificationSetting.SERVER_DEFAULT) return state;
+    return {
+        ...state,
+        message_notifications: GuildStore.getGuild(guildId)?.default_message_notifications ?? UserNotificationSetting.ONLY_MENTIONS,
     };
 }
 
@@ -55,7 +61,7 @@ function ingestEntry(entry: Record<string, any> | undefined): void {
     const prev = getState(id);
     guildSettings.set(id, {
         muted: typeof entry.muted === "boolean" ? entry.muted : prev.muted,
-        message_notifications: typeof entry.message_notifications === "number" ? entry.message_notifications : prev.message_notifications,
+        message_notifications: typeof entry.message_notifications === "number" ? entry.message_notifications : guildSettings.get(id)?.message_notifications ?? UserNotificationSetting.SERVER_DEFAULT,
         suppress_everyone: typeof entry.suppress_everyone === "boolean" ? entry.suppress_everyone : prev.suppress_everyone,
         suppress_roles: typeof entry.suppress_roles === "boolean" ? entry.suppress_roles : prev.suppress_roles,
     });

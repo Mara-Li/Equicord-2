@@ -34,11 +34,17 @@ pub mod better_youtube_embeds;
 pub mod block_krisp;
 pub mod blur_nsfw;
 pub mod bypass_pin_prompt;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 pub mod channel_badges;
 #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
 pub mod channel_tabs;
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 pub mod character_counter;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod clean_channel_name;
@@ -74,6 +80,8 @@ mod direct_file_download;
 pub mod disable_call_idle;
 pub mod drag_favorite_emotes;
 pub mod edit_attachments;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod fake_nitro_emoji;
 pub mod fix_codeblock_gap;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod fix_spotify_embeds;
@@ -133,7 +141,10 @@ pub mod text_gamma;
 pub mod title;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod typing;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(
+    all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 mod typing_indicator;
 mod universal_mention;
 pub mod unlimited_accounts;
@@ -141,7 +152,6 @@ pub mod unlocked_avatar_zoom;
 pub mod vc_double_click;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod vc_panel_settings;
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub mod voice_messages_in_background;
 pub mod volume_booster;
 pub mod whitelisted_emojis;

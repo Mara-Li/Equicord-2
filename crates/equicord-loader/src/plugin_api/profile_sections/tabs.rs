@@ -169,7 +169,10 @@ impl Panel {
                 &tab.key.owner,
                 &id,
                 &tab.node,
-                NodeContext { depth: 0, light },
+                NodeContext {
+                    light,
+                    ..Default::default()
+                },
             );
             g.menu_scroll(content, "equicord-profile-tab-body", 320.0)
         });

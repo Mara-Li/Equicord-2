@@ -26,6 +26,8 @@ impl Drop for MessageReply {
     }
 }
 
+type SettingsWaiters = HashMap<Option<String>, Vec<(String, u32)>>;
+
 #[derive(Default)]
 pub(super) struct Shared {
     pub message_replies: Mutex<Option<std::sync::mpsc::Sender<MessageReply>>>,
@@ -36,14 +38,15 @@ pub(super) struct Shared {
     #[allow(clippy::type_complexity)]
     pub subscriptions: Mutex<HashMap<(String, String), (u64, Vec<String>)>>,
     pub settings: Mutex<HashMap<String, Value>>,
-    user_settings_waiters: Mutex<Vec<(String, u32)>>,
-    pub audio: Mutex<VecDeque<(String, u32, audio_player::Op)>>,
+    user_settings_waiters: Mutex<SettingsWaiters>,
+    pub audio: Mutex<VecDeque<(String, u32, audio_player::Op, bool)>>,
     pub running: Mutex<HashSet<String>>,
     pub scripted: Mutex<HashSet<String>>,
 }
 
 #[cfg(not(feature = "quickjs"))]
 pub(super) const METHODS: &[&str] = &[
+    "host.attachImage",
     "host.audioNames",
     "host.audioOp",
     "host.audioType",
@@ -121,6 +124,7 @@ const SENSITIVE: &[&str] = &[
     "host.pickFiles",
     "host.saveFile",
     "host.saveBytes",
+    "host.attachImage",
     "host.readUpload",
     "host.takeUploadChunk",
     "host.localSocketOp",
@@ -458,7 +462,7 @@ pub(super) fn pick_file(owner: &str, id: u32) {
     });
 }
 
-pub(super) fn pick_files(owner: &str, id: u32, accept: &str, multiple: bool, audio: bool) {
+pub(super) fn pick_files(owner: &str, id: u32, accept: &str, multiple: bool, audio: bool, drop_id: u32) {
     let plugin = owner.to_owned();
     let extensions: Vec<String> = accept
         .split(',')
@@ -467,7 +471,20 @@ pub(super) fn pick_files(owner: &str, id: u32, accept: &str, multiple: bool, aud
         .map(str::to_ascii_lowercase)
         .collect();
     std::thread::spawn(move || {
-        let paths = crate::components::settings::tabs::backup_restore::pick_paths(&extensions, multiple);
+        let paths = if drop_id == 0 {
+            crate::components::settings::tabs::backup_restore::pick_paths(&extensions, multiple)
+        } else {
+            crate::components::plugin_modal::take_voice_drop(&plugin, drop_id)
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| extensions.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
+                })
+                .into_iter()
+                .collect()
+        };
         let mut remaining = 32 << 20;
         let payload = if paths.is_empty() {
             json!({ "file": true, "cancelled": true })
@@ -569,6 +586,27 @@ pub(super) fn save_file(owner: &str, id: u32, default_name: String, content: Str
                 Ok(()) => json!({ "file": true, "saved": true }),
                 Err(err) => json!({ "file": true, "error": err.to_string() }),
             },
+        };
+        super::send(Task::Settled {
+            plugin,
+            id,
+            json: payload.to_string(),
+        });
+    });
+}
+
+pub(super) const ATTACHMENT_LIMIT: usize = 25 << 20;
+
+pub(super) fn attach_image(owner: &str, id: u32, channel: &str, bytes: Option<Vec<u8>>, name: String) {
+    let plugin = owner.to_owned();
+    let channel = channel.parse().unwrap_or_default();
+    std::thread::spawn(move || {
+        let result = bytes
+            .ok_or_else(|| "Image exceeds 25 MiB".to_string())
+            .and_then(|bytes| crate::plugin_api::composer::attach_image(channel, &bytes, &name));
+        let payload = match result {
+            Ok(()) => json!({"file":true,"saved":true}),
+            Err(error) => json!({"file":true,"error":error}),
         };
         super::send(Task::Settled {
             plugin,
@@ -1094,13 +1132,18 @@ pub(super) fn style_op(shared: &Shared, owner: &str, op: &str, payload: &str) ->
     .to_string()
 }
 
-pub(super) fn finish_user_settings(shared: &Shared, result: Result<String, String>) {
-    let json = match crate::plugin_api::user_settings::fill_proto(result) {
+pub(super) fn finish_user_settings(shared: &Shared, account: Option<String>, result: Result<String, String>) {
+    let json = match crate::plugin_api::user_settings::fill_proto(account.as_deref(), result) {
         Ok(loaded) => json!({ "value": loaded }),
         Err(error) => json!({ "error": error }),
     }
     .to_string();
-    let waiters = std::mem::take(&mut *shared.user_settings_waiters.lock().unwrap_or_else(|e| e.into_inner()));
+    let waiters = shared
+        .user_settings_waiters
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&account)
+        .unwrap_or_default();
     for (plugin, id) in waiters {
         super::send(Task::Settled {
             plugin,
@@ -1126,35 +1169,40 @@ pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: 
                 payload["name"].as_str().unwrap_or_default()
             )
         }),
-        "updateSetting" => crate::plugin_api::user_settings::update_setting(
+        "updateGroup" => crate::plugin_api::user_settings::update_group(
             payload["group"].as_str().unwrap_or_default(),
-            payload["name"].as_str().unwrap_or_default(),
-            &payload["value"],
+            &payload["fields"],
         ),
         "loadProto" => {
             let Some(id) = payload.as_u64().and_then(|n| u32::try_from(n).ok()) else {
                 return Value::Null.to_string();
             };
-            let mut waiters = shared.user_settings_waiters.lock().unwrap_or_else(|e| e.into_inner());
-            waiters.push((owner.to_owned(), id));
-            if waiters.len() > 1 {
-                return Value::Null.to_string();
+            let account = crate::api::state::current_user_id();
+            {
+                let mut requests = shared.user_settings_waiters.lock().unwrap_or_else(|e| e.into_inner());
+                let waiters = requests.entry(account.clone()).or_default();
+                waiters.push((owner.to_owned(), id));
+                if waiters.len() > 1 {
+                    return Value::Null.to_string();
+                }
             }
-            drop(waiters);
-            rest::send(r#"{"method":"GET","path":"/users/@me/settings-proto/1"}"#, |result| {
-                let proto = result.and_then(|response| {
-                    if !(200..300).contains(&response.status) {
-                        return Err(format!("request failed with status {}", response.status));
-                    }
-                    let body: Value = serde_json::from_str(&response.text).unwrap_or_default();
-                    body["settings"]
-                        .as_str()
-                        .filter(|proto| !proto.is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(|| "User settings are not loaded yet".to_owned())
-                });
-                super::send(Task::UserSettingsLoaded(proto));
-            });
+            rest::send(
+                r#"{"method":"GET","path":"/users/@me/settings-proto/1"}"#,
+                move |result| {
+                    let proto = result.and_then(|response| {
+                        if !(200..300).contains(&response.status) {
+                            return Err(format!("request failed with status {}", response.status));
+                        }
+                        let body: Value = serde_json::from_str(&response.text).unwrap_or_default();
+                        body["settings"]
+                            .as_str()
+                            .filter(|proto| !proto.is_empty())
+                            .map(str::to_owned)
+                            .ok_or_else(|| "User settings are not loaded yet".to_owned())
+                    });
+                    super::send(Task::UserSettingsLoaded(account, proto));
+                },
+            );
             Value::Null
         }
         "applyPatch" => {
@@ -1167,15 +1215,18 @@ pub(super) fn user_settings_op(shared: &Shared, owner: &str, op: &str, payload: 
 }
 
 pub(super) fn audio_op(shared: &Shared, owner: &str, op: &str, id: u32, value: &str) {
+    let mut explicit_speed = false;
     let op = if op == "preview" {
         (!value.is_empty() && value.len() <= (32usize << 20).div_ceil(3) * 4)
             .then(|| audio_player::Op::Preview(value.to_owned()))
     } else {
-        audio_player::Op::read(op, &serde_json::from_str(value).unwrap_or_default())
+        let data: Value = serde_json::from_str(value).unwrap_or_default();
+        explicit_speed = data["explicitSpeed"] == true;
+        audio_player::Op::read(op, &data)
     };
     let mut queue = shared.audio.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(op) = op.filter(|_| queue.len() < MOST_AUDIO_OPS) {
-        queue.push_back((owner.to_owned(), id, op));
+        queue.push_back((owner.to_owned(), id, op, explicit_speed));
     }
 }
 
@@ -1347,6 +1398,12 @@ pub(super) fn natives() -> Vec<&'static str> {
 }
 
 pub(super) fn call_native(owner: &str, name: &str, args: &str) -> String {
+    if matches!(name, "voiceMessageReply" | "voiceRecording") && owner != "VoiceMessages" {
+        return json!({"error": "Only VoiceMessages can access the recorder or current reply"}).to_string();
+    }
+    if name == "restoreVoicePlayback" && owner != "VoiceMessagesInBackground" {
+        return json!({"error": "Only VoiceMessagesInBackground can resume a voice message"}).to_string();
+    }
     if name == "messageLoggerFiles" && owner != "MessageLogger" {
         return json!({"error": "Only MessageLogger can manage its archive"}).to_string();
     }
@@ -1528,7 +1585,7 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
             Value::Null
         }
         "host.pickFiles" => {
-            pick_files(owner, u32_arg(0), str_arg(1), bool_arg(2), bool_arg(3));
+            pick_files(owner, u32_arg(0), str_arg(1), bool_arg(2), bool_arg(3), u32_arg(4));
             Value::Null
         }
         "host.readUpload" => {
@@ -1538,6 +1595,14 @@ pub(super) fn call_json(shared: &Shared, owner: &str, method: &str, args: &[Valu
         "host.takeUploadChunk" => Value::String(b64_encode(&take_upload_chunk(owner, u32_arg(0)))),
         "host.saveFile" => {
             save_file(owner, u32_arg(0), str_arg(1).to_owned(), str_arg(2).to_owned());
+            Value::Null
+        }
+        "host.attachImage" => {
+            let encoded = str_arg(2);
+            let bytes = (encoded.len() <= ATTACHMENT_LIMIT.div_ceil(3) * 4)
+                .then(|| b64_decode(encoded))
+                .filter(|bytes| bytes.len() <= ATTACHMENT_LIMIT);
+            attach_image(owner, u32_arg(0), str_arg(1), bytes, str_arg(3).to_owned());
             Value::Null
         }
         "host.saveBytes" => {

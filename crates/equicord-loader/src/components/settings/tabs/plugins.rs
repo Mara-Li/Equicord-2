@@ -1403,6 +1403,12 @@ pub(crate) fn render_message_accessory_node(
     )
 }
 
+fn row_hover_id(slot: &str, owner: &str, id: &str, target: Option<&str>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (slot, owner, id, target).hash(&mut hasher);
+    hasher.finish().max(1)
+}
+
 fn box_action(next: NextPlace, slot: &str, owner: &str, id: &str, node: &Value) -> Option<String> {
     let action = node["action"].as_str().filter(|s| !s.is_empty())?;
     if slot == "profile_tab" {
@@ -1435,6 +1441,7 @@ fn square_image<'a>(slot: &str, node: &'a Value) -> Option<(&'a str, f32, f32)> 
 pub(crate) struct NodeContext {
     pub depth: usize,
     pub light: bool,
+    pub hover_color: Option<[f32; 4]>,
 }
 
 impl NodeContext {
@@ -1450,10 +1457,14 @@ impl NodeContext {
         Self {
             depth: self.depth + 1,
             light,
+            hover_color: None,
         }
     }
 
     fn foreground(self, color: Option<&str>) -> Option<[f32; 4]> {
+        if self.hover_color.is_some() {
+            return self.hover_color;
+        }
         if !self.light {
             return None;
         }
@@ -1489,7 +1500,7 @@ fn extension_tooltip(g: &Gpui, next: NextPlace, node: &Value, content: Div) -> D
         return content;
     };
     let Some(place) = next() else { return content };
-    g.child(content, g.cover_button_owned(place, "", tooltip, 0, |_| {}))
+    g.with_tooltip(content, place, tooltip)
 }
 
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
@@ -1654,15 +1665,28 @@ fn render_extension_tree(
             if kind == "row" && node["wrap"] == true {
                 container = g.style(container, |style| style.put(style.layout.flex_wrap, 1u8));
             }
-            let child_context = context.child(background);
+            let mut child_context = context.child(background);
+            if kind == "row"
+                && let Some(raw) = node["hoverColor"].as_str()
+                && let Some(action) = node["action"].as_str()
+            {
+                static HOVERED_ROW: AtomicU64 = AtomicU64::new(0);
+                let key = row_hover_id(slot, owner, id, Some(action));
+                container = g.attach_hover_id(container, key, &HOVERED_ROW, |_, _, app| Gpui::notify_current_view(app));
+                if HOVERED_ROW.load(Ordering::Acquire) == key {
+                    child_context.hover_color = Some(crate::components::plugin_modal::node_text_color(
+                        g,
+                        Some(raw),
+                        extension_text_color(Some(raw)),
+                    ));
+                }
+            }
             let overlap = node["avatarOverlap"].as_f64().unwrap_or(0.).clamp(0., 10.) as f32;
             let children = node["children"].as_array().map(Vec::as_slice).unwrap_or_default();
             static HOVERED_AVATAR: AtomicU64 = AtomicU64::new(0);
             let mut animation = None;
             if node["animateAvatarOnHover"] == true && node["children"][0]["type"] == "avatar" {
-                let mut hasher = DefaultHasher::new();
-                (slot, owner, id, node["children"][0]["userId"].as_str()).hash(&mut hasher);
-                let key = hasher.finish().max(1);
+                let key = row_hover_id(slot, owner, id, node["children"][0]["userId"].as_str());
                 container = g.attach_hover_id(container, key, &HOVERED_AVATAR, |_, _, app| {
                     Gpui::notify_current_view(app)
                 });
@@ -1796,7 +1820,9 @@ fn render_extension_tree(
                     Some(color) => (color, context.foreground(None).unwrap_or(color), None),
                     None => Gpui::slot_icon_colors(node),
                 };
-                let color = crate::components::plugin_modal::node_text_color(g, node["color"].as_str(), color);
+                let color = context.hover_color.unwrap_or_else(|| {
+                    crate::components::plugin_modal::node_text_color(g, node["color"].as_str(), color)
+                });
                 let icon = g.hover_icon(icon_path, size, color, hover);
                 let icon = if let Some(tooltip) = node["tooltip"].as_str().filter(|text| !text.is_empty())
                     && let Some(place) = next()
@@ -2223,7 +2249,19 @@ fn render_component(
                 return (node["multiline"] == true)
                     .then(|| g.text_area(holder, token, value, placeholder, component_input))
                     .flatten()
-                    .or_else(|| g.text_input(holder, token, value, placeholder, component_input))
+                    .or_else(|| {
+                        let label =
+                            interned_placeholder(node["label"].as_str().unwrap_or_default()).unwrap_or_default();
+                        g.labeled_text_input(holder, token, value, placeholder, label, component_input)
+                    })
+                    .inspect(|_| {
+                        if key == "$tab"
+                            && node["autoFocus"] == true
+                            && super::super::take_tab_focus(plugin, Gpui::active_render_view_id())
+                        {
+                            g.focus_text_input(token);
+                        }
+                    })
                     .unwrap_or_else(|| g.text(value, 13.0, 0.0, MUTED));
             }
             let revealed = *REVEALED_INPUT.lock().unwrap_or_else(|err| err.into_inner()) == Some(token);
@@ -3130,7 +3168,10 @@ mod tests {
         use crate::components::plugin_modal::box_background;
         use serde_json::json;
 
-        let light = NodeContext { depth: 0, light: true };
+        let light = NodeContext {
+            light: true,
+            ..Default::default()
+        };
         let row = light.child(box_background(&json!({"active":true})));
         let primary = Some([0.0, 0.0, 0.05, 1.0]);
         let muted = Some([0.0, 0.0, 0.05, 0.7]);
@@ -3151,6 +3192,27 @@ mod tests {
         let badge = card.child(box_background(&json!({"background":"#ffff00"})));
         assert_eq!(badge.foreground(None), primary);
         assert_eq!(NodeContext::default().foreground(None), None);
+    }
+
+    #[test]
+    fn row_hover_tracks_the_message_and_link() {
+        let key = |id, action| super::row_hover_id("message_accessory", "BetterForwards", id, Some(action));
+        let server = key("12", "server:14");
+        assert_ne!(server, key("13", "server:14"));
+        assert_ne!(server, key("12", "14:21:55"));
+        assert_eq!(server, key("12", "server:14"));
+    }
+
+    #[test]
+    fn row_hover_colors_stop_at_nested_rows() {
+        let color = [0.4, 0.6, 0.8, 1.0];
+        let context = super::NodeContext {
+            hover_color: Some(color),
+            ..Default::default()
+        };
+        assert_eq!(context.foreground(Some("theme:text-muted")), Some(color));
+        assert_eq!(context.foreground(None), Some(color));
+        assert_eq!(context.child(None).foreground(Some("theme:text-muted")), None);
     }
 
     #[test]

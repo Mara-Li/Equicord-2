@@ -186,6 +186,9 @@ fn locate(image: &Image) -> Result<Targets, String> {
         ));
     };
     let always_expand_profiles::Targets { popout, user, .. } = always_expand_profiles::targets(image)?;
+    if user != 0x118 {
+        return Err("AccountPanelServerProfile: unknown profile request layout".into());
+    }
     Ok(Targets {
         handler: x86_entry(image, handler, 4)?,
         toggle: locate_toggle(image, handler, end)?,
@@ -194,10 +197,17 @@ fn locate(image: &Image) -> Result<Targets, String> {
     })
 }
 
-fn open_server_profile(app: *mut c_void, window: *mut c_void, guild: u64, bounds: [f32; 4]) -> bool {
-    let (Some(targets), Some(user)) = (TARGETS.get(), Gpui::current_user(app)) else {
+pub(crate) fn open_server_profile(
+    app: *mut c_void,
+    window: *mut c_void,
+    guild: u64,
+    user: u64,
+    bounds: [f32; 4],
+) -> bool {
+    let Some(targets) = TARGETS.get() else { return false };
+    if !extensions::is_snowflake(user) || !extensions::is_snowflake(guild) || app.is_null() || window.is_null() {
         return false;
-    };
+    }
     let mut request = [0u64; 0x120 / 8];
     request[0] = 1;
     request[1] = guild;
@@ -209,8 +219,12 @@ fn open_server_profile(app: *mut c_void, window: *mut c_void, guild: u64, bounds
     // SAFETY: Phoenix's own opener for a user's profile popout, it takes the request by value behind a pointer.
     let popout: extern "C-unwind" fn(*mut c_void, *mut u64, *mut c_void, *mut c_void) =
         unsafe { std::mem::transmute(targets.popout) };
-    open_channel::update_workspace(app, |workspace, cx| popout(workspace, request.as_mut_ptr(), window, cx));
-    true
+    let mut opened = false;
+    open_channel::update_workspace(app, |workspace, cx| {
+        popout(workspace, request.as_mut_ptr(), window, cx);
+        opened = true;
+    });
+    opened
 }
 
 extern "C-unwind" fn handler_detour(
@@ -228,7 +242,8 @@ extern "C-unwind" fn handler_detour(
         && settings_model::get_or("plugins.AccountPanelServerProfile.enabled", false)
         && settings_model::get_or("plugins.AccountPanelServerProfile.prioritizeServerProfile", false)
         && let Some(guild) = state::channel_guild_id(extensions::live_context().channel_id)
-        && open_server_profile(app as *mut c_void, window, guild, bounds)
+        && let Some(user) = Gpui::current_user(app as *mut c_void)
+        && open_server_profile(app as *mut c_void, window, guild, user, bounds)
     {
         return;
     }
@@ -243,7 +258,9 @@ fn open_alternate(app: *mut c_void, guild: Option<u64>, trigger: [f32; 4]) {
         return crate::log("AccountPanelServerProfile: Phoenix has no main window yet");
     }
     if let Some(guild) = guild {
-        open_server_profile(app, window, guild, trigger);
+        if let Some(user) = Gpui::current_user(app) {
+            open_server_profile(app, window, guild, user, trigger);
+        }
         return;
     }
     if settings_model::get_or("plugins.AlwaysExpandProfiles.enabled", false)

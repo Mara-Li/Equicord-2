@@ -1,4 +1,5 @@
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { viewport } from "@api/Overlay";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, SelectedChannelStore, UserStore } from "@api/Stores";
@@ -55,14 +56,18 @@ function showAsset(title: string, url?: string) {
         return;
     }
     const banner = title.endsWith("Banner");
+    const ratio = title === "Server Banner" ? 9 / 16 : banner ? 2 / 5 : 1;
+    const view = viewport();
+    const limit = banner ? 1024 : 512;
+    const width = view ? Math.max(100, Math.floor(Math.min(limit, view.width - 96, (view.height - 160) / ratio))) : limit;
     openModal({
         size: "xl",
         body: {
             type: "image",
             src: url,
             animated: url.includes("&animated=true"),
-            width: banner ? 720 : 512,
-            height: banner ? 288 : 512,
+            width,
+            height: Math.round(width * ratio),
             radius: 0,
         },
         footer: [{ label: "Open in Browser", variant: "secondary", action: "open" }],

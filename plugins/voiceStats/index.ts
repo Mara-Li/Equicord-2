@@ -48,7 +48,7 @@ function startTracking(channelId: string): void {
         if (typeof st?.user_id === "string") occupants.add(st.user_id);
     }
     for (const uid of occupants) {
-        if (uid !== selfId) sessionStarts.set(uid, now);
+        if (uid !== selfId && !sessionStarts.has(uid)) sessionStarts.set(uid, now);
     }
     if (saveTimer === null) {
         saveTimer = setInterval(() => {
@@ -88,6 +88,26 @@ function updateOccupant(userId: string, newChannel: string | null): void {
     }
 }
 
+interface VoiceGuild {
+    voice_states?: { user_id?: string; channel_id?: string | null }[];
+}
+
+function recordGuild(g: VoiceGuild): void {
+    if (!Array.isArray(g?.voice_states)) return;
+    for (const vs of g.voice_states) {
+        if (typeof vs?.user_id === "string") {
+            updateOccupant(vs.user_id, typeof vs.channel_id === "string" ? vs.channel_id : null);
+        }
+    }
+}
+
+function restartTracking(guilds: VoiceGuild[] | undefined): void {
+    stopTracking();
+    if (Array.isArray(guilds)) guilds.forEach(recordGuild);
+    const channelId = selfId && userChannel.get(selfId);
+    if (channelId) startTracking(channelId);
+}
+
 definePlugin({
     name: "VoiceStats",
     description: "Shows how long you've spent in voice with each user in their profile",
@@ -117,15 +137,7 @@ definePlugin({
         loadTotals();
         const me = UserStore.getCurrentUser();
         if (typeof me?.id === "string") selfId = me.id;
-        for (const g of GuildStore.getGuilds()) {
-            if (Array.isArray(g?.voice_states)) {
-                for (const vs of g.voice_states) {
-                    if (typeof vs?.user_id === "string") {
-                        updateOccupant(vs.user_id, typeof vs.channel_id === "string" ? vs.channel_id : null);
-                    }
-                }
-            }
-        }
+        for (const g of GuildStore.getGuilds()) recordGuild(g);
         for (const ch of ChannelStore.getChannels()) {
             if (typeof ch?.id === "string" && (ch.type === 2 || ch.type === 13)) {
                 for (const vs of VoiceStateStore.getVoiceStatesForChannel(ch.id)) {
@@ -148,28 +160,21 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { user?: { id?: string }; guilds?: { voice_states?: { user_id?: string; channel_id?: string | null }[] }[] }) {
+        READY(data: { user?: { id?: string }; guilds?: VoiceGuild[] }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (Array.isArray(g?.voice_states)) {
-                        for (const vs of g.voice_states) {
-                            if (typeof vs?.user_id === "string") {
-                                updateOccupant(vs.user_id, typeof vs.channel_id === "string" ? vs.channel_id : null);
-                            }
-                        }
-                    }
-                }
-            }
+            channelOccupants.clear();
+            userChannel.clear();
+            restartTracking(data?.guilds);
         },
-        GUILD_CREATE(g: { voice_states?: { user_id?: string; channel_id?: string | null }[] }) {
-            if (Array.isArray(g?.voice_states)) {
-                for (const vs of g.voice_states) {
-                    if (typeof vs?.user_id === "string") {
-                        updateOccupant(vs.user_id, typeof vs.channel_id === "string" ? vs.channel_id : null);
-                    }
-                }
-            }
+        READY_SUPPLEMENTAL(data: { guilds?: VoiceGuild[] }) {
+            restartTracking(data?.guilds);
+        },
+        GUILD_CREATE(guild: VoiceGuild) {
+            recordGuild(guild);
+            const channelId = selfId && userChannel.get(selfId);
+            if (!channelId) return;
+            if (trackedChannelId !== channelId) stopTracking();
+            startTracking(channelId);
         },
         VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null }) {
             const uid = vs?.user_id;

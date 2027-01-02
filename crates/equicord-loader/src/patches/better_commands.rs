@@ -97,6 +97,9 @@ pub fn install(image: &Image, kind: i64) {
 
 #[test]
 fn better_commands_skips_optional_arguments_only_when_autofill_is_off() {
+    let _lock = settings_model::tests::LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     settings_model::remove(AUTOFILL);
     settings_model::set(ENABLED, true);
     assert_ne!(comparison(), 0);

@@ -1,4 +1,5 @@
 import { connectWs, sendUdp } from "@api/LocalSocket";
+import { mutedUntil } from "@api/Notifications";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, PresenceStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
@@ -126,14 +127,13 @@ const ringing = new Set<string>();
 const guildSettings = new Map<string, DiscordNotificationSettings>();
 
 interface DiscordNotificationSettings {
-    guild_id?: string | null;
-    muted?: boolean;
+    mutedUntil: number;
     message_notifications?: number;
     suppress_everyone?: boolean;
     suppress_roles?: boolean;
     channel_overrides?: {
         channel_id: string;
-        muted?: boolean;
+        mutedUntil: number;
         message_notifications?: number;
     }[];
 }
@@ -248,8 +248,18 @@ function observeCall(call: { channel_id: string; ringing?: string[]; }) {
     forward(`${safeText(caller || "Someone")} is calling you...`, "Incoming call");
 }
 
-function recordSettings(entry: DiscordNotificationSettings) {
-    guildSettings.set(entry.guild_id ?? "", entry);
+function recordSettings(entry: Record<string, any>) {
+    const id = entry.guild_id ?? "";
+    const previous = guildSettings.get(id);
+    guildSettings.set(id, {
+        ...previous,
+        ...entry,
+        mutedUntil: mutedUntil(entry, previous?.mutedUntil),
+        channel_overrides: entry.channel_overrides
+            ? Object.entries<Record<string, any>>(entry.channel_overrides)
+                .map(([key, override]) => ({ ...override, channel_id: override.channel_id ?? key, mutedUntil: mutedUntil(override) }))
+            : previous?.channel_overrides,
+    });
 }
 
 function onMessage(msg: Record<string, any>) {
@@ -266,7 +276,7 @@ function onMessage(msg: Record<string, any>) {
     const config = guildSettings.get(guildId ?? "");
     const channelConfig = config?.channel_overrides?.find(o => o.channel_id === msg.channel_id);
     const parentConfig = config?.channel_overrides?.find(o => o.channel_id === channel?.parent_id);
-    if (config?.muted || channelConfig?.muted || parentConfig?.muted) return;
+    if ([config, channelConfig, parentConfig].some(entry => entry && entry.mutedUntil > Date.now())) return;
     const roleIds: string[] = Array.isArray(msg.mention_roles) ? msg.mention_roles : [];
     const guild = guildId ? GuildStore.getGuild(guildId) : undefined;
     const ownRoles: string[] = guild?.members?.find((member: { user?: { id: string } }) => member.user?.id === me)?.roles ?? [];
@@ -330,7 +340,10 @@ definePlugin({
     authors: [Devs.Nyako],
     isVencord: true,
     settings,
-    start() { active = true; },
+    start() {
+        active = true;
+        GuildStore.getGuildSettings().forEach(recordSettings);
+    },
     stop() {
         active = false;
         ringing.clear();
@@ -341,7 +354,8 @@ definePlugin({
         READY(data) {
             ringing.clear();
             guildSettings.clear();
-            const entries = data.user_guild_settings?.entries ?? data.user_guild_settings;
+            const settings = data.user_guild_settings;
+            const entries = Array.isArray(settings) ? settings : settings?.entries;
             if (Array.isArray(entries)) entries.forEach(recordSettings);
         },
         USER_GUILD_SETTINGS_UPDATE: recordSettings,

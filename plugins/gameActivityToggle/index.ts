@@ -1,5 +1,6 @@
 import { RestAPI } from "@api/RestAPI";
-import { definePluginSettings, Settings } from "@api/Settings";
+import { plugins } from "@api/PluginManager";
+import { definePluginSettings, SettingsStore } from "@api/Settings";
 import { addUserAreaButton, openUserAreaButtonMenu, updateUserAreaButton } from "@api/UserArea";
 import { UserStore } from "@api/Stores";
 import { getUserSettingLazy, getUserSettingsProto, onUserSettingsChange } from "@api/UserSettings";
@@ -30,7 +31,7 @@ const settings = definePluginSettings({
             { label: "Equicord Toolbox", value: "TOOLBOX" },
         ],
         onChange: registerButton,
-        hidden: () => !Settings.plugins.EquicordToolbox?.enabled,
+        hidden: () => !toolboxEnabled(),
     },
 });
 
@@ -207,11 +208,17 @@ async function openActivityMenu(): Promise<void> {
     openUserAreaButtonMenu(BUTTON_ID, items);
 }
 
+const TOOLBOX_KEY = "plugins.EquicordToolbox.enabled";
+
+function toolboxEnabled() {
+    return plugins.EquicordToolbox?.started === true;
+}
+
 function registerButton() {
     spotifyRequest++;
     removeSlot?.();
     removeSlot = undefined;
-    if (!started || settings.store.location === "TOOLBOX") return;
+    if (!started || (settings.store.location === "TOOLBOX" && toolboxEnabled())) return;
     removeSlot = addUserAreaButton(BUTTON_ID, {
         ...buttonState(),
         onClick: () => void toggleActivity(),
@@ -250,6 +257,7 @@ definePlugin({
     start() {
         started = true;
         registerButton();
+        SettingsStore.addChangeListener(TOOLBOX_KEY, registerButton);
         removeSettingsListener = onUserSettingsChange(() => {
             refreshButton();
             resumeActivities();
@@ -270,6 +278,7 @@ definePlugin({
 
     stop() {
         started = false;
+        SettingsStore.removeChangeListener(TOOLBOX_KEY, registerButton);
         clearInterval(resumeInterval);
         resumeInterval = undefined;
         removeSlot?.();

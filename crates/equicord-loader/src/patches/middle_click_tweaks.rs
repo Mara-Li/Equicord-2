@@ -1126,6 +1126,9 @@ mod tests {
 
     #[test]
     fn middle_click_scopes_url_opens_to_dispatch_and_times_paste_from_release() {
+        let _lock = settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let keys = [
             "plugins.MiddleClickTweaks.enabled",
             "plugins.MiddleClickTweaks.openScope",

@@ -185,10 +185,7 @@ pub(super) fn draw<T>(window: usize, focus_available: bool, cache_refs: bool, dr
     let wiggles = crate::api::settings_model::get_or("plugins.WigglyText.enabled", false);
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     let wiggles = false;
-    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
     let counter = focus_available && crate::patches::character_counter::enabled();
-    #[cfg(not(all(target_arch = "x86_64", any(windows, target_os = "linux"))))]
-    let counter = false;
     if window == 0 || (!surface_classes::active() && !wiggles && !counter) {
         return draw();
     }
@@ -394,7 +391,6 @@ pub(super) fn enter_target(
     CURRENT.with_borrow_mut(|current| {
         let frame = current.as_mut()?;
         let targets = frame.targets.as_mut()?;
-        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
         let mount = mount.or_else(|| {
             (name == "composer-field" && crate::patches::character_counter::enabled())
                 .then_some((u64::MAX - 1, "composerField"))
@@ -859,7 +855,6 @@ pub(super) fn composer_focus_root() -> MountedSurface {
     (u64::MAX, "chatButtons")
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 fn editor_focused(focus: Option<&FocusTarget>) -> bool {
     focus.and_then(|focus| focus.element.as_ref()).is_some_and(|target| {
         std::iter::once(target)
@@ -868,7 +863,6 @@ fn editor_focused(focus: Option<&FocusTarget>) -> bool {
     })
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) fn composer_focused() -> bool {
     CURRENT.with_borrow(|frame| {
         let Some(frame) = frame.as_ref().filter(|frame| frame.focus.is_some()) else {
@@ -1035,7 +1029,6 @@ fn focused_ids(focus: Option<&FocusTarget>) -> impl Iterator<Item = ElementId> +
 }
 
 #[test]
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 fn character_counter_selection_follows_editor_focus() {
     let field = PointerTarget {
         id: ElementId::Surface(13),
@@ -1064,7 +1057,6 @@ fn character_counter_selection_follows_editor_focus() {
 }
 
 #[test]
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 fn character_counter_tracks_focus_without_other_mounted_surfaces() {
     let window = 91;
     let frame = Frame {
@@ -1283,7 +1275,6 @@ fn publish(window: usize, frame: Frame) -> bool {
         let focus_changed = super::surface_css::needs_focus()
             && (!super::surface_css::focus_requires_attributes() || previous_style_scope || current.focus_style_scope)
             && focused_ids(previous.as_ref()).ne(focused_ids(current.focused.as_ref()));
-        #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
         let focus_changed = focus_changed
             || crate::patches::character_counter::enabled()
                 && editor_focused(previous.as_ref()) != editor_focused(current.focused.as_ref());

@@ -94,7 +94,6 @@ let selfId: string | null = null;
 let selfStatus = "online";
 const channelMeta = new Map<string, ChannelMeta>();
 const userNames = new Map<string, string>();
-const dmChannels = new Set<string>();
 
 function recordChannel(ch: Record<string, any>): void {
     if (!ch || typeof ch.id !== "string") return;
@@ -103,9 +102,6 @@ function recordChannel(ch: Record<string, any>): void {
         parentId: typeof ch.parent_id === "string" ? ch.parent_id : undefined,
         type: typeof ch.type === "number" ? ch.type : undefined,
     });
-    if (ch.type === 1 || ch.type === 3) {
-        dmChannels.add(ch.id);
-    }
     if (Array.isArray(ch.recipients)) {
         for (const r of ch.recipients) {
             if (typeof r?.id === "string") {
@@ -193,7 +189,6 @@ definePlugin({
         selfStatus = "online";
         channelMeta.clear();
         userNames.clear();
-        dmChannels.clear();
         hydrateFromStores();
     },
 
@@ -202,7 +197,6 @@ definePlugin({
         selfStatus = "online";
         channelMeta.clear();
         userNames.clear();
-        dmChannels.clear();
     },
 
     gatewaySend: {
@@ -295,7 +289,7 @@ definePlugin({
             const users = parseIds(settings.store.users);
 
             const chType = chCached?.type ?? chStore?.type;
-            const isDM = !guildId || dmChannels.has(channelId) || chType === 1 || chType === 3;
+            const isDM = chType === 1;
 
             let shouldNotify = false;
             if (((guildId && guilds.has(guildId)) || chans.has(channelId)) && mentioned) {

@@ -256,6 +256,8 @@ fn on_attach() {
         status.push(patches::unlimited_accounts::install(host));
         status.push(patches::bypass_pin_prompt::install(host));
         status.push(patches::limitless_screenshare::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::fake_nitro_emoji::install(host));
         #[cfg(any(
             all(target_arch = "x86_64", any(windows, target_os = "linux")),
             all(target_arch = "aarch64", target_os = "macos")
@@ -300,7 +302,10 @@ fn on_attach() {
         status.push(patches::clean_channel_name::install(host));
         status.push(patches::cleaner_channel_groups::install(host));
         status.push(patches::client_side_block::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(
+            all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
         status.push(patches::channel_badges::install(host));
         #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
         status.push(patches::channel_tabs::install(host));
@@ -351,7 +356,6 @@ fn on_attach() {
         status.push(patches::font_loader::install(host));
         status.extend(patches::native_audio::install(host));
         status.push(patches::message_alerts::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::voice_messages_in_background::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::whos_watching::install(host));

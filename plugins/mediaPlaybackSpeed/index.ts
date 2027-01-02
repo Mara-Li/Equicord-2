@@ -4,13 +4,12 @@ import { definePluginSettings } from "@api/Settings";
 import { MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { showToast } from "@utils/native";
+import { SPEEDS } from "@utils/playbackSpeeds";
 import definePlugin, { OptionType } from "@utils/types";
 
 function isVideoUrl(url: string): boolean {
     return /\.(?:mp4|webm|mov|mkv)(?:\?|$)/i.test(url);
 }
-
-const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.25, 3.5] as const;
 
 const settings = definePluginSettings({
     defaultVoiceMessageSpeed: {
@@ -65,7 +64,7 @@ definePlugin({
     settings,
 
     audioProcessor(data) {
-        if (data.type !== AudioType.URL || data.speed !== 1 || current?.player.audio === data.audio) return;
+        if (data.type !== AudioType.URL || data.speed !== 1 || data.explicitSpeed) return;
         if (!attachmentUrl.test(data.audio)) return;
         const target = isVoiceMessageUrl(data.audio)
             ? settings.store.defaultVoiceMessageSpeed

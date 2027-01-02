@@ -688,10 +688,7 @@ pub(crate) fn dm_icons(g: &Gpui, mut line: Div, user: u64) -> Div {
 
 fn spotify_title(activities: &[Value]) -> Option<&str> {
     let activity = activities.first()?;
-    if activity["type"] != 2
-        || (activity["name"] != "Spotify" && activity["id"] != "spotify:1")
-        || activities.iter().any(|other| other["type"] == 4)
-    {
+    if activity["type"] != 2 || !is_spotify_activity(activity) || activities.iter().any(|other| other["type"] == 4) {
         return None;
     }
     activity["details"].as_str().filter(|title| !title.trim().is_empty())
@@ -748,20 +745,26 @@ unsafe fn draw(
     }
 }
 
+fn row_features(popout: bool, get: impl Fn(&str, bool) -> bool) -> Option<(bool, bool)> {
+    let icons = get("plugins.BetterActivities.enabled", false)
+        && get("plugins.BetterActivities.memberList", true)
+        && (!popout || !get("plugins.BetterActivities.hideTooltip", true));
+    let song = get("plugins.ShowSongName.enabled", false);
+    (icons || song).then_some((icons, song))
+}
+
 pub(super) unsafe fn decorate(props: *mut u8, row: usize) {
     let Some(native) = NATIVE.get().and_then(|rows| rows.get(row)).filter(|_| !props.is_null()) else {
         return;
     };
-    let on = |name: &str, default| settings_model::get_or(&format!("plugins.BetterActivities.{name}"), default);
-    let show_icons = on("enabled", false) && on("memberList", true);
-    let show_song = settings_model::get_or("plugins.ShowSongName.enabled", false);
-    if !(show_icons || show_song)
-        || !gpui::is_ready()
-        || ((!show_icons || on("hideTooltip", true))
-            && self::native().is_some_and(|first| first.user_id != native.user_id))
-    {
+    let popout = self::native().is_some_and(|first| first.user_id != native.user_id);
+    let Some((show_icons, show_song)) = row_features(popout, settings_model::get_or) else {
+        return;
+    };
+    if !gpui::is_ready() {
         return;
     }
+    let on = |name: &str, default| settings_model::get_or(&format!("plugins.BetterActivities.{name}"), default);
     // SAFETY: the status option and the user id offsets were read out of the row builders.
     let (status, user) = unsafe {
         (
@@ -1501,10 +1504,36 @@ mod tests {
     }
 
     #[test]
+    fn role_popout_song_titles_are_independent_of_activity_icons() {
+        let features = |popout, icons, hide, song| {
+            row_features(popout, |key, default| match key {
+                "plugins.BetterActivities.enabled" => icons,
+                "plugins.BetterActivities.hideTooltip" => hide,
+                "plugins.ShowSongName.enabled" => song,
+                _ => default,
+            })
+        };
+        assert_eq!(features(true, false, true, true), Some((false, true)));
+        assert_eq!(features(true, true, true, true), Some((false, true)));
+        assert_eq!(features(true, true, false, true), Some((true, true)));
+        assert_eq!(features(true, true, true, false), None);
+        assert_eq!(features(false, true, true, false), Some((true, false)));
+        assert_eq!(features(false, false, false, false), None);
+    }
+
+    #[test]
     fn spotify_titles_leave_custom_status_and_other_activities_alone() {
         let song = json!({"type":2,"name":"Spotify","details":"Track","state":"Artist"});
         assert_eq!(spotify_title(std::slice::from_ref(&song)), Some("Track"));
         assert_eq!(song["state"], "Artist");
+        assert_eq!(
+            spotify_title(&[json!({"type":2,"id":"spotify:2","details":"Track"})]),
+            Some("Track")
+        );
+        assert_eq!(
+            spotify_title(&[json!({"type":0,"name":"Spotify","details":"Game"})]),
+            None
+        );
         assert_eq!(spotify_title(&[song.clone(), json!({"type":4})]), None);
         assert_eq!(spotify_title(&[json!({"type":0}), song]), None);
         assert_eq!(spotify_title(&[json!({"type":2,"name":"Spotify","details":" "})]), None);
@@ -1521,6 +1550,9 @@ mod tests {
             let targets = rows[0];
             let mut pins = Pins::open(&image, "better_activities");
             pins.address("tooltip", tooltip::locate(&image).expect(variable));
+            for row in &rows {
+                assert_eq!(row.status != targets.status, row.user_id != targets.user_id);
+            }
             if let Some(popout) = rows.iter().find(|row| row.status != targets.status) {
                 pins.pin("popout.status_offset", Offset(popout.status));
             }

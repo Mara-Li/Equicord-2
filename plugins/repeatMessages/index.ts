@@ -93,7 +93,7 @@ definePlugin({
                 icon: "icons/Retry.svg",
                 id: "vc-repeat",
                 label: "Repeat",
-                after: "Reply",
+                after: "reply",
                 render: () => ({ label: shift ? "Repeat and Reply" : "Repeat" }),
                 onClick: repeatTarget,
             }),

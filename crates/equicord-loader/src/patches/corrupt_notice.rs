@@ -48,7 +48,10 @@ pub fn locate(image: &Image) -> Result<(usize, u8), String> {
     callers.sort_unstable();
     callers.dedup();
     let [dispatcher] = callers[..] else {
-        return Err(format!("corrupt-notice dispatcher not unique ({} callers)", callers.len()));
+        return Err(format!(
+            "corrupt-notice dispatcher not unique ({} callers)",
+            callers.len()
+        ));
     };
     let (start, end) = image.function_bounds(dispatcher).ok_or("dispatcher has no bounds")?;
     let code = ops::code(image, start, end);
@@ -97,7 +100,11 @@ fn corrupt_kind(image: &Image, code: &[ops::Insn], start: usize, end: usize, cal
         .map(|(kind, _)| kind as u8)
         .collect();
     let [kind] = corrupt[..] else {
-        return Err(format!("corrupt arm not unique ({} of {} arms reach the builder)", corrupt.len(), arms.len()));
+        return Err(format!(
+            "corrupt arm not unique ({} of {} arms reach the builder)",
+            corrupt.len(),
+            arms.len()
+        ));
     };
     Ok(kind)
 }
@@ -161,7 +168,9 @@ mod tests {
         let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
             return;
         };
-        let found = locate(&image).inspect_err(|err| println!("EQUICORD_TEST_PE: {err}")).ok();
+        let found = locate(&image)
+            .inspect_err(|err| println!("EQUICORD_TEST_PE: {err}"))
+            .ok();
         let mut pins = Pins::open(&image, "corrupt_notice");
         pins.pin("dispatcher", found.map(|(target, _)| Address(target - image.base)));
         pins.pin("corrupt_kind", found.map(|(_, kind)| Index(kind as usize)));

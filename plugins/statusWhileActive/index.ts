@@ -38,6 +38,8 @@ function syncVoiceStatus(nowInVoice: boolean): void {
     inVoice = nowInVoice;
 
     if (nowInVoice) {
+        // Gateway events report the status of other devices too.
+        currentStatus = StatusSettings.getSetting() || currentStatus;
         if (currentStatus !== settings.store.statusToSet) {
             savedStatus = currentStatus;
             applyStatus(settings.store.statusToSet);
@@ -77,7 +79,11 @@ definePlugin({
 
     gateway: {
         READY(data: { user?: { id?: string }; sessions?: { status?: string }[]; user_settings?: { status?: string } }) {
-            if (typeof data?.user?.id === "string") selfId = data.user.id;
+            if (typeof data?.user?.id === "string" && data.user.id !== selfId) {
+                selfId = data.user.id;
+                savedStatus = null;
+                inVoice = false;
+            }
             if (Array.isArray(data?.sessions) && typeof data.sessions[0]?.status === "string") {
                 currentStatus = data.sessions[0].status;
             } else if (typeof data?.user_settings?.status === "string") {

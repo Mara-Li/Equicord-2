@@ -168,6 +168,7 @@ fn handlers(event: &str) -> Vec<Handler> {
 pub struct Dispatch {
     event: String,
     data: String,
+    original_user: Option<Value>,
     after: Vec<After>,
     ingest_state: bool,
     pub frame: Option<Vec<u8>>,
@@ -176,7 +177,7 @@ pub struct Dispatch {
 impl Dispatch {
     pub fn finish(self) {
         if self.ingest_state {
-            crate::api::state::ingest(&self.event, &self.data);
+            crate::api::state::ingest_gateway(&self.event, &self.data, self.original_user.as_ref());
         }
         for handler in self.after {
             handler(&self.event, &self.data);
@@ -198,7 +199,7 @@ pub const LOCAL_EVENTS: [&str; 11] = [
     "CALL_UPDATE",
 ];
 pub(crate) const LOCAL_QUEUE: usize = 64;
-const DISPLAY_QUEUE: usize = 256;
+const DISPLAY_QUEUE: usize = 600;
 
 pub(crate) enum PatchMode {
     Display,
@@ -573,6 +574,13 @@ pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
             },
         }
     }
+    let original_user = match event.as_str() {
+        "READY" if changed => serde_json::from_str::<BTreeMap<&str, &RawValue>>(original.get())
+            .ok()
+            .and_then(|fields| serde_json::from_str(fields.get("user")?.get()).ok()),
+        "USER_UPDATE" if changed => serde_json::from_str(original.get()).ok(),
+        _ => None,
+    };
     let frame =
         if dropped || filter_typing && matches!(local("equicord:typing-display", data.clone()), Some(Verdict::Drop)) {
             // Keep the sequence number, Phoenix needs it to resume.
@@ -591,6 +599,7 @@ pub fn inbound(frame: &[u8]) -> Option<Dispatch> {
     Some(Dispatch {
         event,
         data,
+        original_user,
         after,
         ingest_state: ingest_state && !dropped,
         frame,

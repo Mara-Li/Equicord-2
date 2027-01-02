@@ -4,10 +4,11 @@ use std::ffi::c_void;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::locate::{functions_referencing, read_u32, x86_code, x86_entry, x86_has_immediate};
 use crate::api::settings_model;
+use crate::components::plugin_modal;
 use crate::log;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::flow::{self, Holder, Value};
@@ -23,9 +24,11 @@ static STAGE: AtomicUsize = AtomicUsize::new(0);
 static ADD: AtomicUsize = AtomicUsize::new(0);
 static DROP: AtomicUsize = AtomicUsize::new(0);
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+static VOICE_DROPS: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ZIPPING: Cell<bool> = const { Cell::new(false) };
+    static VOICE_MODAL: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 #[repr(C)]
@@ -188,6 +191,17 @@ fn zipped(path: &Path, extensions: &str, into: &Path) -> io::Result<Option<PathB
 extern "C-unwind" fn stage_detour(paths: *const RawPath, count: usize) -> Staged {
     // SAFETY: set before the entry is patched.
     let original: Stage = unsafe { std::mem::transmute(STAGE.load(Ordering::Acquire)) };
+    if count != 0
+        && let Some(id) = VOICE_MODAL.take()
+    {
+        // SAFETY: the drop handler stages its borrowed path slice and still owns the original vector.
+        let path = unsafe { &*paths };
+        // SAFETY: the path bytes stay live until the drop handler returns.
+        if let Ok(path) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(path.bytes, path.len) }) {
+            plugin_modal::drop_voice_file(id, path);
+        }
+        return original(paths, 0);
+    }
     if count == 0 || !ZIPPING.get() || !settings_model::get_or("plugins.AutoZipper.enabled", false) {
         return original(paths, count);
     }
@@ -287,11 +301,18 @@ extern "C-unwind" fn drop_detour(
     window: *mut c_void,
     cx: *mut c_void,
 ) -> usize {
+    let modal = VOICE_DROPS
+        .load(Ordering::Acquire)
+        .then(plugin_modal::voice_modal)
+        .flatten();
+    let previous = VOICE_MODAL.replace(modal);
+    let shift = if modal.is_some() { 0 } else { shift };
     let before = ZIPPING.replace(true);
     // SAFETY: set before the entry is patched.
     let original: Dropped = unsafe { std::mem::transmute(DROP.load(Ordering::Acquire)) };
     let dropped = original(pane, paths, shift, window, cx);
     ZIPPING.set(before);
+    VOICE_MODAL.set(previous);
     dropped
 }
 
@@ -304,6 +325,67 @@ struct Found {
     stage: usize,
     add: usize,
     dropped: usize,
+}
+
+fn empty_drop(image: &Image, dropped: usize, stage: usize) -> Option<usize> {
+    let (_, end) = image.function_bounds(dropped)?;
+    let calls = image.branches_of(dropped, Callees::CALLS);
+    let first = usize::from(!image.arm64);
+    let mut staged = false;
+    let mut targets = BTreeSet::new();
+    flow::walk::<()>(image, dropped, end, |ins, state| {
+        if !matches!(ins.op, Op::Call(_)) {
+            return ControlFlow::Continue(());
+        }
+        let Some(&(_, target)) = calls.iter().find(|(at, _)| *at == ins.at) else {
+            return ControlFlow::Continue(());
+        };
+        if target == stage {
+            let path = |offset| Value::Loaded {
+                from: Holder::Argument(1),
+                offset,
+                size: 8,
+            };
+            staged = state.argument(first) == path(8) && state.argument(first + 1) == path(16);
+        } else if staged
+            && state.argument(0) == Value::Argument(0)
+            && state.argument(1)
+                == (Value::Loaded {
+                    from: Holder::Argument(0),
+                    offset: 8,
+                    size: 8,
+                })
+            && matches!(state.argument(2), Value::Stack(_))
+            && state.argument(4) == Value::Argument(4)
+        {
+            targets.insert(target);
+        }
+        ControlFlow::Continue(())
+    });
+    let submit = targets.pop_first()?;
+    if !targets.is_empty() {
+        return None;
+    }
+    let (_, end) = image.function_bounds(submit)?;
+    flow::walk(image, submit, end, |ins, state| {
+        if let Some(test) = state.test(ins) {
+            return ControlFlow::Break(
+                (test.lhs
+                    == Value::Loaded {
+                        from: Holder::Argument(2),
+                        offset: 16,
+                        size: 8,
+                    }
+                    && test.rhs == Value::Constant(0)
+                    && test.cond == crate::utils::ops::Cond::Equal)
+                    .then_some(submit),
+            );
+        }
+        if matches!(ins.op, Op::Call(_)) {
+            return ControlFlow::Break(None);
+        }
+        ControlFlow::Continue(())
+    })?
 }
 
 fn locate(image: &Image) -> Result<Found, String> {
@@ -411,6 +493,10 @@ pub fn install(image: &Image) -> String {
         Ok(found) => found,
         Err(err) => return format!("AutoZipper: {err}"),
     };
+    VOICE_DROPS.store(
+        empty_drop(image, found.dropped, found.stage).is_some(),
+        Ordering::Release,
+    );
     let _ = std::fs::remove_dir_all(folder());
     // SAFETY: each target starts its located function and each detour forwards every argument it takes.
     match unsafe {
@@ -441,7 +527,31 @@ mod tests {
             pins.address("stage", found.stage);
             pins.address("add", found.add);
             pins.address("drop", found.dropped);
+            let submit =
+                empty_drop(&image, found.dropped, found.stage).unwrap_or_else(|| panic!("{variable}: empty drop"));
+            assert!(empty_drop(&image, found.dropped, found.add).is_none());
+            pins.address("empty_drop", submit);
         }
+    }
+
+    #[test]
+    fn voice_drops_leave_no_files_in_the_composer() {
+        extern "C-unwind" fn stage(_: *const RawPath, count: usize) -> Staged {
+            Staged([0, 0, 0, count])
+        }
+        let file = "sample.ogg";
+        let paths = [RawPath {
+            capacity: file.len(),
+            bytes: file.as_ptr(),
+            len: file.len(),
+            #[cfg(windows)]
+            known_utf8: 1,
+        }; 2];
+        let saved = STAGE.swap(stage as *const () as usize, Ordering::AcqRel);
+        VOICE_MODAL.set(Some(u64::MAX));
+        assert_eq!(stage_detour(paths.as_ptr(), 2).0[3], 0);
+        assert_eq!(stage_detour(paths.as_ptr(), 2).0[3], 2);
+        STAGE.store(saved, Ordering::Release);
     }
 
     #[test]

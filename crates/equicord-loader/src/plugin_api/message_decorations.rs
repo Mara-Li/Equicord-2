@@ -87,6 +87,7 @@ fn reaction_identity(pill: &str) -> Option<(u64, &str, bool)> {
 }
 
 /// The caller owns the live native reaction Div during its layout callback.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) unsafe fn append_reactors(div: *mut Div, window: usize, app: usize, pill: &str) {
     let Some((message, emoji, burst)) = reaction_identity(pill) else {
         return;
@@ -1785,7 +1786,7 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
         outer = g.attach_hover_id(outer, row_msg_id, &HOVERED_ROW_MSG_ID, on_row_hover_change);
     }
     if clicks {
-        outer = g.attach_message_click(outer, [row_msg_id, row_ch_id]);
+        outer = g.attach_row_click(outer, [row_msg_id, row_ch_id], |ids, _, _, _| on_message_click(ids));
     }
 
     for entry in &leading {

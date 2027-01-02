@@ -21,11 +21,13 @@ dev = []
 
 [dependencies]
 memchr = "2"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info"] }
 
 rquickjs = { optional = true, version = "0.15", default-features = false, features = ["std"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
+resvg = { version = "0.51.0", default-features = false }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
 sha2 = "0.11"
 tiny_http = "0.12"

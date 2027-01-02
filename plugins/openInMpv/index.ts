@@ -1,6 +1,6 @@
 import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
-import { MessageStore } from "@api/Stores";
+import { MessageStore, SelectedChannelStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import { showToast, spawnMpv } from "@utils/native";
@@ -71,14 +71,29 @@ function launchInMpv(url: string): void {
 }
 
 function contextMenuPatch(groupId: string): NavContextMenuPatchCallback {
-    return (children, { channelId, messageId, attachmentId }) => {
-        if (!channelId || !messageId || !attachmentId) return;
-        const url = videos(MessageStore.getMessage(channelId, messageId), attachmentId).keys().next().value;
+    return (children, { navId, channelId, messageId, attachmentId, emojiId }) => {
+        if (!channelId && attachmentId) channelId = SelectedChannelStore.getChannelId() ?? undefined;
+        if (!channelId || emojiId) return;
+        if (!messageId && attachmentId) {
+            messageId = MessageStore.getMessages(channelId).find(msg =>
+                msg.attachments?.some((file: { id: string; }) => file.id === attachmentId)
+            )?.id;
+        }
+        if (!messageId) return;
+        const message = MessageStore.getMessage(channelId, messageId);
+        if (!attachmentId) {
+            if (navId !== "image-context" || message?.attachments?.length || message?.embeds?.length !== 1) return;
+            const content = message.content?.trim();
+            if (content && content !== message.embeds[0].url) return;
+        }
+        const url = videos(message, attachmentId).keys().next().value;
         if (!url) return;
         (findGroupChildrenByChildId(groupId, children) ?? children).push({
             id: "open-in-mpv",
             label: "Open in mpv",
-            onClick: () => launchInMpv(url),
+            onClick() {
+                if (videos(MessageStore.getMessage(channelId, messageId), attachmentId).has(url)) launchInMpv(url);
+            },
         });
     };
 }

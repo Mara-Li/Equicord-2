@@ -219,6 +219,9 @@ fn wiggly_text_staggers_each_character_and_uses_css_easing() {
 
 #[test]
 fn wiggly_text_only_replaces_the_matching_row_in_the_same_frame() {
+    let _lock = settings_model::tests::LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let key = "plugins.WigglyText.enabled";
     let previous = settings_model::value(key);
     settings_model::set(key, false);

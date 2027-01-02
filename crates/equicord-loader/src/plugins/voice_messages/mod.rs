@@ -1,3 +1,5 @@
+pub(crate) mod record;
+
 use std::io::{Read, Write};
 use std::process::Command;
 

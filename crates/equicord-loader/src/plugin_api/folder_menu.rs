@@ -215,6 +215,9 @@ mod tests {
 
     #[test]
     fn folder_menu_keeps_signed_ids_and_their_colors() {
+        let _lock = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         user_settings::ingest(
             "READY",
             &json!({"user_settings":{"guild_folders":[{"id":"-1","color":255}]}}),

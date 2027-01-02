@@ -33,7 +33,10 @@ const STANDING_CONFIG: Record<number, StandingMeta> = {
     500: { label: "Suspended", icon: "icons/Warning.svg", color: "muted" },
 };
 
-let standing = STANDING_CONFIG[100];
+const STANDING_UNAVAILABLE: StandingMeta = { label: "Standing unavailable", icon: "icons/Shield.svg", color: "default" };
+
+let standing = STANDING_UNAVAILABLE;
+let standingRequest = 0;
 let soundpackToClassic: Record<string, string> | null = null;
 let removeStyle: (() => void) | undefined;
 let removeGifPicker: (() => void) | undefined;
@@ -110,43 +113,48 @@ function getOwnActivityButtons(userId: string): OwnActivityButton[] {
     return out;
 }
 
-async function fetchStandingMeta(): Promise<StandingMeta> {
-    try {
-        const res = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
-        const stateCode = Number(res.body?.account_standing?.state ?? 100);
-        return STANDING_CONFIG[stateCode] ?? STANDING_CONFIG[100];
-    } catch {
-        return STANDING_CONFIG[100];
-    }
+async function fetchStanding() {
+    const { body } = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
+    const meta = STANDING_CONFIG[Number(body?.account_standing?.state)] ?? STANDING_UNAVAILABLE;
+    const violations: { is_expired?: boolean }[] = Array.isArray(body?.classifications) ? body.classifications : [];
+    return { meta, violations };
+}
+
+async function refreshStanding(): Promise<void> {
+    if (!settings.store.accountStandingButton) return;
+    const request = ++standingRequest;
+    standing = STANDING_UNAVAILABLE;
+    const result = await fetchStanding().catch(() => undefined);
+    if (request === standingRequest && result) standing = result.meta;
 }
 
 async function openAccountStanding(): Promise<void> {
     const me = UserStore.getCurrentUser();
     const displayName = me?.global_name || me?.username || me?.id || "Current Account";
+    const request = standingRequest;
 
     try {
-        const res = await RestAPI.get<Record<string, any>>({ url: "/safety-hub/@me" });
-        const stateCode = Number(res.body?.account_standing?.state ?? 100);
-        const cfg = STANDING_CONFIG[stateCode] ?? { label: `State ${stateCode}`, icon: "icons/Warning.svg", color: "default" as const };
-        standing = cfg;
-        const violations: any[] = Array.isArray(res.body?.classifications) ? res.body.classifications : [];
+        const { meta, violations } = await fetchStanding();
+        if (request !== standingRequest) return;
+        standing = meta;
         const activeViolations = violations.filter(v => !v?.is_expired).length;
 
         showAlert(
             "Account Standing",
             [
                 `Account: ${displayName}`,
-                `Standing: ${cfg.label}`,
+                meta === STANDING_UNAVAILABLE ? meta.label : `Standing: ${meta.label}`,
                 `Active violations: ${activeViolations} (${violations.length} total recorded)`,
             ].join("\n"),
         );
         return;
     } catch {
-        // Fallback to basic account info if Safety Hub endpoint is unavailable
+        if (request !== standingRequest) return;
     }
 
     try {
         const res = await RestAPI.get<Record<string, any>>({ url: "/users/@me" });
+        if (request !== standingRequest) return;
         const user = res.body || me || {};
         showAlert(
             "Account Standing",
@@ -386,7 +394,7 @@ definePlugin({
             removeGifPicker = addSurfacePropsProvider("gifPicker", () => picker);
         }
         soundpackToClassic = null;
-        if (settings.store.accountStandingButton) void fetchStandingMeta().then(cfg => standing = cfg);
+        void refreshStanding();
     },
 
     stop() {
@@ -407,6 +415,9 @@ definePlugin({
     },
 
     gateway: {
+        READY() {
+            void refreshStanding();
+        },
         "equicord:channel-select"({ channelId }: { channelId: string; }) {
             if (typingChannel && channelId !== typingChannel) stopGifTyping();
         },

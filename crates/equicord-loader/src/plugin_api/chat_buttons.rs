@@ -1282,6 +1282,9 @@ extern "C-unwind" fn compose(
     let previous = native::ELEMENTS.replace((0, 0));
     COMPOSER_CHANNEL.store(channel, Ordering::Relaxed);
     let previous_cx = COMPOSER_CX.swap(cx, Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    // SAFETY: the arm64 composer lends its pane in x0 and Context in x4 until compose returns.
+    let _counter = unsafe { crate::patches::character_counter::begin(pane, cx) };
     let args = [pane, channel as usize, a, b, cx, d, e, f];
     // SAFETY: arm64_fields verifies register-only arguments and the output pointer in x8.
     let built = unsafe { arm64::call_sret(COMPOSER_TRAMP.load(Ordering::Acquire), out, args) };
@@ -1446,8 +1449,13 @@ pub fn install(image: &Image) -> String {
     if let Some(fields) = fields {
         let _ = super::composer::FIELDS.set(fields);
     }
-    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-    if let Err(err) = crate::patches::character_counter::install(image, row.render) {
+    #[cfg(any(
+        all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    if (!image.arm64 || super::composer::FIELDS.get().is_some())
+        && let Err(err) = crate::patches::character_counter::install(image, row.render)
+    {
         crate::log(&format!("CharacterCounter: {err}"));
     }
     if let Err(err) = crate::patches::better_upload_button::install_menu(image, row.render) {
@@ -1560,9 +1568,13 @@ mod tests {
             pins.address("attach_row", attach);
             pins.address("action_row", row.site);
             pins.address("append", row.append);
-            #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
-            if !image.arm64 && matches!(variable, "EQUICORD_TEST_PE" | "EQUICORD_TEST_ELF") {
+            #[cfg(any(
+                all(any(windows, target_os = "linux"), target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            ))]
+            {
                 let counter = crate::patches::character_counter::locate(&image, row.render).unwrap();
+                assert!(crate::patches::character_counter::locate(&image, row.append).is_err());
                 pins.address("counter", counter.render.0);
                 pins.address("counter_measure", counter.measure.0);
             }

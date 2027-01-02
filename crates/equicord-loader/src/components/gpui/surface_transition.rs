@@ -390,15 +390,14 @@ fn opacity_lerp(start: f32, end: f32, progress: f32) -> f32 {
     (start + (end - start) * progress).clamp(0.0, 1.0)
 }
 
-#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 pub(crate) fn animate_text_color(value: [f32; 4], duration: f32) -> [f32; 4] {
     use crate::api::styles::{hsl_to_rgb, rgb_to_hsla};
     #[cfg(windows)]
     let view = super::Gpui::active_render_view_id();
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     let window = super::surface_scene::DRAW_WINDOW.get();
-    #[cfg(target_os = "linux")]
-    let view = super::Gpui::rendered_view_id(window as *mut _);
+    #[cfg(not(windows))]
+    let view = super::current_draw_view();
     thread_local! {
         static COLORS: RefCell<HashMap<ElementId, Animated<[f32; 4]>>> = RefCell::new(HashMap::new());
     }
@@ -421,7 +420,7 @@ pub(crate) fn animate_text_color(value: [f32; 4], duration: f32) -> [f32; 4] {
     });
     #[cfg(windows)]
     super::surface_hooks::schedule_motion_frame(running);
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     // SAFETY: with_native_draw holds this Window until the draw callback returns.
     if running && window != 0 && !unsafe { super::surface_animation::request_frame(window) } {
         crate::plugin_api::surface_classes::redraw();

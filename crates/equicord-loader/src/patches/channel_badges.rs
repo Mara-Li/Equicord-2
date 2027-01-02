@@ -3,17 +3,16 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use iced_x86::{Mnemonic, OpKind, Register};
-
-use super::locate::{functions_referencing, x86_body, x86_entry};
+use super::locate::functions_referencing;
 use super::typing_indicator;
 use crate::api::{SharedString, state, styles};
-use crate::components::gpui::{self, Gpui, surface_hooks};
+use crate::components::gpui::{self, Gpui};
 use crate::plugin_api::notifications;
+use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook;
 use crate::utils::image::{Callees, Image};
-use crate::utils::ops::Op;
+use crate::utils::ops::{Op, Target};
 
 struct Sites {
     convert: usize,
@@ -97,51 +96,41 @@ fn locate(image: &Image) -> Result<Sites, String> {
             );
         }
         for target in constructors {
-            if !image.function_bounds(target).is_some_and(|(s, e)| e - s < 0x400) {
-                continue;
-            }
-            let Some(((_, end), body)) = x86_body(image, target) else {
+            let Some((start, end)) = image.function_bounds(target) else {
                 continue;
             };
-            let copies = body
-                .windows(4)
-                .filter(|seq| {
-                    seq.iter()
-                        .all(|ins| matches!(ins.mnemonic(), Mnemonic::Movups | Mnemonic::Movaps))
-                        && seq[0].op0_register() == seq[3].op1_register()
-                        && seq[1].op0_register() == seq[2].op1_register()
-                        && seq[2].op0_kind() == OpKind::Memory
-                        && seq[3].op0_kind() == OpKind::Memory
-                        && seq[2].memory_base() == seq[3].memory_base()
-                        && seq[3].memory_displacement64() < 4096
-                        && seq[2].memory_displacement64() == seq[3].memory_displacement64() + 16
-                })
-                .map(|seq| seq[3].memory_displacement64() as i64)
-                .collect::<Vec<_>>();
-            if copies.is_empty() {
+            if start != target || end - start >= 0x400 {
                 continue;
             }
-            let _: Option<()> = flow::walk(image, target, end, |ins, state| {
-                if let Op::Store { src, mem, size: 8, .. } = ins.op
-                    && matches!(
-                        state.operand(src),
-                        Value::Loaded {
-                            from: Holder::Argument(1),
-                            offset: 32,
-                            ..
-                        }
-                    )
+            let mut copies = BTreeSet::new();
+            flow::walk_with_output::<()>(image, start, end, |ins, state| {
+                if let Op::Store { src, pair, mem, size } = ins.op
                     && let Value::Offset {
-                        from: Holder::Argument(0),
+                        from: Holder::Output,
                         offset,
                     } = state.address(mem, 0)
-                    && offset >= 32
-                    && copies.contains(&(offset - 32))
                 {
-                    ids.insert(offset as usize - 32);
+                    let sources = [Some(state.operand(src)), pair.map(|reg| state.value(reg))];
+                    for (i, source) in sources.into_iter().enumerate() {
+                        if let Some(Value::Loaded {
+                            from: Holder::Argument(0),
+                            offset: field,
+                            size: width,
+                        }) = source
+                            && width == size
+                            && matches!((field, size), (0 | 16, 16) | (32, 8))
+                        {
+                            copies.insert((offset + i as i64 * i64::from(size) - field, field));
+                        }
+                    }
                 }
                 ControlFlow::Continue(())
             });
+            for &(offset, field) in &copies {
+                if field == 0 && offset > 0 && copies.contains(&(offset, 16)) && copies.contains(&(offset, 32)) {
+                    ids.insert(offset as usize);
+                }
+            }
         }
         let [offset] = ids.iter().copied().collect::<Vec<_>>()[..] else {
             return Err("channel name ID copy not unique".into());
@@ -151,51 +140,61 @@ fn locate(image: &Image) -> Result<Sites, String> {
     let [element_id] = offsets.into_iter().collect::<Vec<_>>()[..] else {
         return Err("channel name ID layouts disagree".into());
     };
-    let (_, body) = x86_body(image, convert).ok_or("missing conversion")?;
-    if !body.iter().take(10).any(|ins| {
-        ins.op0_register() == Register::R8D
-            && ins.mnemonic() == Mnemonic::Mov
-            && ins.op1_kind() == OpKind::Immediate32
-            && ins.immediate32() as usize >= element_id + 40
-            && ins.immediate32() < 4096
-    }) {
+    let (_, end) = image.function_bounds(convert).ok_or("missing conversion")?;
+    let first = usize::from(!image.arm64);
+    let output = flow::output_register(arguments::abi(image).map_err(|e| e.describe("channel name"))?);
+    let size = flow::walk_with_output(image, convert, end, |ins, state| {
+        if matches!(ins.op, Op::Call(_))
+            && matches!(state.argument(0), Value::Stack(_))
+            && state.argument(1) == Value::Argument(0)
+            && let Value::Constant(bytes) = state.argument(2)
+        {
+            return ControlFlow::Break(bytes as usize);
+        }
+        ControlFlow::Continue(())
+    });
+    if !size.is_some_and(|size| (element_id + 40..4096).contains(&size)) {
         return Err("name ID outside tooltip".into());
     }
     for &at in &sites {
         let (start, end) = image.function_bounds(at).ok_or("missing channel name caller")?;
-        let code = super::locate::x86_code(image, start, at);
-        let join = code
-            .iter()
-            .rev()
-            .find(|i| i.mnemonic() == Mnemonic::Jmp && i.near_branch_target() as usize == at);
         let mut branches = Vec::new();
-        let args = flow::walk(image, start, end, |ins, state| {
-            if at == deferred
-                && (join.is_some_and(|j| j.ip() as usize == ins.at)
-                    || code.last().is_some_and(|i| i.ip() as usize == ins.at))
-            {
-                branches.push((state.argument(1), state.argument(2)));
+        let mut join = None;
+        let args = flow::walk_with_output(image, start, end, |ins, state| {
+            if ins.at == at {
+                return ControlFlow::Break([state.value(output), state.argument(first), state.argument(first + 1)]);
             }
-            if ins.at != at {
-                return ControlFlow::Continue(());
+            if at == deferred {
+                if let Op::Jump(Target::Direct(to)) = ins.op
+                    && (to == at || (image.arm64 && to + 4 == at))
+                {
+                    join = Some(to);
+                    branches.push((state.argument(first), state.argument(first + 1)));
+                }
+                if Some(ins.next()) == join {
+                    let mut after = state.clone();
+                    after.step(image, ins);
+                    branches.push((after.argument(first), after.argument(first + 1)));
+                }
             }
-            ControlFlow::Break([state.argument(0), state.argument(1), state.argument(2)])
+            ControlFlow::Continue(())
         });
         let valid = if at == deferred {
-            matches!(args, Some([Value::Argument(0), ..]))
+            matches!(args, Some([Value::Output, ..]))
                 && branches.len() == 2
                 && branches
                     .iter()
                     .all(|pair| matches!(pair, (Value::Stack(_), Value::Address(_))))
         } else {
-            matches!(args, Some([Value::Stack(_), Value::Argument(2), Value::Address(_)]))
+            matches!(args, Some([Value::Stack(_), Value::Argument(1), Value::Address(_)]))
         };
         if !valid {
             return Err("unverified channel name arguments".into());
         }
     }
+    arguments::forwards(image, convert, first + 2).map_err(|e| e.describe("channel name conversion"))?;
     Ok(Sites {
-        convert: x86_entry(image, convert, 3)?,
+        convert,
         calls: sites.try_into().map_err(|_| "missing channel name call")?,
         element_id,
     })
@@ -203,6 +202,7 @@ fn locate(image: &Image) -> Result<Sites, String> {
 
 struct Badge {
     text: String,
+    tooltip: String,
     color: [f32; 4],
 }
 
@@ -213,7 +213,8 @@ impl Badge {
             .into_iter()
             .find_map(|key| styles::parse_css_color(value[key].as_str()?))
             .map_or([0.65, 0.86, 0.65, 1.0], |(color, _)| color);
-        Some(Self { text, color })
+        let tooltip = value["tooltip"].as_str().unwrap_or(&text).to_owned();
+        Some(Self { text, tooltip, color })
     }
 }
 
@@ -316,7 +317,7 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
     let sites = SITES.get().unwrap();
     let config = CONFIG.read().ok().and_then(|v| v.clone());
     let id = if gpui::is_ready() {
-        let view = surface_hooks::current_draw_view();
+        let view = gpui::current_draw_view();
         if view != 0 {
             VIEW.store(view, Ordering::Relaxed);
         }
@@ -326,9 +327,21 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
         None
     };
     // SAFETY: each call moves the tooltip into a GPUI AnyElement using the original location and output.
-    let original: unsafe extern "C-unwind" fn(*mut [u64; 4], *mut u8, usize) -> *mut [u64; 4] =
-        unsafe { std::mem::transmute(sites.convert) };
-    let result = unsafe { original(out, tooltip, location) };
+    #[cfg(target_arch = "x86_64")]
+    let result = unsafe {
+        let original: unsafe extern "C-unwind" fn(*mut [u64; 4], *mut u8, usize) -> *mut [u64; 4] =
+            std::mem::transmute(sites.convert);
+        original(out, tooltip, location)
+    };
+    #[cfg(target_arch = "aarch64")]
+    let result = unsafe {
+        crate::utils::arm64::call_sret(
+            sites.convert,
+            out.cast(),
+            [tooltip as usize, location, 0, 0, 0, 0, 0, 0],
+        );
+        out
+    };
     let Some(id) = id else {
         return result;
     };
@@ -350,7 +363,8 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
                 style.flex_shrink(1.0);
             }
         });
-        for badge in items {
+        static IDS: gpui::Places<4> = gpui::Places::new();
+        for (index, badge) in items.into_iter().enumerate() {
             let pill = g.style(g.flex(g.div()), |style| {
                 style.put(style.layout.align_items, 4u8);
                 style.px::<1>(style.layout.padding, 2.0);
@@ -371,10 +385,14 @@ unsafe extern "C-unwind" fn convert_name(out: *mut [u64; 4], tooltip: *mut u8, l
                 style.put(style.layout.text_overflow, 0u64);
                 style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
             });
-            badges = g.child(badges, g.child(pill, label));
+            let mut pill = g.child(pill, label);
+            if let Some(id) = IDS.get(index, || format!("channel-badge-{index}")) {
+                pill = g.with_tooltip(pill, id, &badge.tooltip);
+            }
+            badges = g.child(badges, pill);
         }
         if let Some(indicator) = typing {
-            badges = g.child(badges, indicator.render(&g));
+            badges = g.child(badges, indicator.render(&g, id));
         }
         if let Some(count) = unread {
             let color = g.theme_color("brand-500").unwrap_or([0.653, 0.86, 0.65, 1.0]);
@@ -418,7 +436,7 @@ pub fn install(image: &Image) -> String {
             image,
             site,
             sites.convert,
-            convert_name as *const () as usize,
+            crate::plugin_api::sret_entry!(convert_name),
             || Ok(()),
         ) {
             return format!("ChannelBadges: {e}");
@@ -451,12 +469,15 @@ fn channel_badges_keep_the_label_and_fall_back_to_the_type_color() {
     let mut value = json!({"text": label, "color": "invalid", "defaultColor": "#3ba55d"});
     let badge = Badge::parse(&value).unwrap();
     assert_eq!(badge.text, label);
+    assert_eq!(badge.tooltip, label);
     assert_eq!(badge.color, styles::parse_css_color("#3ba55d").unwrap().0);
     value["color"] = json!("#ffa50080");
     value["text"] = json!("");
+    value["tooltip"] = json!("This channel is locked.");
     let badge = Badge::parse(&value).unwrap();
     assert_eq!(badge.color, styles::parse_css_color("#ffa50080").unwrap().0);
     assert!(badge.text.is_empty());
+    assert_eq!(badge.tooltip, "This channel is locked.");
 }
 
 #[test]
@@ -512,6 +533,7 @@ fn prioritizes_row_badges_and_requires_the_channel_type() {
                     key.into(),
                     Badge {
                         text: key.into(),
+                        tooltip: key.into(),
                         color: [1.0; 4],
                     },
                 )
@@ -548,14 +570,16 @@ fn prioritizes_row_badges_and_requires_the_channel_type() {
 #[test]
 fn locates_channel_names() {
     use crate::utils::pins::{Address, Offset, Pins};
-    let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
-        return;
-    };
-    let sites = locate(&image).unwrap();
-    let mut pins = Pins::open(&image, "channel_badges");
-    pins.pin("convert", Address(sites.convert - image.base));
-    pins.pin("element_id_offset", Offset(sites.element_id));
-    for (key, site) in ["channel", "category", "deferred"].into_iter().zip(sites.calls) {
-        pins.pin(key, Address(site - image.base));
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            continue;
+        };
+        let sites = locate(&image).unwrap_or_else(|e| panic!("{variable}: {e}"));
+        let mut pins = Pins::open(&image, "channel_badges");
+        pins.pin("convert", Address(sites.convert - image.base));
+        pins.pin("element_id_offset", Offset(sites.element_id));
+        for (key, site) in ["channel", "category", "deferred"].into_iter().zip(sites.calls) {
+            pins.pin(key, Address(site - image.base));
+        }
     }
 }

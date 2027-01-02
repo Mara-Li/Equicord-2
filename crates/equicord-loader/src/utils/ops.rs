@@ -845,6 +845,8 @@ const ARM64_CONDITIONAL_FLAGS: u32 = 0x3a40_0000;
 const ARM64_FLOAT_COMPARE_MASK: u32 = 0xff20_fc07;
 const ARM64_FLOAT_COMPARE: u32 = 0x1e20_2000;
 const ARM64_FLOAT_COMPARE_ZERO: u32 = 1 << 3;
+const ARM64_VECTOR_ORR_MASK: u32 = 0xbfe0_fc00;
+const ARM64_VECTOR_ORR: u32 = 0x0ea0_1c00;
 const ARM64_FLOAT_MATH: [(u32, u32); 3] = [
     (0xff20_7c00, 0x1e20_4000),
     (0xff20_0800, 0x1e20_0800),
@@ -1354,6 +1356,7 @@ fn arm64_writes(word: u32, op: Op) -> u64 {
         Op::Copy { dst, src, count, .. } => dst.bit() | src.bit() | count.bit(),
         Op::Other if word & ARM64_HINT_MASK == ARM64_HINT || word == arm64::NOP => 0,
         Op::Other if word & ARM64_FLOAT_COMPARE_MASK == ARM64_FLOAT_COMPARE => 0,
+        Op::Other if word & ARM64_VECTOR_ORR_MASK == ARM64_VECTOR_ORR => vector((word & 31) as u8).bit(),
         Op::Other if ARM64_FLOAT_MATH.iter().any(|&(mask, bits)| word & mask == bits) => {
             vector((word & 31) as u8).bit()
         }
@@ -1557,6 +1560,14 @@ mod tests {
         assert_eq!(code[0].writes, Reg(0).bit());
         assert_eq!(code[1].op, Op::Other);
         assert_eq!(code[1].writes, Reg(1).bit());
+    }
+
+    #[test]
+    fn arm64_vector_moves_preserve_the_menu_id_arguments() {
+        let words = [0x4ea8_1d00_u32, 0x4ea9_1d21];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let writes: Vec<u64> = arm64_code(&bytes, AT).iter().map(|insn| insn.writes).collect();
+        assert_eq!(writes, [vector(0).bit(), vector(1).bit()]);
     }
 
     #[test]

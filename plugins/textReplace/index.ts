@@ -5,7 +5,7 @@ import { UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { log } from "@utils/Logger";
 import { createMessageDisplay } from "@utils/messageDisplay";
-import { showToast } from "@utils/native";
+import { replaceLastInDraft, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 type Scope = "myMessages" | "othersMessages" | "allMessages";
@@ -18,6 +18,7 @@ interface Rule {
     onlyIfIncludes: string;
     onlyIfNotIncludes: string;
     scope: Scope;
+    live?: boolean;
     id: string;
 }
 
@@ -73,6 +74,7 @@ function normalizeRules(raw: unknown): Rule[] {
             onlyIfIncludes: typeof item.onlyIfIncludes === "string" ? item.onlyIfIncludes : "",
             onlyIfNotIncludes: typeof item.onlyIfNotIncludes === "string" ? item.onlyIfNotIncludes : "",
             scope: normalizeScope(item.scope),
+            live: item.live === true,
             id: typeof item.id === "string" && item.id ? item.id : makeId(),
         }));
     return out.length > 0 ? out : [makeEmptyRule()];
@@ -111,6 +113,7 @@ function validateRegex(find: string): string | null {
 
 const display = createMessageDisplay();
 let selfId: string | null = null;
+let pending: { channel: string; draft: string; } | undefined;
 let testInput = "";
 const searchQueries: Record<RuleKind, string> = { stringRules: "", regexRules: "" };
 const expandedIds = new Set<string>();
@@ -124,7 +127,7 @@ function writeRules(kind: RuleKind, rules: Rule[]) {
     settings.store[kind] = rules;
 }
 
-function applyRules(content: string, scope: Scope): string {
+function applyRules(content: string, scope: Scope, skipLive = false): string {
     if (content.length === 0) return content;
 
     for (const rule of readRules("stringRules")) {
@@ -133,11 +136,19 @@ function applyRules(content: string, scope: Scope): string {
         if (rule.onlyIfNotIncludes && content.includes(rule.onlyIfNotIncludes)) continue;
         if (rule.scope !== "allMessages" && rule.scope !== scope && scope !== "allMessages") continue;
 
-        content = ` ${content} `.replaceAll(rule.find, rule.replace.replaceAll("\\n", "\n")).replace(/^\s|\s$/g, "");
+        const replacement = rule.replace.replaceAll("\\n", "\n");
+        const padded = ` ${content} `;
+        if (skipLive && rule.live) {
+            if (rule.find.trim() && rule.find.endsWith(" ") && padded.endsWith(rule.find)) {
+                content = (padded.slice(0, -rule.find.length) + replacement).replace(/^\s|\s$/g, "");
+            }
+            continue;
+        }
+        content = padded.replaceAll(rule.find, replacement).replace(/^\s|\s$/g, "");
     }
 
     for (const rule of readRules("regexRules")) {
-        if (!rule.find) continue;
+        if (!rule.find || skipLive && rule.live) continue;
         if (rule.onlyIfIncludes && !content.includes(rule.onlyIfIncludes)) continue;
         if (rule.onlyIfNotIncludes && content.includes(rule.onlyIfNotIncludes)) continue;
         if (rule.scope !== "allMessages" && rule.scope !== scope && scope !== "allMessages") continue;
@@ -273,6 +284,16 @@ function renderRuleSection(
                     ],
                 },
             );
+
+            if (rule.scope !== "othersMessages") {
+                cardChildren.push({
+                    type: "switch",
+                    id: `live-${kind}-${rule.id}`,
+                    label: "Replace while typing",
+                    value: rule.live ?? false,
+                    action: `field:${kind}:${index}:live`,
+                });
+            }
 
             if (isRegex) {
                 const regexErr = validateRegex(rule.find);
@@ -427,6 +448,7 @@ async function importRules() {
                     onlyIfIncludes: typeof rule.onlyIfIncludes === "string" ? rule.onlyIfIncludes : "",
                     onlyIfNotIncludes: typeof rule.onlyIfNotIncludes === "string" ? rule.onlyIfNotIncludes : "",
                     scope: normalizeScope(rule.scope),
+                    live: rule.live === true,
                     id: makeId(),
                 }));
             writeRules(kind, [...existing, ...incoming, makeEmptyRule()]);
@@ -543,6 +565,7 @@ function handleAction(action: string, value?: string) {
         else if (field === "onlyIfIncludes") rule.onlyIfIncludes = nextVal;
         else if (field === "onlyIfNotIncludes") rule.onlyIfNotIncludes = nextVal;
         else if (field === "scope") rule.scope = normalizeScope(nextVal);
+        else if (field === "live") rule.live = nextVal === "true";
         // Match upstream: if a rule is completely empty after editing and is not the last rule, remove it.
         if (
             (rule.name ?? "") === "" &&
@@ -596,6 +619,7 @@ definePlugin({
     stop() {
         dragged = undefined;
         display.restoreAll();
+        pending = undefined;
         selfId = null;
         testInput = "";
         searchQueries.stringRules = "";
@@ -605,8 +629,53 @@ definePlugin({
 
     gateway: {
         ...display.gateway,
+        "equicord:draft-change"({ channelId, draft, inserted }: { channelId: string; draft: string; inserted?: [number, number]; }) {
+            const ownEdit = pending?.channel === channelId && pending.draft === draft;
+            pending = undefined;
+            if (ownEdit || !inserted || !replaceLastInDraft || TEXT_REPLACE_RULES_EXEMPT_CHANNEL_IDS.includes(channelId)) return;
+            let [start, end] = inserted;
+            if (start < 0 || end <= start || end > draft.length) return;
+            let content = draft;
+            for (const kind of ["stringRules", "regexRules"] as const) {
+                for (const rule of readRules(kind)) {
+                    if (!rule.live || !rule.find || rule.scope === "othersMessages") continue;
+                    if (rule.onlyIfIncludes && !draft.includes(rule.onlyIfIncludes)) continue;
+                    if (rule.onlyIfNotIncludes && draft.includes(rule.onlyIfNotIncludes)) continue;
+                    const padded = kind === "stringRules" && rule.find.startsWith(" ");
+                    try {
+                        const literal = rule.find.slice(padded ? 1 : 0).replace(/[.*+?^$()|[\]{}\\]/g, "\\$&");
+                        const pattern = kind === "regexRules" ? stringToRegex(rule.find) : new RegExp((padded ? "(?:^| )" : "") + literal);
+                        const flags = pattern.flags.replace(/[gy]/g, "");
+                        const exact = new RegExp(pattern.source, flags + "y");
+                        const replacement = rule.replace.replaceAll("\\n", "\n");
+                        const matches = Array.from(content.matchAll(new RegExp(pattern.source, flags + "g")));
+                        for (const match of matches.reverse()) {
+                            const at = match.index!;
+                            const after = at + match[0].length;
+                            if (!match[0] || at >= end || after < start) continue;
+                            if (after === start) {
+                                exact.lastIndex = at;
+                                if (exact.exec(content.slice(0, start) + content.slice(end))?.[0] === match[0]) continue;
+                            }
+                            exact.lastIndex = at;
+                            const next = content.replace(exact, padded && !at && !match[0].startsWith(" ") ? replacement.replace(/^ /, "") : replacement);
+                            if (next === content) continue;
+                            start = Math.min(at, start);
+                            end = Math.max(after, end) + next.length - content.length;
+                            content = next;
+                        }
+                    } catch (err) {
+                        log.error(`Invalid regex: ${rule.find} (${String(err)})`);
+                    }
+                }
+            }
+            if (content === draft) return;
+            pending = { channel: channelId, draft: content };
+            replaceLastInDraft(content.slice(start, end), channelId, draft, draft.slice(start, end + draft.length - content.length), { start, caret: inserted[1] });
+        },
         READY(data: { user?: { id?: string; }; }) {
             display.gateway.READY();
+            pending = undefined;
             selfId = data.user?.id ?? null;
         },
     },
@@ -621,6 +690,6 @@ definePlugin({
 
     onBeforeMessageSend(channelId, msg) {
         if (TEXT_REPLACE_RULES_EXEMPT_CHANNEL_IDS.includes(channelId)) return;
-        msg.content = applyRules(msg.content, "myMessages");
+        msg.content = applyRules(msg.content, "myMessages", !!replaceLastInDraft);
     },
 });

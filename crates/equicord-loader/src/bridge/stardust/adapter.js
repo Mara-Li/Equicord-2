@@ -40,6 +40,7 @@ for (const name of [
 ]) {
     hostApi[name] = (...args) => invoke(name, ...args);
 }
+hostApi.attachImage = (id, channel, bytes, name) => invoke("attachImage", id, channel, toB64(bytes), name);
 hostApi.saveBytes = (id, defaultName, bytes, openText, reveal) =>
     invoke("saveBytes", id, defaultName, toB64(bytes), Boolean(openText), Boolean(reveal));
 hostApi.takeUploadChunk = id => Uint8Array.fromBase64(invoke("takeUploadChunk", id) || "");

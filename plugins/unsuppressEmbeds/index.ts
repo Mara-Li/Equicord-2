@@ -21,7 +21,7 @@ definePlugin({
             id: "unsuppress-embeds",
             label: "Unsuppress Embeds",
             icon: "icons/Eye.svg",
-            before: "Delete Message",
+            before: "delete",
             requires: "message",
             render: ({ channelId, messageId }) => {
                 const msg = channelId && messageId ? MessageStore.getMessage(channelId, messageId) : undefined;

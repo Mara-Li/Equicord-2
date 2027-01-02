@@ -72,7 +72,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Check a user's permissions in a guild or channel | `PermissionStore.can` and `PermissionStore.computePermissions` from `@api/Stores`, with `PermissionsBits` from `@utils/constants` | `plugins/betterRoleContext` |
 | Check whether Phoenix's window is in the foreground | `WindowStore.isFocused` | `plugins/moyai` |
 | Read or watch the chat input's text by channel | `DraftStore.getDraft` and `DraftStore.getDrafts` from `@api/Stores`, the `equicord:draft-change` event | `plugins/draftNavigator` |
-| Count selected characters | `equicord:draft-change` includes `selected`. Selection changes without edits emit `equicord:draft-selection` with `channelId`, `selected` and `length` in UTF-16 units. | `plugins/characterCounter` |
+| Count selected characters | `equicord:draft-change` includes `selected` and, for an insertion at the previous selection, `inserted` as `[start, end]` in UTF-16 units. Selection changes without edits emit `equicord:draft-selection` with `channelId`, `selected` and `length` in UTF-16 units. | `plugins/characterCounter` |
 | Insert text at the cursor of the chat input, or replace the whole draft | `insertTextIntoChatInputBox` from `@utils/discord`, `equicord.composer.setDraft` | `plugins/quickMention` |
 | Read, watch or set streamer mode | `StreamerModeStore.enabled`, the `equicord:streamer-mode` event, `setStreamerMode` from `@utils/native` | `plugins/streamerModeOnStream` |
 | Draw users' banners behind their member list rows | `setMemberBanners` from `@utils/native` | `plugins/bannersEverywhere` |
@@ -180,7 +180,7 @@ Call `migrateSettingFromStorage(key, storageKey, accepts)` from `@api/Settings` 
 
 An `avatar` with an HTTPS `src` accepts an optional HTTPS `decorationSrc`. The decoration is centered over the avatar at 120% of its size.
 
-`openModal({ title, size, body, footer, onAction, onClose })` from `@utils/modal` shows Phoenix's modal and returns a handle with `update(next)` and `close()`. `body` is a tree of parts like a `COMPONENT` setting returns, `footer` is a list of buttons, and clicks and input in either go to `onAction(action, value)`. `size` is `sm`, `md`, `lg` or `xl`.
+`openModal({ title, size, body, footer, onAction, onClose })` from `@utils/modal` shows Phoenix's modal and returns a handle with `update(next)` and `close()`. `body` is a tree of parts like a `COMPONENT` setting returns, `footer` is a list of buttons, and clicks and input in either go to `onAction(action, value)`. `size` is `sm`, `md`, `lg` or `xl`. Single-line inputs accept a native `label` alongside `placeholder`. The first input with `autoFocus: true` receives focus once per dialog on supported builds.
 
 `{ type: "user_mention", userId, name }` shows a custom GPUI @mention that opens the full profile. Pass the ID as a string. The name defaults to the ID. If profile opening is unavailable, the name appears as plain text.
 
@@ -252,7 +252,7 @@ Set `colorDmName: true` on a decoration with a `color` to apply it to the DM nam
 
 `addContextMenuItem(navId, row)` from `@api/ContextMenu` returns a function that removes the row, and `updateContextMenuItem(navId, id, patch)`, `removeContextMenuItem(navId, id)` and `listContextMenuItems(navId)` work on it later. `navId` names the menu: `message`, `user-context`, `channel-context` (threads too), `channel-category-context`, `gdm-context`, `guild-context`, `image-context` and the others `classify_menu` returns in `plugin_api/context_menu.rs`.
 
-A row is `{ id, label, onClick(event) }`, and `event` has the `messageId`, `channelId`, `guildId` and `userId` the menu was opened on, where known, and the modifier keys held on the click. A boolean `checked` makes it a checkbox, with `radio: true` a radio row. A click does not change `checked`, call `updateContextMenuItem` for that. `danger` draws the row red. Use `color: "#rrggbb"` to request a custom label color. Unsupported renderers use the default. `icon` is one of Phoenix's icon paths, `after` and `before` place it next to the row with that label, and `requires` (`"guild"`, `"message"` and so on, see `equicord.d.ts`) hides it where that is missing.
+A row is `{ id, label, onClick(event) }`, and `event` has the `messageId`, `channelId`, `guildId` and `userId` the menu was opened on, where known, and the modifier keys held on the click. A boolean `checked` makes it a checkbox, with `radio: true` a radio row. A click does not change `checked`, call `updateContextMenuItem` for that. `danger` draws the row red. Use `color: "#rrggbb"` to request a custom label color. Unsupported renderers use the default. `icon` is one of Phoenix's icon paths. Use `after` or `before` with a native row ID, like `after: "reply"`. A label still works when no ID matches. `requires` (`"guild"`, `"message"` and so on, see `equicord.d.ts`) hides it where that is missing.
 
 `render(context)` decides per opening, like the patch callbacks of Equicord. `context` has the `navId` and the ids the menu was opened on. The optional string fields `roleId`, `emojiId`, `stickerId` and `attachmentId` identify the clicked item. They require a recognized native Copy ID row. Role menus use the Copy Role ID callback. The expression picker and media viewer need a row ID of the form `devmode-copy-id-<id>`. Hide the action when the field is absent. On message menus, `context.selectedText` holds up to 16 KiB of selected UTF-8 text. It is absent for longer selections, when Phoenix has no `search-google` row or when the selection cannot be matched to the message. The callback runs on the JS thread once each time the menu opens, while Phoenix waits up to 100 ms, and returns what to change for this opening (`label`, `checked`, `danger`, `icon`, `children`, `onClick`), `{}` to show the row as it is, or null to hide it. A row whose plugin does not answer in time is hidden.
 
@@ -272,7 +272,7 @@ A command with a `usage` string reads its own text instead: `execute(ctx)` gets 
 
 ## Audio
 
-`@api/AudioPlayer` is Equicord's AudioPlayer API. `audio` is a name from `defaultAudioNames()` such as `"message1"`, an https or localhost URL, or a data URI. Files on disk and blob URLs are not played. Volume goes from 0 to 100 and speed from 0.0625 to 16. Players stop with the plugin.
+`@api/AudioPlayer` is Equicord's AudioPlayer API. `audio` is a name from `defaultAudioNames()` such as `"message1"`, an https or localhost URL, or a data URI. Files on disk and blob URLs are not played. Volume goes from 0 to 100 and speed from 0.0625 to 16. Players stop with the plugin. Audio processors can check `explicitSpeed` to distinguish a requested speed of 1 from the default.
 
 Pass `{ analyze: true }` to `createAudioPlayer` to read signed 16-bit PCM at the playback position with `await player.samples`. Set `sampleCount` from 128 to 2048. The default is 128. The last frame can be shorter. The result is `null` if analysis is unavailable or fewer than 128 samples remain.
 
@@ -331,12 +331,18 @@ Copy your bundle from `dist/plugins` into that folder. A file there replaces the
 
 GIF Collections uses FFmpeg to convert video previews. Add the directory containing the FFmpeg executable to your PATH, verify it with `ffmpeg -version`, then restart Phoenix so it inherits the updated PATH.
 
+## Voice messages
+
+For recording, install FFmpeg with libopus on your PATH and restart Phoenix. In the attachment menu, open **Send Voice Message** or **Send Audio File as Voice Message**, select **Record**, then choose a microphone to start. Linux uses the default PulseAudio input. Noise Suppression uses FFmpeg's `afftdn` filter.
+
+Select **Stop** to preview the recording or **Cancel** to discard it. Recording stops after ten minutes. Only **Send** uploads a clip.
+
 ## Voice message transcription
 
-Add FFmpeg and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases)'s `whisper-cli` to your PATH and restart Phoenix. On Windows x64, select **Transcribe Voice Message** beside the voice player. If the player button is unavailable, select **Voice Transcript** from the message popover.
+Add FFmpeg and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases)'s `whisper-cli` to your PATH and restart Phoenix. Select **Transcribe Voice Message** beside the voice player. If the player button is unavailable, select **Voice Transcript** from the message popover.
 
 The first use of each model asks before downloading it from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp). Equicord checks the size and SHA-256 before saving it under `models/whisper/cache` in the Equicord data folder. **Delete all cached files** removes these downloads. Models installed directly in `models/whisper`, including downloads from older releases, take precedence and are kept.
 
-Choose a language code or leave it on `auto`. Translation produces English text. GPU mode needs a compatible CLI build. Turn GPU mode off to use a quantized CPU model. Clearing transcripts leaves downloaded models in place.
+Search by language name or code in **Transcription Options**. Choose **Transcribe** or **Translate to English** and select **Start**. Inline transcripts use the saved defaults. Close a running transcript to cancel it. **Show Timestamps** includes segment times in the display and copied text. Older cached transcripts have no times. GPU mode needs a compatible CLI build. Turn GPU mode off to use a quantized CPU model. Clearing transcripts leaves downloaded models in place.
 
 For the offline test, set `EQUICORD_TEST_WHISPER` to a folder containing `ggml-tiny-q5_1.bin` and an `input.ogg` recording that says "blue umbrella". Run `cargo test -p equicord-loader --lib voice_message_transcriber -- --test-threads=1` after bundling the plugins.

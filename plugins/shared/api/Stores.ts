@@ -4,6 +4,7 @@ import { disconnectVoice, selfVoiceState, stopStream, toggleSelfDeaf, toggleSelf
 const { stores } = equicord;
 
 export const UserStore = Object.freeze({ getCurrentUser: stores.me, getUser: stores.user });
+export const NitroStore = Object.freeze({ getPremiumType: stores.premiumType });
 export const SessionsStore = Object.freeze({ getSessionPlatforms: stores.sessionPlatforms });
 export const GuildStore = Object.freeze({ getGuild: stores.guild, getGuilds: stores.guilds, getGuildSettings: stores.guildSettings });
 export const ChannelStore = Object.freeze({ getChannel: stores.channel, getChannels: stores.channels });

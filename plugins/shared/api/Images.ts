@@ -1,1 +1,1 @@
-export const { decode, decodeVideo, thumbnail, canvas, text, encodePng, encodeGif } = equicord.images;
+export const { decode, decodeVideo, thumbnail, canvas, text, exportIcon, encodePng, encodeGif } = equicord.images;

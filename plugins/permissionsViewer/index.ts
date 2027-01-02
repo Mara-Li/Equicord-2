@@ -179,7 +179,9 @@ function openRolesAndUsersPermissionsModal(entries: PermissionEntry[], header: s
             const rowChildren: Equicord.UiNode[] = [];
             if (entry.kind === "role" || entry.kind === "owner") {
                 rowChildren.push({ type: "dot", color: entry.colorHex, size: 12 });
-                if (entry.unicodeEmoji) {
+                if (entry.role?.icon) {
+                    rowChildren.push({ type: "image", src: `https://cdn.discordapp.com/role-icons/${entry.role.id}/${entry.role.icon}.webp?size=32`, size: 20 });
+                } else if (entry.unicodeEmoji) {
                     rowChildren.push({ type: "text", text: entry.unicodeEmoji, size: 14 });
                 }
             } else {

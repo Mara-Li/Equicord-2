@@ -1,9 +1,8 @@
-import { sendGatewayPayload } from "@api/Gateway";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSetting, migratePluginSettings } from "@api/Settings";
 import { PresenceStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { openExternal } from "@utils/native";
+import { openExternal, setLocalActivity } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const DISCORD_APP_ID = "1108588077900898414";
@@ -163,7 +162,6 @@ const settings = definePluginSettings({
 
 let unusableUserApiKey: string | null = null;
 let updateInterval: number | undefined;
-let lastSentSignature = "";
 let running = false;
 
 function hasInvalidCustomInstance(): boolean {
@@ -533,25 +531,8 @@ async function buildActivity(track: TrackData): Promise<Record<string, any>> {
     return activity;
 }
 
-function pushPresence(activity: Record<string, any> | null, force = false): void {
-    const sig = JSON.stringify(activity);
-    if (!force && sig === lastSentSignature) return;
-
-    const st = PresenceStore.getStatus();
-    const existing = Array.isArray(st?.activities)
-        ? st.activities.filter(a => a?.application_id !== DISCORD_APP_ID)
-        : [];
-    try {
-        sendGatewayPayload(3, {
-            status: st?.status || "online",
-            since: null,
-            activities: activity ? [...existing, activity] : existing,
-            afk: false,
-        });
-        lastSentSignature = sig;
-    } catch {
-        // Gateway may not be connected yet; retry on next poll.
-    }
+function setActivity(activity: Record<string, any> | null): void {
+    setLocalActivity?.("LastFM", activity);
 }
 
 async function updatePresence(): Promise<void> {
@@ -560,11 +541,11 @@ async function updatePresence(): Promise<void> {
 
     const existing = Array.isArray(PresenceStore.getStatus()?.activities) ? PresenceStore.getStatus()!.activities : [];
     if (settings.store.hideWithActivity && existing.some(a => a?.application_id !== DISCORD_APP_ID && a?.type !== 4)) {
-        pushPresence(null);
+        setActivity(null);
         return;
     }
     if (settings.store.hideWithSpotify && existing.some(a => a?.type === 2 && a?.application_id !== DISCORD_APP_ID)) {
-        pushPresence(null);
+        setActivity(null);
         return;
     }
 
@@ -574,7 +555,7 @@ async function updatePresence(): Promise<void> {
     if (!running) return;
     const activity = track ? await buildActivity(track) : null;
     if (!running) return;
-    pushPresence(activity);
+    setActivity(activity);
 }
 
 migratePluginSettings("MusicRichPresence", "LastFMRichPresence");
@@ -640,7 +621,6 @@ definePlugin({
 
     start() {
         running = true;
-        lastSentSignature = "";
         void updatePresence();
         updateInterval = setInterval(() => {
             void updatePresence();
@@ -653,10 +633,7 @@ definePlugin({
             clearInterval(updateInterval);
             updateInterval = undefined;
         }
-        if (lastSentSignature && lastSentSignature !== "null") {
-            pushPresence(null, true);
-        }
-        lastSentSignature = "";
+        setActivity(null);
         unusableUserApiKey = null;
         invalidateListenBrainzCache();
         assetCache.clear();

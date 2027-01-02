@@ -1,4 +1,4 @@
-import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccessories";
+import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { ChannelStore, GuildStore, MessageStore, RelationshipStore, UserStore } from "@api/Stores";
@@ -59,6 +59,13 @@ interface CachedMessage {
 }
 
 const cachedMessages = new Map<string, CachedMessage>();
+let midnight: number | undefined;
+let labelLocale = "";
+let labels: Record<string, string> = {};
+
+function localDay(date: Date) {
+    return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+}
 
 function extractAttachments(list: unknown): CachedAttachment[] {
     if (!Array.isArray(list)) return [];
@@ -146,8 +153,38 @@ definePlugin({
                 name = source.name || names.join(", ") || (group ? "Group DM" : "Direct message");
             }
             const sent = new Date(timestampFromSnowflake(ref.message_id));
+            const now = new Date();
+            const days = (localDay(now) - localDay(sent)) / 86_400_000;
+            const locale = equicord.userSettings.getSetting<string>("localization", "locale") ?? "en-US";
+            const hour = sent.getHours();
+            const minute = String(sent.getMinutes()).padStart(2, "0");
+            const time = locale === "en-US"
+                ? `${hour % 12 || 12}:${minute} ${hour < 12 ? "AM" : "PM"}`
+                : `${String(hour).padStart(2, "0")}:${minute}`;
+            let timestamp: string;
+            if (days === 0 || days === 1) {
+                if (locale !== labelLocale) {
+                    labelLocale = locale;
+                    labels = locale.startsWith("en") ? {} : equicord.userSettings.nativeLabels({ nav: ["Today", "Yesterday"] });
+                }
+                const key = days === 0 ? "Today" : "Yesterday";
+                timestamp = `${labels[key] ?? key}${locale.startsWith("en") ? " at " : " "}${time}`;
+                midnight ??= setTimeout(() => {
+                    midnight = undefined;
+                    refreshMessageAccessories();
+                }, new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() - now.getTime());
+            } else {
+                const year = sent.getFullYear();
+                const month = String(sent.getMonth() + 1).padStart(2, "0");
+                const day = String(sent.getDate()).padStart(2, "0");
+                const date = locale === "en-US" ? `${month}/${day}/${year}`
+                    : /^(ja|zh|ko)/.test(locale) ? `${year}/${month}/${day}`
+                        : /^(de|ru|pl|tr|uk)/.test(locale) ? `${day}.${month}.${year}` : `${day}/${month}/${year}`;
+                timestamp = `${date} ${time}`;
+            }
             const children: Equicord.UiNode[] = [];
             const element = { type: "row", align: "center", gap: 2, paddingLeft: 2, paddingY: 1, radius: 4 } as const;
+            const link = { ...element, hoverColor: "theme:interactive-text-hover", hoverBackground: "theme:interactive-background-hover" };
             const label = { type: "text", size: 14, weight: 400, color: "theme:text-muted" } as const;
             const arrow: Equicord.UiNode = { type: "icon", icon: "icons/ChevronSmallRight.svg", size: 12, color: label.color };
             if (guildId && guildId !== targetGuild) {
@@ -165,14 +202,14 @@ definePlugin({
                     });
                 }
                 server.push({ ...label, text: guild?.name || "View server" }, arrow);
-                children.push({ ...element, action: `server:${guildId}`, children: server });
+                children.push({ ...link, action: `server:${guildId}`, children: server });
             }
             const origin: Equicord.UiNode[] = [];
             if (image) origin.push({ type: "image", src: image, size: 16, radius: 8 });
             else if (!source || guildId) origin.push({ type: "icon", icon: `icons/${icon}.svg`, size: 16, color: label.color });
             origin.push({ ...label, text: name }, arrow);
-            children.push({ ...element, action: `${guildId ?? ""}:${ref.channel_id}:${ref.message_id}`, children: origin });
-            children.push({ ...element, children: [{ ...label, text: sent.toLocaleString() }] });
+            children.push({ ...link, action: `${guildId ?? ""}:${ref.channel_id}:${ref.message_id}`, children: origin });
+            children.push({ ...element, children: [{ ...label, text: timestamp }] });
             return {
                 type: "row",
                 marginTop: 3,
@@ -208,6 +245,8 @@ definePlugin({
 
     stop() {
         removeMessageAccessory("BetterForwards");
+        clearTimeout(midnight);
+        midnight = undefined;
         cachedMessages.clear();
     },
 

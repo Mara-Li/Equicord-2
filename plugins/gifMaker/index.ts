@@ -3,7 +3,7 @@ import { canvas, decode, decodeVideo, encodeGif, encodePng, text } from "@api/Im
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { MessageStore, SelectedChannelStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
-import { searchGoogleFonts } from "@utils/googleFonts";
+import { loadGoogleFont, searchGoogleFonts } from "@utils/googleFonts";
 import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -284,17 +284,7 @@ const makeGif: Equicord.NavContextMenuPatchCallback = (children, { channelId, me
                             let fontData: Uint8Array | undefined;
                             if (caption && captionText && !systemFonts.some(font => font.value === selected)) {
                                 if (face?.family !== selected) {
-                                    const encoded = encodeURIComponent(selected).replace(/%20/g, "+");
-                                    const css = await fetch(`https://fonts.googleapis.com/css2?family=${encoded}&display=swap`, {
-                                        headers: { "User-Agent": "Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_8; en-us) AppleWebKit/533.21.1" },
-                                    });
-                                    const link = css.ok && (await css.text()).match(/url\(["']?(https:\/\/fonts\.gstatic\.com\/[^\s"')]+\.[ot]tf)["']?\)/)?.[1];
-                                    if (!link) throw new Error("No compatible font file found.");
-                                    const response = await fetch(link);
-                                    if (!response.ok) throw new Error("Could not download the font.");
-                                    const bytes = await response.bytes();
-                                    if (!bytes.length || bytes.length > 4 << 20) throw new Error("Choose a font under 4 MiB.");
-                                    face = { family: selected, bytes };
+                                    face = { family: selected, bytes: await loadGoogleFont(selected) };
                                 }
                                 fontData = face.bytes;
                             }

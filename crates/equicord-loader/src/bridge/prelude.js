@@ -643,11 +643,17 @@
         host.defineSettings(JSON.stringify(settings));
     };
 
+    function pickedFile({ bytesBase64, ...picked }, audio) {
+        if (audio) picked.preview = callbacks => equicord.audio.createAudioPlayer("blob:preview", callbacks, bytesBase64);
+        return { ...picked, bytes: Uint8Array.fromBase64(bytesBase64) };
+    }
+
     const native = {};
     for (const name of host.natives()) {
         native[name] = (...args) => {
             const result = JSON.parse(host.callNative(name, JSON.stringify(args)));
             if ("error" in result) throw new Error(result.error);
+            if (name === "voiceRecording" && result.value?.file) result.value.file = pickedFile(result.value.file, true);
             return result.value ?? undefined;
         };
     }
@@ -660,6 +666,7 @@
 
     const stores = Object.freeze({
         me: () => queryStore("me"),
+        premiumType: () => queryStore("premiumType"),
         sessionPlatforms: () => queryStore("sessionPlatforms"),
         status: () => queryStore("status") ?? { status: "online", activities: [] },
         user: id => queryStore("user", String(id)),
@@ -1278,12 +1285,14 @@
     // Phoenix leaves the user settings proto out of READY, so it is fetched once over REST.
     const userSettingsListeners = new Set();
     const userSettingsProto = () => JSON.parse(host.userSettingsOp("getProto", "{}")).value ?? null;
-    let userSettingsLoading;
-    let userSettingsFailedAt = 0;
+    let userSettingsLoad = {};
     const loadUserSettings = () => {
         if (userSettingsProto()) return Promise.resolve();
-        if (Date.now() - userSettingsFailedAt < 10000) return Promise.reject(new Error("User settings are not loaded yet"));
-        return userSettingsLoading ??= new Promise((resolve, reject) => {
+        const account = stores.me()?.id;
+        if (userSettingsLoad.account !== account) userSettingsLoad = { account };
+        const load = userSettingsLoad;
+        if (Date.now() - load.failedAt < 10000) return Promise.reject(new Error("User settings are not loaded yet"));
+        return load.pending ??= new Promise((resolve, reject) => {
             const id = host.requestId();
             requests.set(id, { resolve, reject, valueOnly: true });
             host.userSettingsOp("loadProto", String(id));
@@ -1294,8 +1303,8 @@
                     try { handler({}, "USER_SETTINGS_PROTO_UPDATE"); } catch { }
                 }
             })
-            .catch(error => { userSettingsFailedAt = Date.now(); throw error; })
-            .finally(() => { userSettingsLoading = undefined; });
+            .catch(error => { load.failedAt = Date.now(); throw error; })
+            .finally(() => { load.pending = undefined; });
     };
 
     const equicord = Object.freeze({
@@ -1405,13 +1414,14 @@
             decode: bytes => imageJob("decode", [bytes]),
             decodeVideo: (bytes, width, height) => imageJob("video", [bytes], width, height),
             thumbnail: (bytes, maxSide) => imageJob("thumbnail", [bytes], maxSide),
-            async text(width, text, { font = "sans-serif", fontData, size = 16, padding = 0, color = 0x000000ff, background = 0 } = {}) {
+            async text(width, text, { font = "sans-serif", fontData, italic = false, size = 16, padding = 0, color = 0x000000ff, background = 0 } = {}) {
                 if (typeof text !== "string" || text.length > 2048) throw new RangeError("Invalid image text.");
-                return (await imageJob("text", [{ text, font, fontData, size, padding, color, background }], width))[0];
+                return (await imageJob("text", [{ text, font, fontData, italic, size, padding, color, background }], width))[0];
             },
             async canvas(width, height, layers = []) {
                 return (await imageJob("canvas", layers, width, height))[0];
             },
+            exportIcon: (path, color, format) => imageJob("icon", [path, color >>> 0, format]),
             encodePng: image => imageJob("png", [image]),
             encodeGif: frames => imageJob("gif", frames, frames[0]?.width, frames[0]?.height),
         }),
@@ -1423,11 +1433,11 @@
                     host.pickFile(id);
                 });
             },
-            pickFiles({ accept = "", multiple = false, audio = false } = {}) {
+            pickFiles({ accept = "", multiple = false, audio = false, dropId = 0 } = {}) {
                 return new Promise((resolve, reject) => {
                     const id = host.requestId();
                     requests.set(id, { resolve, reject, file: audio && !multiple ? "pickAudio" : "pickFiles" });
-                    host.pickFiles(id, String(accept), Boolean(multiple), Boolean(audio));
+                    host.pickFiles(id, String(accept), Boolean(multiple), Boolean(audio), dropId);
                 });
             },
             saveJson(defaultName, content) {
@@ -1437,11 +1447,11 @@
                     host.saveFile(id, String(defaultName), String(content));
                 });
             },
-            attachImage(channelId, bytes) {
+            attachImage(channelId, bytes, name = "") {
                 return new Promise((resolve, reject) => {
                     const id = host.requestId();
                     requests.set(id, { resolve, reject, file: "save" });
-                    host.attachImage(id, String(channelId), bytes);
+                    host.attachImage(id, String(channelId), bytes, String(name));
                 });
             },
             saveBytes(defaultName, bytes, options = {}) {
@@ -2220,6 +2230,7 @@
                 if (typeof ch.onClick === "function") {
                     const cid = String(ch.id ?? ch.label ?? "");
                     if (cid) handlers.set(cid, ch.onClick);
+                    if (ch.children?.length) copy.submenuClick = true;
                 }
                 delete copy.onClick;
                 if (Array.isArray(ch.children)) copy.children = menuChildren(ch.children, handlers);
@@ -2229,6 +2240,7 @@
                 const answers = data.answers[manifest.name] = {};
                 const context = enrichClick({
                     navId: data.navId,
+                    hasVoiceRecorder: data.hasVoiceRecorder,
                     isSearchResult: data.isSearchResult,
                     selectedText: data.selectedText,
                     folderId: data.folderId,
@@ -2258,8 +2270,9 @@
                     const answer = { ...patch };
                     delete answer.onClick;
                     if (Array.isArray(patch.children)) answer.children = menuChildren(patch.children, childHandlers);
-                    answers[row.id] = answer;
                     const parentHandler = typeof patch.onClick === "function" ? patch.onClick : entry.parentHandler;
+                    if (parentHandler && patch.children?.length) answer.submenuClick = true;
+                    answers[row.id] = answer;
                     bindContextMenu(key, row.target, row.id, parentHandler, childHandlers);
                 }
                 return data;
@@ -2271,6 +2284,7 @@
                     pickerOwner: data.pickerOwner,
                     gif: data.gif,
                     navId: data.navId,
+                    hasVoiceRecorder: data.hasVoiceRecorder,
                     isSearchResult: data.isSearchResult,
                     selectedText: data.selectedText,
                     folderId: data.folderId,
@@ -2292,9 +2306,12 @@
                 for (const patch of globalPatches) guard(`contextMenu:${data.navId}`, () => patch(data.navId, children, context));
                 const rowHandlers = new Map();
                 data.children = children.filter(Boolean).map(group => [group].flat().filter(child => child && typeof child === "object").map(child => {
-                    if (child.native !== undefined || child.owner !== undefined) return child;
+                    if (child.owner !== undefined || child.native !== undefined && !(child.canAddSubmenu && child.children?.length)) return child;
                     const row = { ...child, owner: manifest.name, id: String(child.id ?? child.label ?? "") };
-                    if (typeof child.onClick === "function") rowHandlers.set(row.id, child.onClick);
+                    if (child.native === undefined && typeof child.onClick === "function") {
+                        rowHandlers.set(row.id, child.onClick);
+                        if (child.children?.length) row.submenuClick = true;
+                    }
                     delete row.onClick;
                     if (Array.isArray(child.children)) row.children = menuChildren(child.children, rowHandlers);
                     return row;
@@ -2365,6 +2382,7 @@
                             const out = { ...raw };
                             delete out.onClick;
                             if (typeof raw.render === "function") out.render = true;
+                            if (typeof raw.onClick === "function" && raw.children?.length) out.submenuClick = true;
                             if (Array.isArray(raw.children)) out.children = menuChildren(raw.children, childHandlers);
                             return out;
                         };
@@ -2402,12 +2420,14 @@
                         let rebind = false;
                         if (patch && typeof patch === "object" && Object.hasOwn(patch, "onClick")) {
                             parentHandler = typeof patch.onClick === "function" ? patch.onClick : null;
+                            clean.submenuClick = !!parentHandler;
                             rebind = true;
                         }
                         delete clean.onClick;
                         if (Array.isArray(clean.children)) {
                             childHandlers = new Map();
                             clean.children = menuChildren(clean.children, childHandlers);
+                            clean.submenuClick = !!parentHandler;
                             rebind = true;
                         }
                         const res = JSON.parse(host.extensionOp("update", JSON.stringify({
@@ -2780,16 +2800,29 @@
                 if (!userSettingsProto()) void loadUserSettings().catch(() => { });
                 return JSON.parse(host.userSettingsOp("getSetting", JSON.stringify({ group: String(group), name: String(name) }))).value ?? undefined;
             },
-            async updateSetting(group, name, value) {
-                if (!userSettingsProto()) await loadUserSettings();
-                const op = next => JSON.parse(host.userSettingsOp("updateSetting", JSON.stringify({ group: String(group), name: String(name), value: next ?? null })));
-                const old = equicord.userSettings.getSetting(group, name);
-                const res = op(typeof value === "function" ? value(old) : value);
+            updateSetting(group, name, value) {
+                return equicord.userSettings.updateGroup(group, { [name]: value });
+            },
+            async updateGroup(group, fields) {
+                const account = stores.me()?.id;
+                if (!userSettingsProto()) {
+                    await loadUserSettings();
+                    if (stores.me()?.id !== account) throw new Error("Account changed");
+                }
+                const op = fields => JSON.parse(host.userSettingsOp("updateGroup", JSON.stringify({ group: String(group), fields })));
+                const old = Object.create(null);
+                const next = Object.create(null);
+                for (const [name, value] of Object.entries(fields)) {
+                    const previous = equicord.userSettings.getSetting(group, name);
+                    old[name] = previous ?? null;
+                    next[name] = (typeof value === "function" ? value(previous) : value) ?? null;
+                }
+                const res = op(next);
                 if (res.error !== undefined) throw new Error(res.error);
                 try {
                     await equicord.RestAPI.patch({ url: "/users/@me/settings-proto/1", body: { settings: res.settings } });
                 } catch (e) {
-                    op(old);
+                    if (stores.me()?.id === account) op(old);
                     throw e;
                 }
             },
@@ -2808,7 +2841,10 @@
             let nextRequest = 1;
             let processing = null;
             const createAudioPlayer = (audio, options = {}, preview) => {
-                const original = { audio: String(audio), volume: number(options?.volume, 100, 0, 100), speed: number(options?.speed, 1, 0.0625, 16) };
+                const original = {
+                    audio: String(audio), volume: number(options?.volume, 100, 0, 100),
+                    speed: number(options?.speed, 1, 0.0625, 16), explicitSpeed: Number.isFinite(options?.speed),
+                };
                 const p = {
                     id: 0,
                     original,
@@ -2903,7 +2939,11 @@
                     get volume() { return p.current.volume; },
                     set volume(value) { original.volume = number(value, 100, 0, 100); changed(); },
                     get speed() { return p.current.speed; },
-                    set speed(value) { original.speed = number(value, 1, 0.0625, 16); changed(); },
+                    set speed(value) {
+                        original.speed = number(value, 1, 0.0625, 16);
+                        original.explicitSpeed = Number.isFinite(value);
+                        changed();
+                    },
                     get preload() { return p.preload; },
                     set preload(value) { p.preload = Boolean(value); if (p.preload) ensure(); },
                     get persistent() { return p.persistent; },
@@ -3397,10 +3437,7 @@
                 if (error !== undefined) return reject(new Error(error));
                 if (file === "pick") return resolve(parsed.cancelled ? null : (text ?? null));
                 if (file === "pickFiles" || file === "pickAudio") {
-                    return resolve(parsed.cancelled ? null : parsed.files.map(({ bytesBase64, ...picked }) => {
-                        if (file === "pickAudio") picked.preview = callbacks => equicord.audio.createAudioPlayer("blob:preview", callbacks, bytesBase64);
-                        return { ...picked, bytes: Uint8Array.fromBase64(bytesBase64) };
-                    }));
+                    return resolve(parsed.cancelled ? null : parsed.files.map(item => pickedFile(item, file === "pickAudio")));
                 }
                 if (file === "upload") return resolve({ size: parsed.size, chunk: host.takeUploadChunk(id) });
                 return resolve(Boolean(parsed.saved));

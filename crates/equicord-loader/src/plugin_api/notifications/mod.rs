@@ -280,6 +280,25 @@ fn aspect(bytes: &[u8]) -> Option<f32> {
     (width > 0 && height > 0).then(|| height as f32 / width as f32)
 }
 
+fn icon_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::{ImageFormat, ImageReader, Limits};
+    use std::io::Cursor;
+
+    if bytes.len() > 1 << 20 {
+        return None;
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Ico);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(256);
+    limits.max_image_height = Some(256);
+    limits.max_alloc = Some(4 << 20);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    let mut output = Cursor::new(Vec::new());
+    image.write_to(&mut output, ImageFormat::Png).ok()?;
+    Some(output.into_inner())
+}
+
 // Blocks on the download, so only off the main thread.
 pub fn image_asset(url: &str) -> Option<(&'static str, f32)> {
     static ASSETS: Mutex<Option<HashMap<String, (&'static str, f32)>>> = Mutex::new(None);
@@ -293,7 +312,10 @@ pub fn image_asset(url: &str) -> Option<(&'static str, f32)> {
     if cached.is_some() {
         return cached;
     }
-    let bytes = crate::api::rest::download_https(url)?;
+    let mut bytes = crate::api::rest::download_https(url)?;
+    if bytes.starts_with(&[0, 0, 1, 0]) {
+        bytes = icon_png(&bytes)?;
+    }
     let extension = match bytes.as_slice() {
         [0x89, b'P', b'N', b'G', ..] => "png",
         [0xff, 0xd8, ..] => "jpg",
@@ -570,6 +592,21 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use crate::utils::image::testing::load;
     use crate::utils::pins::Pins;
+
+    #[test]
+    fn favicon_keeps_alpha_and_rejects_incomplete_icons() {
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([23, 37, 51, 128])));
+        let mut ico = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut ico, ImageFormat::Ico).unwrap();
+        let bytes = ico.into_inner();
+        let png = super::icon_png(&bytes).unwrap();
+        assert_eq!(super::aspect(&png), Some(1.0));
+        assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8(), image.to_rgba8());
+        assert!(super::icon_png(&bytes[..16]).is_none());
+        assert!(super::icon_png(&vec![0; (1 << 20) + 1]).is_none());
+    }
 
     #[test]
     fn reads_image_shapes_from_their_headers() {

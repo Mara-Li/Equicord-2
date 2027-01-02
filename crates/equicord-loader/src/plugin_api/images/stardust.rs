@@ -39,6 +39,9 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
     let slot = Slot::acquire()?;
     let job = match (op, items) {
         ("decode", [data]) => Job::Decode(bytes(data)?),
+        ("icon", [Value::String(path), color, Value::String(format)]) => {
+            Job::Icon(path.clone(), number(color)?, format.clone())
+        }
         ("video", [data]) => Job::Video(bytes(data)?, width, height),
         ("thumbnail", [data]) => Job::Thumbnail(bytes(data)?, width),
         ("text", [options]) => {
@@ -68,6 +71,7 @@ pub(crate) fn prepare(op: &str, items: &[Value], width: u32, height: u32) -> Res
             Job::Text {
                 text: text.to_owned(),
                 font_data,
+                italic: options["italic"] == true,
                 width,
                 font: match options["font"].as_str() {
                     Some("sans-serif") => 0,
@@ -174,11 +178,27 @@ pub(crate) fn run(args: &[Value]) -> Result<Value, String> {
 }
 
 #[test]
+fn image_worker_slants_text_without_changing_the_frame() {
+    let render = |italic| {
+        let request = json!(["text", [{
+            "text":"hello", "font":"sans-serif", "italic":italic, "size":20,
+            "padding":0, "color":255, "background":0
+        }], 100, 0]);
+        run(request.as_array().unwrap()).unwrap()
+    };
+    let plain = render(false);
+    let italic = render(true);
+    assert_eq!(plain[0]["height"], italic[0]["height"]);
+    assert_ne!(plain[0]["data"], italic[0]["data"]);
+}
+
+#[test]
 fn image_worker_rejects_malformed_inputs() {
     let pixel = json!({"width":1,"height":1,"data":"AAAAAA==","delay":0});
     for request in [
         json!(["png", [{"width":1,"height":1,"data":"AA=="}],0,0]),
         json!(["canvas", [], 4096, 4096]),
+        json!(["icon", ["not-an-icon", 0xff003380_u32, "svg"], 0, 0]),
         json!(["gif", [pixel], 2, 1]),
         json!(["gif", vec![&pixel; FRAMES + 1], 1, 1]),
         json!(["canvas", [{"image":pixel,"width":1,"height":1,"x":0,"y":0,"rotate":45}],1,1]),

@@ -199,9 +199,9 @@ function openPicker() {
                         offer(tile(emoji));
                     }
                 }
-                outer: for (const guild of GuildStore.getGuilds()) {
+                for (const guild of GuildStore.getGuilds()) {
                     for (const emoji of guild.emojis ?? []) {
-                        if (suggestions.length >= 18) break outer;
+                        if (suggestions.length >= 18) break;
                         if (emoji.available !== false && (id ? emoji.id === id : emoji.name?.toLowerCase().includes(q))) {
                             offer(tile(emoji.name + ":" + emoji.id));
                         }

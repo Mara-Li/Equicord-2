@@ -789,7 +789,7 @@ impl Engine {
                     self.call_worker(index, "imageDone", &args, TASK_LIMIT);
                 }
             }
-            Task::UserSettingsLoaded(result) => host::finish_user_settings(&self.shared, result),
+            Task::UserSettingsLoaded(account, result) => host::finish_user_settings(&self.shared, account, result),
             Task::Settled { plugin, id, json } => {
                 let is_file = serde_json::from_str::<Value>(&json)
                     .ok()
@@ -909,7 +909,9 @@ impl Engine {
     fn run_audio(&mut self) {
         let waiting = self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).len();
         for _ in 0..waiting {
-            let Some((owner, id, op)) = self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+            let Some((owner, id, op, explicit_speed)) =
+                self.shared.audio.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+            else {
                 break;
             };
             if !self
@@ -924,7 +926,11 @@ impl Engine {
                     return sound;
                 }
                 let deadline = Instant::now() + super::before_limit(audio_player::PROCESS);
-                let verdict = self.before(audio_player::PROCESS, sound.describe().to_string(), deadline);
+                let mut data = sound.describe();
+                if explicit_speed {
+                    data["explicitSpeed"] = true.into();
+                }
+                let verdict = self.before(audio_player::PROCESS, data.to_string(), deadline);
                 let after = sound.clone().after(Some(verdict));
                 if after != sound {
                     super::audio_event(&owner, id, "processed", after.describe());
@@ -1262,6 +1268,34 @@ mod tests {
     }
 
     #[test]
+    fn attaching_a_draft_image_needs_a_grant_and_the_original_channel() {
+        let _home = settings_model::tests::Home::new("stardust");
+        assert!(!host::grants_for("Example", true).contains(&"host.attachImage"));
+        assert!(host::grants_for("Quoter", false).contains(&"host.attachImage"));
+
+        let mut engine = Engine::new().unwrap();
+        let mut source = super::super::builtin("Quoter").unwrap();
+        source.enabled = true;
+        source.code = std::borrow::Cow::Borrowed(
+            r#"
+            equicord.definePlugin({
+                start() { equicord.files.attachImage("0", new Uint8Array([1])).catch(() => {}); }
+            });
+        "#,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let previous = super::super::TASKS.lock().unwrap().replace(tx);
+        engine.load(source);
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        *super::super::TASKS.lock().unwrap() = previous;
+        let Task::Settled { json, .. } = result.unwrap() else {
+            panic!("expected an attachment result")
+        };
+        let data: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(data["error"], "Open the original chat or save the image instead.");
+    }
+
+    #[test]
     fn dev_plugin_grants_and_stardust_settings_protection() {
         let _home = settings_model::tests::Home::new("stardust");
         let mut engine = Engine::new().unwrap();
@@ -1334,8 +1368,13 @@ mod tests {
                 }],
                 start() {
                     settings.store.count = 4;
+                    equicord.audio.playAudio("https://example.org/normal.wav", { speed: 1 });
+                    equicord.audio.playAudio("https://example.org/default.wav");
                     equicord.notices.show("hello", "ok");
                     setTimeout(() => { timerFired = true; }, 10);
+                },
+                audioProcessor(data) {
+                    if (!data.explicitSpeed) data.speed = 1.5;
                 },
                 gatewayBefore: {
                     PROBE() {
@@ -1355,7 +1394,17 @@ mod tests {
             false,
         )
         .unwrap();
+        audio_player::take_ops();
         engine.load(plugin);
+        engine.handle(Task::Alive);
+        let rates: Vec<_> = audio_player::take_ops()
+            .into_iter()
+            .filter_map(|(_, _, op)| match op {
+                audio_player::Op::Load(sound) => Some(sound.speed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rates, [1., 1.5]);
         #[cfg(windows)]
         {
             let owner = engine.loaded[0].plugin;

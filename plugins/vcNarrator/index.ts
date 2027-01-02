@@ -1,7 +1,7 @@
 import { definePluginSettings, migrateSettingFromStorage, migrateSettingsFromPlugin } from "@api/Settings";
-import { ChannelStore, GuildStore, UserStore, VoiceStateStore } from "@api/Stores";
+import { ChannelStore, GuildStore, SelectedChannelStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
-import { requestSpeechVoices, speak } from "@utils/native";
+import { requestSpeechVoices, selfVoiceState, speak } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const STAGE_CHANNEL_TYPE = 13;
@@ -15,15 +15,14 @@ let language = "";
 interface UserIdentity {
     username: string;
     displayName: string;
-    nickname: string;
 }
 
 let selfId: string | null = null;
 let sessionId: string | null = null;
 const userChannels = new Map<string, string>();
-const userMute = new Map<string, boolean>();
-const userDeaf = new Map<string, boolean>();
+let selfVoice: { mute: boolean; deaf: boolean; } | null = null;
 const userIdentities = new Map<string, UserIdentity>();
+const nicknames = new Map<string, string>();
 const channelNames = new Map<string, string>();
 const channelTypes = new Map<string, number>();
 
@@ -78,7 +77,7 @@ function handleAction(action: string, value?: string) {
         if (typeof tmpl === "string") {
             const me = UserStore.getCurrentUser();
             const uname = me?.username || "Equicord";
-            narrate(formatTemplate(tmpl, uname, "general", me?.global_name || uname, uname));
+            narrate(formatTemplate(tmpl, uname, "general", me?.global_name || uname, getNick(me?.id) ?? uname));
         }
     }
 }
@@ -179,12 +178,26 @@ const settings = definePluginSettings({
     },
 });
 
-function recordUser(id: string, username?: string, globalName?: string | null, nick?: string | null): void {
+function recordUser(id: string, username?: string, globalName?: string | null): void {
     const prev = userIdentities.get(id);
     const uname = username || prev?.username || id;
     const dname = globalName || prev?.displayName || uname;
-    const nname = nick || prev?.nickname || dname;
-    userIdentities.set(id, { username: uname, displayName: dname, nickname: nname });
+    userIdentities.set(id, { username: uname, displayName: dname });
+}
+
+function recordMember(guildId: string | undefined, m: Record<string, any>): void {
+    const id = m?.user?.id ?? m?.user_id;
+    if (typeof id !== "string") return;
+    if (m.user) recordUser(id, m.user.username, m.user.global_name);
+    if (!guildId) return;
+    if (m.nick) nicknames.set(`${guildId}:${id}`, m.nick);
+    else nicknames.delete(`${guildId}:${id}`);
+}
+
+function getNick(userId: string): string | undefined {
+    const channelId = SelectedChannelStore.getChannelId();
+    const guildId = channelId && ChannelStore.getChannel(channelId)?.guild_id;
+    return guildId ? nicknames.get(`${guildId}:${userId}`) : undefined;
 }
 
 function recordChannel(ch: Record<string, any>): void {
@@ -196,8 +209,6 @@ function recordChannel(ch: Record<string, any>): void {
 function recordVoiceState(vs: Record<string, any>): void {
     if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string" && vs.channel_id) {
         userChannels.set(vs.user_id, vs.channel_id);
-        userMute.set(vs.user_id, Boolean(vs.self_mute || vs.mute));
-        userDeaf.set(vs.user_id, Boolean(vs.self_deaf || vs.deaf));
     }
 }
 
@@ -210,16 +221,20 @@ function recordGuild(g: Record<string, any>): void {
         for (const ch of g.channels) recordChannel(ch);
     }
     if (Array.isArray(g?.members)) {
-        for (const m of g.members) {
-            if (typeof m?.user?.id === "string") {
-                recordUser(m.user.id, m.user.username, m.user.global_name, m.nick);
-            }
-        }
+        for (const m of g.members) recordMember(g.id, m);
     }
     if (Array.isArray(g?.voice_states)) {
         for (const vs of g.voice_states) {
             recordVoiceState(vs);
         }
+    }
+}
+
+function recordGuilds(data: Record<string, any>): void {
+    if (!Array.isArray(data?.guilds)) return;
+    for (const [index, g] of data.guilds.entries()) {
+        recordGuild(g);
+        for (const m of data.merged_members?.[index] ?? []) recordMember(g?.id, m);
     }
 }
 
@@ -231,6 +246,17 @@ function isStageChannel(channelId: string | null): boolean {
     if (!channelId) return false;
     const t = channelTypes.get(channelId) ?? ChannelStore.getChannel(channelId)?.type;
     return t === STAGE_CHANNEL_TYPE;
+}
+
+function updateSelfVoice(next: { mute: boolean; deaf: boolean; }, channelId: string | null | undefined): void {
+    const prev = selfVoice;
+    selfVoice = next;
+    if (!prev || !channelId || isStageChannel(channelId)) return;
+    if (next.deaf !== prev.deaf) {
+        narrate(formatTemplate(next.deaf ? settings.store.deafenMessage : settings.store.undeafenMessage, "", getChannelName(channelId), "", ""));
+    } else if (next.mute !== prev.mute) {
+        narrate(formatTemplate(next.mute ? settings.store.muteMessage : settings.store.unmuteMessage, "", getChannelName(channelId), "", ""));
+    }
 }
 
 migrateSettingsFromPlugin("VcNarrator", "VcNarratorCustom", "enabled");
@@ -275,10 +301,10 @@ definePlugin({
             const myVs = VoiceStateStore.getVoiceStateForUser(me.id);
             if (typeof myVs?.channel_id === "string") {
                 userChannels.set(me.id, myVs.channel_id);
-                userMute.set(me.id, Boolean(myVs.self_mute || myVs.mute));
-                userDeaf.set(me.id, Boolean(myVs.self_deaf || myVs.deaf));
+                selfVoice = { mute: Boolean(myVs.self_mute), deaf: Boolean(myVs.self_deaf) };
             }
         }
+        selfVoice = selfVoiceState?.() ?? selfVoice;
         for (const g of GuildStore.getGuilds()) recordGuild(g);
         for (const ch of ChannelStore.getChannels()) recordChannel(ch);
         hydrateVoiceStates();
@@ -290,9 +316,9 @@ definePlugin({
         selfId = null;
         sessionId = null;
         userChannels.clear();
-        userMute.clear();
-        userDeaf.clear();
+        selfVoice = null;
         userIdentities.clear();
+        nicknames.clear();
         channelNames.clear();
         channelTypes.clear();
     },
@@ -315,24 +341,25 @@ definePlugin({
                 selfId = uid;
                 recordUser(uid, data.user.username || "You", data.user.global_name);
             }
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) recordGuild(g);
-            }
+            nicknames.clear();
+            recordGuilds(data);
             hydrateVoiceStates();
         },
         READY_SUPPLEMENTAL(data: Record<string, any>) {
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) recordGuild(g);
-            }
+            recordGuilds(data);
             hydrateVoiceStates();
         },
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);
         },
         GUILD_MEMBER_UPDATE(m: Record<string, any>) {
-            if (typeof m?.user?.id === "string") {
-                recordUser(m.user.id, m.user.username, m.user.global_name, m.nick);
-            }
+            recordMember(m?.guild_id, m);
+        },
+        GUILD_MEMBERS_CHUNK(data: Record<string, any>) {
+            for (const m of data?.members ?? []) recordMember(data.guild_id, m);
+        },
+        "equicord:self-voice-state"(state: { mute: boolean; deaf: boolean; }) {
+            updateSelfVoice(state, userChannels.get(selfId ?? UserStore.getCurrentUser()?.id));
         },
         CHANNEL_CREATE(ch: Record<string, any>) {
             recordChannel(ch);
@@ -346,20 +373,18 @@ definePlugin({
             const currentSelfId = selfId ?? UserStore.getCurrentUser()?.id ?? null;
             const isSelf = uid === currentSelfId;
             if (isSelf && sessionId && typeof vs.session_id === "string" && vs.session_id !== sessionId) return;
-            if (vs.member?.user) {
-                recordUser(uid, vs.member.user.username, vs.member.user.global_name, vs.member.nick);
-            }
+            if (vs.member) recordMember(vs.guild_id, { ...vs.member, user_id: uid });
             const prevCh = userChannels.get(uid) ?? null;
             const nextCh: string | null = typeof vs.channel_id === "string" ? vs.channel_id : null;
-            const prevMute = userMute.get(uid) ?? false;
-            const prevDeaf = userDeaf.get(uid) ?? false;
-            const nextMute = Boolean(vs.self_mute || vs.mute);
-            const nextDeaf = Boolean(vs.self_deaf || vs.deaf);
 
             if (nextCh) userChannels.set(uid, nextCh);
             else userChannels.delete(uid);
-            userMute.set(uid, nextMute);
-            userDeaf.set(uid, nextDeaf);
+
+            if (isSelf) {
+                const local = selfVoiceState?.();
+                if (local) selfVoice ??= local;
+                else updateSelfVoice({ mute: Boolean(vs.self_mute), deaf: Boolean(vs.self_deaf) }, prevCh === nextCh ? nextCh : null);
+            }
 
             const myCh = currentSelfId ? (userChannels.get(currentSelfId) ?? null) : null;
             if (isStageChannel(myCh)) return;
@@ -368,20 +393,13 @@ definePlugin({
             const ident = userIdentities.get(uid) ?? {
                 username: storedUser?.username || "Someone",
                 displayName: storedUser?.global_name || storedUser?.username || "Someone",
-                nickname: storedUser?.global_name || storedUser?.username || "Someone",
             };
             const uName = isSelf && !settings.store.sayOwnName ? "" : ident.username;
             const dName = uName && ident.displayName;
-            const nName = uName && ident.nickname;
+            const nName = uName && (getNick(uid) ?? dName);
 
             if (isSelf) {
-                if (prevCh === nextCh && nextCh) {
-                    if (nextDeaf !== prevDeaf) {
-                        narrate(formatTemplate(nextDeaf ? settings.store.deafenMessage : settings.store.undeafenMessage, "", getChannelName(nextCh), "", ""));
-                    } else if (nextMute !== prevMute) {
-                        narrate(formatTemplate(nextMute ? settings.store.muteMessage : settings.store.unmuteMessage, "", getChannelName(nextCh), "", ""));
-                    }
-                } else if (nextCh && !prevCh) {
+                if (nextCh && !prevCh) {
                     narrate(formatTemplate(settings.store.joinMessage, uName, getChannelName(nextCh), dName, nName));
                 } else if (!nextCh && prevCh) {
                     narrate(formatTemplate(settings.store.leaveMessage, uName, getChannelName(prevCh), dName, nName));

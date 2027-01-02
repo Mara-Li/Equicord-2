@@ -44,16 +44,22 @@ function hydrateFromStores(): void {
     }
 }
 
+const tooltip = "{username} has $[](countdown) remaining in time-out.";
+const units = ["{days, number}d", "{hours, number}h", "{minutes, number}m", "{seconds, number}s"];
+let locale: string | undefined;
+let labels: Record<string, string> = {};
+
 function formatRemaining(ms: number): string {
-    const sec = Math.max(1, Math.floor(ms / 1000));
-    const d = Math.floor(sec / 86400);
-    const h = Math.floor((sec % 86400) / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = sec % 60;
-    if (d > 0) return `${d}d ${h}h`;
-    if (h > 0) return `${h}h ${m}m`;
-    if (m > 0) return `${m}m ${s}s`;
-    return `${s}s`;
+    const seconds = Math.max(1, Math.floor(ms / 1000));
+    const values = [Math.floor(seconds / 86400), Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60];
+    const first = values.findIndex(value => value > 0);
+    return units.slice(first).map((key, index) => {
+        const value = values[first + index];
+        if (key === units[0] && !labels[key] && (locale === "vi" || locale === "th")) {
+            return value + (value === 1 ? " " : "") + (locale === "vi" ? "ngày" : "วัน");
+        }
+        return (labels[key] ?? key).replace(/\{\w+, number\}/, String(value));
+    }).join(" ");
 }
 
 definePlugin({
@@ -87,11 +93,17 @@ definePlugin({
                 refreshMessageDecorations(user);
             }, Math.min(remaining, 1000)));
         }
+        const current = equicord.userSettings.getSetting<string>("localization", "locale") ?? "en-US";
+        if (locale !== current) {
+            labels = equicord.userSettings.nativeLabels({ nav: [tooltip], common: units });
+            locale = current;
+        }
         const countdown = formatRemaining(remaining);
         return {
             type: "text",
             text: settings.store.displayStyle === DisplayStyle.Tooltip ? "" : `${countdown} timeout remaining`,
-            tooltip: `${message.author.username} has ${countdown} remaining in timeout.`,
+            tooltip: (labels[tooltip] ?? "{username} has $[](countdown) remaining in timeout.")
+                .replace(/\{username\}|\$\[\]\(countdown\)/g, token => token === "{username}" ? message.author.username : countdown),
             color: "danger",
             size: 14,
         };

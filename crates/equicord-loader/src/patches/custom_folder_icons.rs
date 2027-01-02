@@ -306,10 +306,9 @@ mod tests {
             &json!({"guild_folders":[{"id":"42","color":0}]}),
         );
         assert_eq!(folder_background(42, true), Some([0.0, 0.0, 0.0, 1.0]));
-        user_settings::update_setting(
+        user_settings::update_group(
             "guildFolders",
-            "folders",
-            &json!([{"id":{"value":"-4"},"color":{"value":"255"}}]),
+            &json!({"folders":[{"id":{"value":"-4"},"color":{"value":"255"}}]}),
         );
         assert_eq!(folder_background(42, false), None);
         assert_eq!(

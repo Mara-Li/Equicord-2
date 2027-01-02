@@ -66,6 +66,11 @@ const colors: Record<string, string> = {
     announcementThread: "#7289da", publicThread: "#7289da", privateThread: "#7289da",
     nsfw: "#e91e63", locked: "#b9bbbe", unknown: "#747f8d",
 };
+const tooltips: Record<string, string> = {
+    locked: "This channel is locked.",
+    nsfw: "This channel is marked as NSFW.",
+    rules: "This channel is the server rules channel.",
+};
 let removeBadges: (() => void) | undefined;
 
 function badge(key: string) {
@@ -73,8 +78,10 @@ function badge(key: string) {
     const name = key === "nsfw" ? "NSFW" : key[0].toUpperCase() + key.slice(1);
     if (!options[`show${name}Badge`]) return;
     const defaultColor = colors[key] || "#5865f2";
+    const text = String(options[key + "BadgeLabel"]);
     return {
-        text: String(options[key + "BadgeLabel"]),
+        text,
+        tooltip: tooltips[key] ?? text,
         color: String(options[key + "BadgeColor"]).trim() || defaultColor,
         defaultColor,
     };
@@ -121,10 +128,7 @@ definePlugin({
                 if (!item) continue;
                 const { text, color: bg } = item;
                 children.push({ type: "badge", text, bg, color: "#ffffff" });
-                if (key === "locked") tips.push("This channel is locked.");
-                else if (key === "nsfw") tips.push("This channel is marked as NSFW.");
-                else if (key === "rules") tips.push("This channel is the server rules channel.");
-                else tips.push(text);
+                tips.push(item.tooltip);
                 if (settings.store.oneBadgePerChannel) break;
             }
             if (!children.length) return null;

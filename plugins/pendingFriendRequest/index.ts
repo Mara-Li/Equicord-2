@@ -84,7 +84,7 @@ definePlugin({
 
     start() {
         running = true;
-        syncProfileSections();
+        for (const request of RelationshipStore.getPendingRequests()) updateRelationship(request);
     },
 
     stop() {

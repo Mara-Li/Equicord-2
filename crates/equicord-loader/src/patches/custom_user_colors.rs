@@ -174,7 +174,7 @@ pub(crate) fn member_color(user: u64, plain: bool) -> Option<[f32; 4]> {
     crate::api::settings_model::get_or("plugins.CustomUserColors.colorInServers", true).then_some(color)
 }
 
-fn custom_color(author: &str) -> Option<[f32; 4]> {
+pub(crate) fn custom_color(author: &str) -> Option<[f32; 4]> {
     COLORS
         .read()
         .unwrap_or_else(|err| err.into_inner())
@@ -383,6 +383,45 @@ fn irc_hues_match_seeded_names_and_keep_dm_participants_apart() {
     );
     palette.dms_only = true;
     assert_eq!(palette.color("100", true, true), None);
+}
+
+#[test]
+fn typing_colors_follow_custom_colors_while_the_user_is_typing() {
+    use crate::plugin_api::typing_tweaks::{TypingSegment, TypingState, TypingUser, build_segments};
+
+    let _lock = crate::api::settings_model::tests::LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut state = TypingState {
+        show_role_colors: true,
+        alternative_formatting: true,
+        users: (1..=4)
+            .map(|id| TypingUser {
+                id,
+                name: format!("User {id}"),
+                avatar_url: None,
+                role_color: Some("#ff0000".into()),
+            })
+            .collect(),
+        ..TypingState::default()
+    };
+    let first_color = |name: &str, state: &TypingState| {
+        let segments = build_segments(&[(name.to_owned(), true)], state);
+        let TypingSegment::Text { color, .. } = segments[0] else {
+            panic!()
+        };
+        color
+    };
+    let blue = plugin_modal::hex_to_hsla("#0000ff").unwrap();
+    COLORS.write().unwrap().insert("1".into(), blue);
+    assert_eq!(first_color("User 1", &state), Some(blue));
+    assert_eq!(first_color("Several people", &state), Some(blue));
+    state.show_role_colors = false;
+    assert_eq!(first_color("User 1", &state), None);
+    assert_eq!(first_color("Several people", &state), None);
+    COLORS.write().unwrap().remove("1");
+    state.show_role_colors = true;
+    assert_eq!(first_color("User 1", &state), plugin_modal::hex_to_hsla("#ff0000"));
 }
 
 #[test]

@@ -1030,6 +1030,7 @@ fn rebuild_theme(orig: *const ManaTheme, orig_is_light: bool) -> *mut ManaTheme 
 
 const DANGER_TEXT_TOKENS: [&str; 3] = ["text-danger", "status-danger", "text-feedback-critical"];
 
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 pub(super) unsafe fn reply_body_color(app: *const c_void, deleted: bool) -> Option<[f32; 4]> {
     // SAFETY: the style resolver borrows the app for the duration of the callback.
     if !deleted {

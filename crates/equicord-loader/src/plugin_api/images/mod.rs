@@ -55,6 +55,7 @@ pub struct Layer {
 
 pub enum Job {
     Decode(Vec<u8>),
+    Icon(String, u32, String),
     Video(Vec<u8>, u32, u32),
     Thumbnail(Vec<u8>, u32),
     Canvas(u32, u32, Vec<Layer>),
@@ -63,6 +64,7 @@ pub enum Job {
         width: u32,
         font: usize,
         font_data: Option<Vec<u8>>,
+        italic: bool,
         px: f32,
         padding: u32,
         color: u32,
@@ -108,6 +110,9 @@ impl Job {
     ) -> rquickjs::Result<(Slot, Self)> {
         let invalid = |message: &str| Exception::throw_range(ctx, message);
         let slot = Slot::acquire().map_err(invalid)?;
+        if op == "icon" {
+            return Ok((slot, Self::Icon(args.get(0)?, args.get(1)?, args.get(2)?)));
+        }
         if op == "decode" {
             return Ok((slot, Self::Decode(copy(ctx, args.get(0)?, 8 << 20)?)));
         }
@@ -144,6 +149,7 @@ impl Job {
                     text,
                     width,
                     font,
+                    italic: options.get::<_, Option<bool>>("italic")?.unwrap_or(false),
                     font_data: options
                         .get::<_, Option<TypedArray<u8>>>("fontData")?
                         .map(|data| copy(ctx, data, 4 << 20))
@@ -238,6 +244,9 @@ impl Job {
     pub fn run(self) -> Result<Output, Box<dyn std::error::Error>> {
         let mut bytes = Vec::new();
         match self {
+            Self::Icon(path, color, format) => {
+                bytes = crate::plugins::icon_viewer::encode(&path, color, &format)?;
+            }
             Self::Thumbnail(data, side) => {
                 if !(1..=512).contains(&side) {
                     return Err("Thumbnail size must be between 1 and 512 pixels.".into());
@@ -409,6 +418,7 @@ impl Job {
                 width,
                 font,
                 font_data,
+                italic,
                 px,
                 padding,
                 color,
@@ -498,6 +508,7 @@ impl Job {
                             (width as f32 - advance) / 2.0,
                             padding as f32 + i as f32 * step + font.ascent(),
                         );
+                        let center = glyph.position.y - px * 0.35;
                         let Some(outline) = font.outline_glyph(glyph) else {
                             continue;
                         };
@@ -506,8 +517,14 @@ impl Job {
                             .checked_sub(bounds.width() as usize * bounds.height() as usize)
                             .ok_or("Too many text pixels.")?;
                         outline.draw(|x, y, coverage| {
-                            let x = (bounds.min.x as i32 + x as i32) as u32;
-                            let y = (bounds.min.y as i32 + y as i32) as u32;
+                            let y = bounds.min.y as i32 + y as i32;
+                            let slant = if italic {
+                                ((center - y as f32) * 0.2).round() as i32
+                            } else {
+                                0
+                            };
+                            let x = (bounds.min.x as i32 + x as i32 + slant) as u32;
+                            let y = y as u32;
                             if let Some(pixel) = image.get_pixel_mut_checked(x, y) {
                                 let mut ink = color.to_be_bytes();
                                 ink[3] = (ink[3] as f32 * coverage).round() as u8;

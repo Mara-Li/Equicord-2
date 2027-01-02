@@ -3,10 +3,13 @@
 `@api/Images` exposes `equicord.images`. All calls return promises.
 
 - `decode(bytes)` reads a Uint8Array and returns RGBA frames with width, height, data and delay in milliseconds. GIF keeps its animation. PNG, JPEG and WebP return one frame.
-- `text(width, text, options)` returns a frame with centered, word-wrapped text. Height includes 1.2 times the font size per line and padding on both sides. Long words clip. Text takes 1 to 2048 UTF-8 bytes. Options are `font` (system sans-serif, serif or monospace), `size` (1 to 128 px, default 16), `padding` (0 to 128 px, default 0), `color` and `background` (0xRRGGBBAA, black on transparent by default). The default font is sans-serif. Linux needs DejaVu.
+- `text(width, text, options)` returns a frame with centered, word-wrapped text. Height includes 1.2 times the font size per line and padding on both sides. Long words wrap at glyph boundaries. Text takes 1 to 2048 UTF-8 bytes. Options are `font` (system sans-serif, serif or monospace), `fontData` (a font file up to 4 MiB), `italic` (synthetic slant), `size` (1 to 128 px, default 16), `padding` (0 to 128 px, default 0), `color` and `background` (0xRRGGBBAA, black on transparent by default). The default font is sans-serif. Linux needs DejaVu.
 - `canvas(width, height, layers)` returns a transparent frame with each `{ image, x, y, width, height }` layer scaled with nearest-neighbor sampling, clipped and drawn over earlier layers. Optional `flipX` and `flipY` mirror the source before `rotate` turns it clockwise by 0, 90, 180 or 270 degrees. Scaling to the destination rectangle comes last.
 - `thumbnail(bytes, maxSide)` returns a static lossless WebP as a Uint8Array. It fits the first frame within 1 to 512 pixels per side without enlarging it.
+- `exportIcon(path, color, format)` returns the bundled icon at 32 px in SVG, PNG, JPEG, WebP, GIF or AVIF. AVIF needs FFmpeg. Without its libaom encoder, AVIF uses the same opaque background as JPEG. Use a path from `iconNames()`, a 0xRRGGBBAA color and a lowercase format name.
 - `encodePng(frame)` and `encodeGif(frames)` return a Uint8Array. GIF frames need matching dimensions. Delay rounds to 10 ms and playback loops.
+
+Set `colorValue` on a modal button to pass its resolved RRGGBBAA hex color to `onAction`. It accepts the same theme tokens, names and hex values as an icon.
 
 Modal buttons accept a static WebP data URL in `image`. Each modal can show up to 100 previews, each at most 160 pixels per side and 160 KiB of base64 text.
 
@@ -32,7 +35,7 @@ Two jobs can run at once. Input files are limited to 8 MiB. Each axis is limited
   - code nodes support JSON colors only. Text cannot be selected. The markdown node only formats `<t:seconds:style>` tags, in en-US, and leaves the rest as plain text
 
 - Composer
-  - commands can read the reply target at send time. Plugins cannot read, set or clear it while composing
+  - commands can read the reply target at send time. VoiceMessages can read and clear a matching reply in the active pane
   - uploads staged in the chat input are not read
   - insertText and setDraft edit the chat input of the current channel, or the last one drawn, through Phoenix's own replace path, so undo, mentions and the typing indicator behave as when you type. Not on arm64
 
